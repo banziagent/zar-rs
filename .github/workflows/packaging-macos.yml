@@ -83,6 +83,57 @@ jobs:
           CFLAGS: ${{ matrix.arch == 'x86_64' && '-march=x86-64' || '' }}
           CXXFLAGS: ${{ matrix.arch == 'x86_64' && '-march=x86-64' || '' }}
         run: packaging/macos/build-packages.sh all
+
+  attach-to-release:
+    name: Attach macOS assets to release
+    needs: [macos-packages]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download macOS binary archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: zar-rs-binaries-verified-macos-*
+          path: dist
+          merge-multiple: true
+      - name: Download macOS wheels
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: pyzarlib-wheels-macos-*
+          path: dist
+          merge-multiple: true
+      - name: Download Java distributions
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: jzarlib-*-macos-latest
+          path: java-artifacts
+      - name: Package Java release assets
+        shell: bash
+        run: |
+          shopt -s nullglob
+          distributions=(java-artifacts/jzarlib-*-macos-latest)
+          if [[ ${#distributions[@]} -ne 2 ]]; then
+            echo "Expected two macOS Java distributions, found ${#distributions[@]}" >&2
+            exit 1
+          fi
+          for distribution in "${distributions[@]}"; do
+            name=${distribution##*/}
+            jars=("$distribution"/*.jar)
+            if [[ ${#jars[@]} -ne 1 ]]; then
+              echo "Expected one JAR in $distribution, found ${#jars[@]}" >&2
+              exit 1
+            fi
+            cp "${jars[0]}" "dist/$name.jar"
+            tar -czf "dist/$name.tar.gz" -C java-artifacts "$name"
+          done
+          binaries=(dist/zar-rs-macos-*.tar.gz)
+          wheels=(dist/*.whl)
+          if [[ ${#binaries[@]} -ne 2 || ${#wheels[@]} -eq 0 ]]; then
+            echo "Expected two macOS binary archives and at least one wheel" >&2
+            exit 1
+          fi
       - name: Upload to GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,7 +155,7 @@ jobs:
           echo "Uploading packages to release $REPO/$release"
           upload_url=$(gh api "repos/$REPO/releases/$release" --jq '.upload_url | split("{")[0]')
 
-          for file in packages/*; do
+          for file in dist/*; do
             [[ -f "$file" ]] || continue
             name=$(basename "$file")
             encoded_name=$(python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "$name")
