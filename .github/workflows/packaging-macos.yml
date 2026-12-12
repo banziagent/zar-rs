@@ -92,15 +92,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          release=$(gh api "repos/$REPO/releases" \
-            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\" and .draft == true) | .id" \
-            | head -n 1)
+          release=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id" \
+            | sed -n '1p')
 
           if [[ -z "$release" ]]; then
-            echo "No draft release found for tag $RELEASE_TAG" >&2
+            echo "No release found for tag $RELEASE_TAG" >&2
             exit 1
           fi
-          echo "Found draft release $release for tag $RELEASE_TAG"
+          echo "Found release $release for tag $RELEASE_TAG"
           echo "Uploading packages to release $REPO/$release"
           upload_url=$(gh api "repos/$REPO/releases/$release" --jq '.upload_url | split("{")[0]')
 

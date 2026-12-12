@@ -52,11 +52,11 @@ jobs:
             echo "Tag $SOURCE_TAG does not match workspace version $version" >&2
             exit 1
           fi
-          draft_release=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$SOURCE_TAG\" and .draft == true) | .id" \
+          release=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$SOURCE_TAG\") | .id" \
             | sed -n '1p')
-          if [[ -z "$draft_release" ]]; then
-            echo "Draft release not found for tag $SOURCE_TAG" >&2
+          if [[ -z "$release" ]]; then
+            echo "Release not found for tag $SOURCE_TAG" >&2
             exit 1
           fi
           echo "tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"
@@ -356,19 +356,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          release=$(gh api "repos/$REPO/releases" \
-            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\" and .draft == true) | .id" \
-            | head -n 1)
+          release=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id" \
+            | sed -n '1p')
 
           if [[ -z "$release" ]]; then
-            echo "No draft release found for tag $RELEASE_TAG" >&2
+            echo "No release found for tag $RELEASE_TAG" >&2
             exit 1
           fi
-          echo "Found draft release $release for tag $RELEASE_TAG"
+          echo "Found release $release for tag $RELEASE_TAG"
           echo "Uploading packages to release $REPO/$release"
           upload_url=$(gh api "repos/$REPO/releases/$release" --jq '.upload_url | split("{")[0]')
 
-          for file in packages/*; do
+          for file in dist/*; do
             [[ -f "$file" ]] || continue
             name=$(basename "$file")
             encoded_name=$(python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "$name")
@@ -390,7 +390,7 @@ jobs:
 
   packages:
     name: Package release
-    needs: attach-to-release
+    needs: [attach-to-release, prepare]
     permissions:
       actions: read
       contents: write
