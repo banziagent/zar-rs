@@ -69,7 +69,10 @@ The checksum updater fetches SHA-256 digests from GitHub for Scoop, Chocolatey
 and winget, and defaults to the Scoop manifest version when no version is
 provided. It also resolves that release tag to its commit and refreshes the
 Arch PKGBUILD source archive checksum. Both scripts prepare and validate all
-manifest edits before writing files.
+manifest edits before writing files. It reads asset digests through the
+authenticated `gh` CLI when available, so it can update a draft release; run
+`gh auth login` first. For published releases, it can also read the public
+release page without authentication.
 The Chocolatey publishing workflow checks out the release tag and replaces
 its installer checksums in the runner with hashes of the downloaded release
 assets, verified against GitHub's release digests, before packing.

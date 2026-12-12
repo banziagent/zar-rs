@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -155,6 +156,63 @@ class ChecksumUpdateTests(unittest.TestCase):
             parser.feed(f'<clipboard-copy aria-label="Copy to clipboard digest for {name}" value="sha256:{self.checksums[architecture]}"></clipboard-copy>')
         with self.assertRaises(ValueError):
             update_checksums.ReleaseAssets(self.version).checksums()
+
+    def test_fetch_checksums_reads_draft_asset_digests_from_gh(self):
+        payload = {
+            "assets": [
+                {"name": name, "digest": f"sha256:{self.checksums[architecture]}"}
+                for architecture, name in update_checksums.ASSETS.items()
+            ]
+        }
+        with (
+            patch.object(update_checksums.shutil, "which", return_value="/usr/bin/gh"),
+            patch.object(
+                update_checksums.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=json.dumps(payload), stderr=""
+                ),
+            ) as run,
+            patch.object(update_checksums, "urlopen") as urlopen,
+        ):
+            self.assertEqual(
+                update_checksums.fetch_checksums(self.version), self.checksums
+            )
+        run.assert_called_once_with(
+            [
+                "/usr/bin/gh",
+                "release",
+                "view",
+                self.version,
+                "--repo",
+                "brmmm3/zar-rs",
+                "--json",
+                "assets",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        urlopen.assert_not_called()
+
+    def test_fetch_checksums_falls_back_to_public_release_page(self):
+        page = "".join(
+            f'<a href="/brmmm3/zar-rs/releases/download/{self.version}/{name}"></a>'
+            f'<clipboard-copy aria-label="Copy to clipboard digest for {name}" '
+            f'value="sha256:{self.checksums[architecture]}"></clipboard-copy>'
+            for architecture, name in update_checksums.ASSETS.items()
+        )
+        with (
+            patch.object(update_checksums.shutil, "which", return_value=None),
+            patch.object(
+                update_checksums,
+                "urlopen",
+                return_value=io.BytesIO(page.encode()),
+            ),
+        ):
+            self.assertEqual(
+                update_checksums.fetch_checksums(self.version), self.checksums
+            )
 
     def test_resolves_tag_commit_and_hashes_arch_source_archive(self):
         response = io.BytesIO(json.dumps({"sha": self.commit}).encode())

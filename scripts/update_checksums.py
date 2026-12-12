@@ -9,6 +9,8 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from urllib.request import Request, urlopen
 
@@ -59,7 +61,58 @@ class ReleaseAssets(HTMLParser):
         return {architecture: self.digests[name] for architecture, name in ASSETS.items()}
 
 
-def fetch_checksums(version: str) -> dict[str, str]:
+def release_api_checksums(payload: object) -> dict[str, str]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("assets"), list):
+        raise ValueError("GitHub release response does not contain an asset list")
+
+    assets_by_name = {name: architecture for architecture, name in ASSETS.items()}
+    digests: dict[str, str] = {}
+    for asset in payload["assets"]:
+        if not isinstance(asset, dict):
+            continue
+        name = asset.get("name")
+        if not isinstance(name, str) or name not in assets_by_name:
+            continue
+        digest = asset.get("digest")
+        if (
+            name in digests
+            or not isinstance(digest, str)
+            or re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) is None
+        ):
+            raise ValueError(f"invalid or duplicate SHA-256 digest for {name}")
+        digests[name] = digest[7:].lower()
+
+    for name in assets_by_name:
+        if name not in digests:
+            raise ValueError(f"GitHub release is missing the asset or SHA-256 digest for {name}")
+    return {
+        architecture: digests[name] for architecture, name in ASSETS.items()
+    }
+
+
+def fetch_checksums_from_gh(version: str) -> dict[str, str]:
+    gh = shutil.which("gh")
+    if gh is None:
+        raise FileNotFoundError("GitHub CLI 'gh' is not installed")
+    result = subprocess.run(
+        [
+            gh,
+            "release",
+            "view",
+            version,
+            "--repo",
+            "brmmm3/zar-rs",
+            "--json",
+            "assets",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return release_api_checksums(json.loads(result.stdout))
+
+
+def fetch_public_checksums(version: str) -> dict[str, str]:
     request = Request(
         f"{RELEASE}/expanded_assets/{version}",
         headers={"User-Agent": "zar-rs-checksum-updater"},
@@ -69,6 +122,20 @@ def fetch_checksums(version: str) -> dict[str, str]:
     assets = ReleaseAssets(version)
     assets.feed(page)
     return assets.checksums()
+
+
+def fetch_checksums(version: str) -> dict[str, str]:
+    try:
+        return fetch_checksums_from_gh(version)
+    except (OSError, subprocess.CalledProcessError, ValueError) as gh_error:
+        try:
+            return fetch_public_checksums(version)
+        except (OSError, ValueError) as page_error:
+            raise ValueError(
+                "could not read release digests from GitHub CLI "
+                f"({gh_error}) or the public release page ({page_error}); "
+                "authenticate with `gh auth login` to read draft releases"
+            ) from page_error
 
 
 def fetch_tag_commit(version: str) -> str:
