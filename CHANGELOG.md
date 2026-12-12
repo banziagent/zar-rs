@@ -8,6 +8,7 @@ until a version is released.
 ### Added
 
 - Implemented the Kotlin Android AAR for API 33+, targeting arm64-v8a and x86_64 only—no armv7 support.
+- Added a simple Android example app to browse, create, and extract ZAR archives using the Kotlin binding.
 
 ## 0.21.0 - 2026-12-12
 

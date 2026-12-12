@@ -42,6 +42,8 @@ jobs:
         run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - name: Assemble AAR
         run: gradle --no-daemon -p bindings/android assembleRelease
+      - name: Build example Android app
+        run: gradle --no-daemon -p apps/zarlib-android-example :app:assembleDebug
       - name: Verify AAR native ABIs
         shell: bash
         run: |

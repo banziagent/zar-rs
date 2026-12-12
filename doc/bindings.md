@@ -28,6 +28,8 @@ built with `cargo build -p czarlib`. The Swift package links a static
 Python uses a PyO3 extension module.
 The Android AAR packages the JNI shim and `czarlib` for `arm64-v8a` and
 `x86_64`; it reuses the Java JNI API from `jzarlib-jni`.
+The [Android example app](../apps/zarlib-android-example/README.md) demonstrates
+opening, browsing, creating, and extracting archives through the AAR.
 
 For regular-file streaming, archive input or output must still be seekable.
 A failed operation can leave a partial archive or extracted output. Streaming

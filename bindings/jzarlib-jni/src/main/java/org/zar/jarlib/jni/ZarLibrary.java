@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.charset.CharacterCodingException;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,12 +50,12 @@ public final class ZarLibrary {
     static {
         String configured = System.getProperty("zar.jni.library");
         if (configured != null && !configured.isBlank()) {
-            System.load(Path.of(configured).toAbsolutePath().normalize().toString());
+            System.load(Paths.get(configured).toAbsolutePath().normalize().toString());
         } else if ("Dalvik".equals(System.getProperty("java.vm.name"))) {
             System.loadLibrary("zarlib_jni");
         } else {
             String library = "target/native/" + System.mapLibraryName("zarlib_jni");
-            System.load(Path.of(library).toAbsolutePath().normalize().toString());
+            System.load(Paths.get(library).toAbsolutePath().normalize().toString());
         }
     }
 
