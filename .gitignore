@@ -12,6 +12,7 @@ Thumbs.db
 testresults/
 .VSCodeCounter/
 *.zar
+*.snap
 *.zip
 *.7z
 *.gz
@@ -31,6 +32,7 @@ bindings/luazarlib/build/
 # Swift package build output
 .build/
 .swiftpm/
+.flatpak-builder/
 
 create-jzarlib-deploy.sh
 

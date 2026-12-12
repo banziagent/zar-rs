@@ -141,6 +141,20 @@ repositories. Update versions, URLs, and checksums for each release.
 
 ## Linux
 
+### Snap
+
+Use the wrapper to stage only tracked files and untracked files not excluded by
+Git ignore rules before invoking Snapcraft:
+
+```sh
+packaging/linux/pack-snap.sh pack --build-for=amd64
+```
+
+The filtered source and Snapcraft build cache are kept under `target/snapcraft-project`;
+the resulting `.snap` is copied to the repository root. Run
+`packaging/linux/pack-snap.sh clean` to clear the Snapcraft build state. Running
+`snapcraft pack` directly bypasses the Git-based source filter.
+
 ### NixOS
 
 The local Nix expression builds `zarc`, `zarg`, `zcopy`, `zarmcp`, and
