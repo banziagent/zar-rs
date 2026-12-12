@@ -377,20 +377,9 @@ jobs:
             dist/*-setup.exe
           if-no-files-found: error
 
-  macos-packages:
-    name: macOS packages
-    needs: find-reusable-ci-run
-    permissions:
-      actions: read
-      contents: write
-    uses: ./.github/workflows/packaging-macos.yml
-    with:
-      ci_run_id: ${{ needs.find-reusable-ci-run.outputs.run_id }}
-      tag: ${{ inputs.tag || github.ref_name }}
-
   attach-to-release-draft:
     name: Upload packages to draft release
-    needs: [linux-packages, windows-installer, macos-packages]
+    needs: [linux-packages, windows-installer]
     runs-on: ubuntu-latest
     permissions:
       contents: write
