@@ -14,6 +14,7 @@ and examples in each package's own README.
 | **luazarlib** | Lua 5.4 | Lua C module over `czarlib` | [README](../bindings/luazarlib/README.md) |
 | **jzarlib-ffm** | Java 25+ | Foreign Function & Memory API over `czarlib` | [README](../bindings/jzarlib-ffm/README.md) |
 | **jzarlib-jni** | Java | JNI shim over `czarlib` | [README](../bindings/jzarlib-jni/README.md) |
+| **zarlib-android** | Kotlin / Android | AAR with JNI libraries for arm64 and x86_64 | [README](../bindings/android/README.md) |
 | **csharpzarlib** | C# (.NET 10) | P/Invoke over `czarlib` | [README](../bindings/csharpzarlib/README.md) |
 | **CoreZAR** | Swift 6 | Swift package over the `czarlib` C ABI | [README](../bindings/swift/README.md), [API reference](../bindings/swift/API.md) |
 | **wasizarlib** | WebAssembly / Node.js | WASI Preview 2 component with a WIT interface; Node support via Jco and the Preview 2 shim | [WASI README](../bindings/wasizarlib/README.md), [Node.js README](../bindings/wasizarlib/nodejs/README.md) |
@@ -25,6 +26,8 @@ built with `cargo build -p czarlib`. The Swift package links a static
 `czarlib` built by `bindings/swift/Scripts/BuildCZarLib.sh` (or
 `BuildXCFramework.sh` for Apple devices). The C++ package uses a CXX bridge;
 Python uses a PyO3 extension module.
+The Android AAR packages the JNI shim and `czarlib` for `arm64-v8a` and
+`x86_64`; it reuses the Java JNI API from `jzarlib-jni`.
 
 For regular-file streaming, archive input or output must still be seekable.
 A failed operation can leave a partial archive or extracted output. Streaming

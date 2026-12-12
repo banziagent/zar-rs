@@ -165,7 +165,12 @@ static JNIEnv *control_env(control_bridge *bridge, int *attached) {
     *attached = 0;
     jint result = (*bridge->vm)->GetEnv(bridge->vm, (void **)&env, JNI_VERSION_1_6);
     if (result == JNI_EDETACHED) {
-        if ((*bridge->vm)->AttachCurrentThread(bridge->vm, (void **)&env, NULL) != JNI_OK)
+#ifdef __ANDROID__
+        result = (*bridge->vm)->AttachCurrentThread(bridge->vm, &env, NULL);
+#else
+        result = (*bridge->vm)->AttachCurrentThread(bridge->vm, (void **)&env, NULL);
+#endif
+        if (result != JNI_OK)
             return NULL;
         *attached = 1;
     } else if (result != JNI_OK) {

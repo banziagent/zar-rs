@@ -48,10 +48,14 @@ public final class ZarLibrary {
 
     static {
         String configured = System.getProperty("zar.jni.library");
-        String library = configured == null || configured.isBlank()
-                ? "target/native/" + System.mapLibraryName("zarlib_jni")
-                : configured;
-        System.load(Path.of(library).toAbsolutePath().normalize().toString());
+        if (configured != null && !configured.isBlank()) {
+            System.load(Path.of(configured).toAbsolutePath().normalize().toString());
+        } else if ("Dalvik".equals(System.getProperty("java.vm.name"))) {
+            System.loadLibrary("zarlib_jni");
+        } else {
+            String library = "target/native/" + System.mapLibraryName("zarlib_jni");
+            System.load(Path.of(library).toAbsolutePath().normalize().toString());
+        }
     }
 
     private ZarLibrary() {}

@@ -5,7 +5,11 @@ until a version is released.
 
 ## Unreleased
 
-## 0.21.0 - 2026-12-??
+### Added
+
+- Implemented the Kotlin Android AAR for API 33+, targeting arm64-v8a and x86_64 only—no armv7 support.
+
+## 0.21.0 - 2026-12-12
 
 ### Added
 
