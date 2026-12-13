@@ -3,10 +3,11 @@ base: core24
 version: "0.21.0"
 summary: Create, update, browse and extract ZAR archives
 description: |
-  ZAR Archive Manager and command-line tools for working with ZAR archives.
-  ZAR is a modern replacement for zip/7z/tar.gz/tar.xz with fast parallel zstd compression,
-  instant random access, commit-based history, deduplication, FUSE mounting (`zarmount`)
+  ZAR is a modern alternative to zip/7z/tar.gz/tar.xz with fast parallel zstd (de-)compression,
+  instant random access, commit-based history, deduplication, FUSE mounting (`zarmount`),
   and streaming support.
+  
+  This package contains the ZAR Archive Manager and command-line tools for working with ZAR archives.
 grade: devel
 confinement: classic
 source-code:
