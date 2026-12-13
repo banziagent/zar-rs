@@ -20,6 +20,14 @@ modules:
   - name: zar-rs
     buildsystem: simple
     build-commands:
+      - cargo build --release --locked -p zarlib-gui
+      - install -Dm755 target/release/zarg /app/bin/zarg
+      - cargo build --release --locked -p zarlib-cli
+      - install -Dm755 target/release/zarc /app/bin/zarc
+      - cargo build --release --locked -p zarmount
+      - install -Dm755 target/release/zarmount /app/bin/zarmount
+      - cargo build --release --locked -p zarmcp
+      - install -Dm755 target/release/zarmcp /app/bin/zarmcp
       - install -Dm644 zarlib-gui/data/zarg.desktop /app/share/applications/io.github.brmmm3.Zarg.desktop
       - sed -i 's/^Icon=.*/Icon=io.github.brmmm3.Zarg/' /app/share/applications/io.github.brmmm3.Zarg.desktop
       - install -Dm644 zarlib-gui/data/zarg-error.desktop /app/share/applications/zarg-error.desktop

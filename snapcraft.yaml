@@ -72,7 +72,7 @@ parts:
       target_rustflags_var="CARGO_TARGET_${rust_target^^}_RUSTFLAGS"
       target_rustflags_var="${target_rustflags_var//-/_}"
       printf -v "$target_rustflags_var" '%s' \
-        "-C link-arg=-Wl,-rpath=\$ORIGIN/lib:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR -C link-arg=-Wl,--dynamic-linker=$dynamic_linker"
+        "-C link-arg=-Wl,-rpath=\$ORIGIN/lib:\$ORIGIN/../usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR -C link-arg=-Wl,--dynamic-linker=$dynamic_linker"
       export "$target_rustflags_var"
       cargo build --release --locked --target "$rust_target" --bins \
         -p zarlib-cli -p zarlib-gui -p zarmount -p zarmcp
@@ -86,6 +86,12 @@ parts:
       cp -a "$runtime_lib_dir"/libxcb.so.1* "$snap_lib_dir/"
       cp -a "$runtime_lib_dir"/libXau.so.6* "$snap_lib_dir/"
       cp -a "$runtime_lib_dir"/libXdmcp.so.6* "$snap_lib_dir/"
+      for library in "$snap_lib_dir"/libXau.so.6.* "$snap_lib_dir"/libXdmcp.so.6.*; do
+        patchelf --set-rpath "/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR" "$library"
+      done
+      for library in "$snap_lib_dir"/libxcb.so.1.*; do
+        patchelf --set-rpath "\$ORIGIN:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR" "$library"
+      done
       install -Dm644 "$CRAFT_PART_SRC/zarlib-gui/data/zarg.desktop" \
         "$CRAFT_PART_INSTALL/usr/share/applications/io.github.brmmm3.Zarg.desktop"
       install -Dm644 "$CRAFT_PART_SRC/zarlib-gui/data/zarg-error.desktop" \
@@ -107,6 +113,7 @@ parts:
       - libwayland-dev
       - libxkbcommon-dev
       - libxcb1-dev
+      - patchelf
 
 apps:
   zarg:
