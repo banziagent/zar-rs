@@ -14,7 +14,7 @@ Installers:
   - RelativeFilePath: zar-rs-windows-x86_64\zarmcp.exe
     PortableCommandAlias: zarmcp
   InstallerUrl: https://github.com/brmmm3/zar-rs/releases/download/0.21.0/zar-rs-windows-x86_64.zip
-  InstallerSha256: 178cda819fedab45a825ebfa2736c0056d4f95f53d9cf1258e2a3472771e1cf0
+  InstallerSha256: 934b4a545251efab54c0b363bb8447c4e13a2f3f2336d6f860afd7d6d316e573
 - Architecture: arm64
   NestedInstallerFiles:
   - RelativeFilePath: zar-rs-windows-aarch64\zarc.exe
@@ -26,6 +26,6 @@ Installers:
   - RelativeFilePath: zar-rs-windows-aarch64\zarmcp.exe
     PortableCommandAlias: zarmcp
   InstallerUrl: https://github.com/brmmm3/zar-rs/releases/download/0.21.0/zar-rs-windows-aarch64.zip
-  InstallerSha256: 67097f10cbfed0165a8f672b040f40691a7071cc944299837453abe1866a07fa
+  InstallerSha256: 0e79b172ec9d80df288899cf9c99d22fa76938b3d62681c2760ef70a82375fb0
 ManifestType: installer
 ManifestVersion: 1.6.0
