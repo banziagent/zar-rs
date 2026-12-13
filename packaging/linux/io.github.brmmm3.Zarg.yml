@@ -20,7 +20,6 @@ modules:
   - name: zar-rs
     buildsystem: simple
     build-commands:
-      - |
       - install -Dm644 zarlib-gui/data/zarg.desktop /app/share/applications/io.github.brmmm3.Zarg.desktop
       - sed -i 's/^Icon=.*/Icon=io.github.brmmm3.Zarg/' /app/share/applications/io.github.brmmm3.Zarg.desktop
       - install -Dm644 zarlib-gui/data/zarg-error.desktop /app/share/applications/zarg-error.desktop
@@ -42,13 +41,7 @@ modules:
       - install -Dm644 doc/media/zarg-extract-general.png /app/share/screenshots/zarg-extract-general.png
       - install -Dm644 doc/media/zarg-passwords.png /app/share/screenshots/zarg-passwords.png
     sources:
-      - type: dir
-        path: .
-        skip:
-          - .git
-          - target
-          - testdata
-          - testresults
-          - dist
-          - bindings/jzarlib-ffm/target
-          - bindings/jzarlib-jni/target
+      - type: git
+        url: https://github.com/brmmm3/zar-rs.git
+        tag: 0.21.0
+        commit: b72eec016573f49f3c37d59f2f0906d20801c4c8
