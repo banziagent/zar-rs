@@ -19,7 +19,7 @@ issues:
   - https://github.com/brmmm3/zar-rs/issues
 website:
   - https://github.com/brmmm3/zar-rs
-icon: source/zarlib-gui/assets/zarg-icon.jpg
+icon: source/zarlib-gui/assets/zarg-icon.png
 type: app
 platforms:
   amd64:

@@ -21,21 +21,6 @@ modules:
     buildsystem: simple
     build-commands:
       - |
-        if [ -x packaging/linux/flatpak-binaries/zarc ] &&
-           [ -x packaging/linux/flatpak-binaries/zarg ] &&
-           [ -x packaging/linux/flatpak-binaries/zarmount ] &&
-           [ -x packaging/linux/flatpak-binaries/zarmcp ]; then
-          install -Dm755 packaging/linux/flatpak-binaries/zarg /app/bin/zarg
-          install -Dm755 packaging/linux/flatpak-binaries/zarc /app/bin/zarc
-          install -Dm755 packaging/linux/flatpak-binaries/zarmount /app/bin/zarmount
-          install -Dm755 packaging/linux/flatpak-binaries/zarmcp /app/bin/zarmcp
-        else
-          cargo build --release --locked -p zarlib-cli -p zarlib-gui -p zarmount -p zarmcp
-          install -Dm755 target/release/zarg /app/bin/zarg
-          install -Dm755 target/release/zarc /app/bin/zarc
-          install -Dm755 target/release/zarmount /app/bin/zarmount
-          install -Dm755 target/release/zarmcp /app/bin/zarmcp
-        fi
       - install -Dm644 zarlib-gui/data/zarg.desktop /app/share/applications/io.github.brmmm3.Zarg.desktop
       - sed -i 's/^Icon=.*/Icon=io.github.brmmm3.Zarg/' /app/share/applications/io.github.brmmm3.Zarg.desktop
       - install -Dm644 zarlib-gui/data/zarg-error.desktop /app/share/applications/zarg-error.desktop
@@ -58,7 +43,7 @@ modules:
       - install -Dm644 doc/media/zarg-passwords.png /app/share/screenshots/zarg-passwords.png
     sources:
       - type: dir
-        path: ../..
+        path: .
         skip:
           - .git
           - target
