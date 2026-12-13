@@ -20,6 +20,36 @@ git -C "$ROOT" ls-files --cached --others --exclude-standard -z \
 cp "$ROOT/snapcraft.yaml" "$PROJECT_DIR/snapcraft.yaml"
 
 if [[ "$COMMAND" == pack ]]; then
+    snapcraft_args=("$@")
+    build_for_arm64=false
+    for ((index = 0; index < ${#snapcraft_args[@]}; index++)); do
+        case "${snapcraft_args[$index]}" in
+            --build-for=arm64|--platform=arm64)
+                build_for_arm64=true
+                ;;
+            --build-for|--platform)
+                if [[ "${snapcraft_args[$((index + 1))]:-}" == arm64 ]]; then
+                    build_for_arm64=true
+                fi
+                ;;
+        esac
+    done
+    if [[ "$build_for_arm64" == true ]]; then
+        # Snapcraft's amd64 linters cannot inspect these cross-compiled ARM64 ELFs.
+        printf '%s\n' \
+            'lint:' \
+            '  ignore:' \
+            '    - classic:' \
+            '        - bin/zarc' \
+            '        - bin/zarg' \
+            '        - bin/zarmcp' \
+            '        - bin/zarmount' \
+            '    - library:' \
+            '        - usr/lib/aarch64-linux-gnu/libXau.so.6.0.0' \
+            '        - usr/lib/aarch64-linux-gnu/libXdmcp.so.6.0.0' \
+            '        - usr/lib/aarch64-linux-gnu/libxcb.so.1.1.0' \
+            >> "$PROJECT_DIR/snapcraft.yaml"
+    fi
     OUTPUT_DIR="$(mktemp -d "$PROJECT_DIR/output.XXXXXX")"
     OUTPUT_NAME="${OUTPUT_DIR##*/}"
     trap 'rm -rf "$OUTPUT_DIR"' EXIT
