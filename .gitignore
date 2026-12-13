@@ -49,3 +49,4 @@ testdata/linux-6.18.67-built/
 tmpdata/
 userdata/
 repo/
+.directory
