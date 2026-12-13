@@ -19,7 +19,7 @@ issues:
   - https://github.com/brmmm3/zar-rs/issues
 website:
   - https://github.com/brmmm3/zar-rs
-icon: source/zarlib-gui/assets/zarg-icon.png
+icon: source/zarlib-gui/assets/zarg-icon.jpg
 type: app
 platforms:
   amd64:
@@ -112,32 +112,12 @@ apps:
   zarg:
     command: bin/zarg
     desktop: usr/share/applications/io.github.brmmm3.Zarg.desktop
-    plugs:
-      - home
-      - removable-media
-      - wayland
-      - x11
-      - desktop
-      - desktop-legacy
-      - opengl
 
   zarc:
     command: bin/zarc
-    plugs:
-      - home
 
   zarmount:
     command: bin/zarmount
-    plugs:
-      - home
-      - removable-media
-      - wayland
-      - x11
-      - desktop
-      - desktop-legacy
-      - opengl
 
   zarmcp:
     command: bin/zarmcp
-    plugs:
-      - home
