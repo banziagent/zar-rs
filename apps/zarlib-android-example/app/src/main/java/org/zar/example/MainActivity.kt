@@ -145,7 +145,7 @@ class MainActivity : AppCompatActivity() {
         }
         passwordField = TextInputEditText(passwordLayout.context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            singleLine = true
+            setSingleLine(true)
         }
         passwordLayout.addView(passwordField)
         content.addView(passwordLayout, verticalSpacing())
@@ -433,7 +433,7 @@ class MainActivity : AppCompatActivity() {
         statusLabel.text = message
         statusLabel.setTextColor(MaterialColors.getColor(
             statusLabel,
-            com.google.android.material.R.attr.colorError,
+            android.R.attr.colorError,
         ))
     }
 
