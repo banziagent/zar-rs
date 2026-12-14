@@ -1,0 +1,8 @@
+{
+    "files.eol": "\n",
+    "editor.formatOnSave": true,
+    "git.ignoreLimitWarning": true,
+    "plantuml.server": "https://www.plantuml.com/plantuml",
+    "python-envs.defaultEnvManager": "ms-python.python:pyenv",
+    "java.configuration.updateBuildConfiguration": "disabled"
+}
