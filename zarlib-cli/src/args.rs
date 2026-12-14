@@ -1008,8 +1008,8 @@ pub(crate) enum Command {
         #[arg(
             long,
             value_name = "POLICY",
-            default_value = "rename",
-            help = "Policy for case-only path collisions on case-insensitive filesystems: rename (default), first, latest, error, or ask"
+            default_value = "error",
+            help = "Policy for case-only path collisions on case-insensitive filesystems: error (default), rename, first, latest, or ask"
         )]
         collision: String,
         #[arg(

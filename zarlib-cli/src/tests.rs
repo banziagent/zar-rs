@@ -103,6 +103,15 @@ fn extraction_checksum_modes_parse_and_default_to_auto() {
 }
 
 #[test]
+fn extraction_collision_policy_defaults_to_error() {
+    let cli = Cli::try_parse_from(["zarc", "extract", "a.zar"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Extract { collision, .. } if collision == "error"
+    ));
+}
+
+#[test]
 fn extraction_checksum_modes_resolve_and_report_detection_failure() {
     use args::ChecksumRecheck;
     #[derive(Default)]

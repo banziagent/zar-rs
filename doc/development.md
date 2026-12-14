@@ -98,17 +98,3 @@ and directories. See the [streaming guide](./streaming.md) and the
 for limitations and a Linux bandwidth test. The
 [language-binding TCP examples](./streaming.md#language-binding-tcp-examples)
 use a simpler, separate protocol to transfer one selected entry.
-
-## AI assistance disclosure
-
-zar-rs is a new implementation based on an older project that was written
-entirely by hand. The code—including the application, tests, and workflows—and
-the documentation were generated using AI tools. GPT-6.1 Terra was used for
-most of the development, with GPT-6 Luna used for some parts.
-
-The project was developed over five weeks and contains approximately 222,000
-lines of code, including comments and excluding blank lines. Only small
-portions of the code have been manually reviewed; the entire codebase has not
-been reviewed. Functionality is supported by extensive
-[test coverage](./test-coverage.md) and manual testing. These tests provide
-evidence about the tested behavior, but do not replace a full code review.

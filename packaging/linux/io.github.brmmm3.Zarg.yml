@@ -20,22 +20,14 @@ modules:
   - name: zar-rs
     buildsystem: simple
     build-commands:
-      - |
-        if [ -x packaging/linux/flatpak-binaries/zarc ] &&
-           [ -x packaging/linux/flatpak-binaries/zarg ] &&
-           [ -x packaging/linux/flatpak-binaries/zarmount ] &&
-           [ -x packaging/linux/flatpak-binaries/zarmcp ]; then
-          install -Dm755 packaging/linux/flatpak-binaries/zarg /app/bin/zarg
-          install -Dm755 packaging/linux/flatpak-binaries/zarc /app/bin/zarc
-          install -Dm755 packaging/linux/flatpak-binaries/zarmount /app/bin/zarmount
-          install -Dm755 packaging/linux/flatpak-binaries/zarmcp /app/bin/zarmcp
-        else
-          cargo build --release --locked -p zarlib-cli -p zarlib-gui -p zarmount -p zarmcp
-          install -Dm755 target/release/zarg /app/bin/zarg
-          install -Dm755 target/release/zarc /app/bin/zarc
-          install -Dm755 target/release/zarmount /app/bin/zarmount
-          install -Dm755 target/release/zarmcp /app/bin/zarmcp
-        fi
+      - cargo build --release --locked -p zarlib-gui
+      - install -Dm755 target/release/zarg /app/bin/zarg
+      - cargo build --release --locked -p zarlib-cli
+      - install -Dm755 target/release/zarc /app/bin/zarc
+      - cargo build --release --locked -p zarmount
+      - install -Dm755 target/release/zarmount /app/bin/zarmount
+      - cargo build --release --locked -p zarmcp
+      - install -Dm755 target/release/zarmcp /app/bin/zarmcp
       - install -Dm644 zarlib-gui/data/zarg.desktop /app/share/applications/io.github.brmmm3.Zarg.desktop
       - sed -i 's/^Icon=.*/Icon=io.github.brmmm3.Zarg/' /app/share/applications/io.github.brmmm3.Zarg.desktop
       - install -Dm644 zarlib-gui/data/zarg-error.desktop /app/share/applications/zarg-error.desktop
@@ -57,13 +49,7 @@ modules:
       - install -Dm644 doc/media/zarg-extract-general.png /app/share/screenshots/zarg-extract-general.png
       - install -Dm644 doc/media/zarg-passwords.png /app/share/screenshots/zarg-passwords.png
     sources:
-      - type: dir
-        path: ../..
-        skip:
-          - .git
-          - target
-          - testdata
-          - testresults
-          - dist
-          - bindings/jzarlib-ffm/target
-          - bindings/jzarlib-jni/target
+      - type: git
+        url: https://github.com/brmmm3/zar-rs.git
+        tag: 0.21.0
+        commit: b72eec016573f49f3c37d59f2f0906d20801c4c8
