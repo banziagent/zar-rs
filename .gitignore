@@ -28,6 +28,9 @@ obj/
 dist/
 node_modules/
 bindings/luazarlib/build/
+bindings/android/build/
+apps/zarlib-android-example/app/build/
+.gradle/
 
 # Swift package build output
 .build/

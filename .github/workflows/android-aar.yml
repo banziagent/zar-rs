@@ -1,0 +1,53 @@
+name: Android AAR
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-aar:
+    name: Build Android AAR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: "ndk;28.2.13676358 platforms;android-35 build-tools;35.0.0"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d # v4
+        with:
+          gradle-version: "8.13"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # zizmor: ignore[unpinned-uses]
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Set Android NDK path
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Assemble AAR
+        run: gradle --no-daemon -p bindings/android assembleRelease
+      - name: Build example Android app
+        run: gradle --no-daemon -p apps/zarlib-android-example :app:assembleDebug
+      - name: Verify AAR native ABIs
+        shell: bash
+        run: |
+          aar=$(find bindings/android/build/outputs/aar -maxdepth 1 -name '*-release.aar' -print -quit)
+          test -n "$aar"
+          entries=$(unzip -Z1 "$aar")
+          for abi in arm64-v8a x86_64; do
+            grep -Fxq "jni/$abi/libczarlib.so" <<< "$entries"
+            grep -Fxq "jni/$abi/libzarlib_jni.so" <<< "$entries"
+          done
