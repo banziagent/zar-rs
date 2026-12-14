@@ -1,6 +1,6 @@
 plugins {
-    id("com.android.library") version "8.13.2"
-    id("org.jetbrains.kotlin.android") version "2.2.21"
+    id("com.android.library")
+    id("org.jetbrains.kotlin.android")
 }
 
 val repoRoot = projectDir.resolve("../..").canonicalFile
