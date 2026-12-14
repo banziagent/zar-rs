@@ -12,6 +12,7 @@ Thumbs.db
 testresults/
 .VSCodeCounter/
 *.zar
+*.snap
 *.zip
 *.7z
 *.gz
@@ -34,6 +35,7 @@ apps/zarlib-android-example/app/build/
 # Swift package build output
 .build/
 .swiftpm/
+.flatpak-builder/
 
 create-jzarlib-deploy.sh
 
@@ -50,3 +52,4 @@ testdata/linux-6.18.67-built/
 tmpdata/
 userdata/
 repo/
+.directory

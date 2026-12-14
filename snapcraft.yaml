@@ -1,12 +1,13 @@
-name: zar
+name: zar-rs
 base: core24
 version: "0.21.0"
 summary: Create, update, browse and extract ZAR archives
 description: |
-  ZAR Archive Manager and command-line tools for working with ZAR archives.
-  ZAR is a modern replacement for zip/7z/tar.gz/tar.xz with fast parallel zstd compression,
-  instant random access, commit-based history, deduplication, FUSE mounting (`zarmount`)
+  ZAR is a modern alternative to zip/7z/tar.gz/tar.xz with fast parallel zstd (de-)compression,
+  instant random access, commit-based history, deduplication, FUSE mounting (`zarmount`),
   and streaming support.
+  
+  This package contains the ZAR Archive Manager and command-line tools for working with ZAR archives.
 grade: devel
 confinement: classic
 source-code:
@@ -18,7 +19,7 @@ issues:
   - https://github.com/brmmm3/zar-rs/issues
 website:
   - https://github.com/brmmm3/zar-rs
-icon: zarlib-gui/assets/zarg-icon.png
+icon: source/zarlib-gui/assets/zarg-icon.png
 type: app
 platforms:
   amd64:
@@ -34,75 +35,63 @@ platforms:
       - arm64
 
 parts:
-  zarc:
+  zar-rs:
     plugin: rust
-    source: .
-    rust-path:
-      - zarlib-cli
-    rust-channel: stable
-    rust-ignore-toolchain-file: true
-    rust-inherit-ldflags: true
-    build-environment:
-      - LDFLAGS: >
-          -Wl,-rpath=\$ORIGIN/lib:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR
-          -Wl,--dynamic-linker=$(case "$CRAFT_ARCH_TRIPLET_BUILD_FOR" in x86_64-linux-gnu) printf /snap/core24/current/lib64/ld-linux-x86-64.so.2 ;; aarch64-linux-gnu) printf /snap/core24/current/lib/ld-linux-aarch64.so.1 ;; *) exit 1 ;; esac)
-
-  zarg:
-    plugin: rust
-    source: .
-    rust-path:
-      - zarlib-gui
-    rust-channel: stable
-    rust-ignore-toolchain-file: true
-    rust-inherit-ldflags: true
-    build-environment:
-      - LDFLAGS: >
-          -Wl,-rpath=\$ORIGIN/lib:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR
-          -Wl,--dynamic-linker=$(case "$CRAFT_ARCH_TRIPLET_BUILD_FOR" in x86_64-linux-gnu) printf /snap/core24/current/lib64/ld-linux-x86-64.so.2 ;; aarch64-linux-gnu) printf /snap/core24/current/lib/ld-linux-aarch64.so.1 ;; *) exit 1 ;; esac)
-    build-packages:
-      - pkg-config
-      - libwayland-dev
-      - libxkbcommon-dev
-      - libxcb1-dev
-    stage-packages:
-      - libxau6
-      - libxdmcp6
-      - libxcb1
-
-  zarmount:
-    plugin: rust
-    source: .
-    rust-path:
-      - zarmount
-    rust-channel: stable
-    rust-ignore-toolchain-file: true
-    rust-inherit-ldflags: true
-    build-environment:
-      - LDFLAGS: >
-          -Wl,-rpath=\$ORIGIN/lib:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR
-          -Wl,--dynamic-linker=$(case "$CRAFT_ARCH_TRIPLET_BUILD_FOR" in x86_64-linux-gnu) printf /snap/core24/current/lib64/ld-linux-x86-64.so.2 ;; aarch64-linux-gnu) printf /snap/core24/current/lib/ld-linux-aarch64.so.1 ;; *) exit 1 ;; esac)
-    build-packages:
-      - pkg-config
-      - libwayland-dev
-      - libxkbcommon-dev
-
-  zarmcp:
-    plugin: rust
-    source: .
-    rust-path:
-      - zarmcp
-    rust-channel: stable
-    rust-ignore-toolchain-file: true
-    rust-inherit-ldflags: true
-    build-environment:
-      - LDFLAGS: >
-          -Wl,-rpath=\$ORIGIN/lib:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR
-          -Wl,--dynamic-linker=$(case "$CRAFT_ARCH_TRIPLET_BUILD_FOR" in x86_64-linux-gnu) printf /snap/core24/current/lib64/ld-linux-x86-64.so.2 ;; aarch64-linux-gnu) printf /snap/core24/current/lib/ld-linux-aarch64.so.1 ;; *) exit 1 ;; esac)
-
-  desktop-assets:
-    plugin: nil
-    source: .
+    source: source
+    rust-ignore-toolchain-file: false
     override-build: |
+      cd "$CRAFT_PART_SRC"
+      case "$CRAFT_ARCH_TRIPLET_BUILD_FOR" in
+        x86_64-linux-gnu)
+          rust_target=x86_64-unknown-linux-gnu
+          dynamic_linker=/snap/core24/current/lib64/ld-linux-x86-64.so.2
+          ;;
+        aarch64-linux-gnu)
+          rust_target=aarch64-unknown-linux-gnu
+          dynamic_linker=/snap/core24/current/lib/ld-linux-aarch64.so.1
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          dpkg --add-architecture arm64
+          sed -i '/^Types: deb$/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' \
+            'Types: deb' \
+            'URIs: http://ports.ubuntu.com/ubuntu-ports/' \
+            'Suites: noble noble-updates noble-backports noble-security' \
+            'Components: main universe restricted multiverse' \
+            'Architectures: arm64' \
+            'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+            > /etc/apt/sources.list.d/arm64.sources
+          apt-get update
+          apt-get install --yes --no-install-recommends libxcb1-dev:arm64
+          ;;
+        *) echo "Unsupported architecture: $CRAFT_ARCH_TRIPLET_BUILD_FOR" >&2; exit 1 ;;
+      esac
+      host_rust_target="$(rustc -vV | sed -n 's/^host: //p')"
+      if [[ "$rust_target" != "$host_rust_target" ]]; then
+        rustup target add "$rust_target"
+      fi
+      target_rustflags_var="CARGO_TARGET_${rust_target^^}_RUSTFLAGS"
+      target_rustflags_var="${target_rustflags_var//-/_}"
+      printf -v "$target_rustflags_var" '%s' \
+        "-C link-arg=-Wl,-rpath=\$ORIGIN/lib:\$ORIGIN/../usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR -C link-arg=-Wl,--dynamic-linker=$dynamic_linker"
+      export "$target_rustflags_var"
+      cargo build --release --locked --target "$rust_target" --bins \
+        -p zarlib-cli -p zarlib-gui -p zarmount -p zarmcp
+      install -Dm755 "target/$rust_target/release/zarc" "$CRAFT_PART_INSTALL/bin/zarc"
+      install -Dm755 "target/$rust_target/release/zarg" "$CRAFT_PART_INSTALL/bin/zarg"
+      install -Dm755 "target/$rust_target/release/zarmount" "$CRAFT_PART_INSTALL/bin/zarmount"
+      install -Dm755 "target/$rust_target/release/zarmcp" "$CRAFT_PART_INSTALL/bin/zarmcp"
+      runtime_lib_dir="/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR"
+      snap_lib_dir="$CRAFT_PART_INSTALL/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR"
+      mkdir -p "$snap_lib_dir"
+      cp -a "$runtime_lib_dir"/libxcb.so.1* "$snap_lib_dir/"
+      cp -a "$runtime_lib_dir"/libXau.so.6* "$snap_lib_dir/"
+      cp -a "$runtime_lib_dir"/libXdmcp.so.6* "$snap_lib_dir/"
+      for library in "$snap_lib_dir"/libXau.so.6.* "$snap_lib_dir"/libXdmcp.so.6.*; do
+        patchelf --set-rpath "/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR" "$library"
+      done
+      for library in "$snap_lib_dir"/libxcb.so.1.*; do
+        patchelf --set-rpath "\$ORIGIN:/snap/core24/current/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR" "$library"
+      done
       install -Dm644 "$CRAFT_PART_SRC/zarlib-gui/data/zarg.desktop" \
         "$CRAFT_PART_INSTALL/usr/share/applications/io.github.brmmm3.Zarg.desktop"
       install -Dm644 "$CRAFT_PART_SRC/zarlib-gui/data/zarg-error.desktop" \
@@ -117,37 +106,25 @@ parts:
         "$CRAFT_PART_INSTALL/usr/share/mime/packages/zar-rs.xml"
       install -Dm644 "$CRAFT_PART_SRC/packaging/linux/io.github.brmmm3.Zarg.metainfo.xml" \
         "$CRAFT_PART_INSTALL/usr/share/metainfo/io.github.brmmm3.Zarg.metainfo.xml"
+    build-packages:
+      - pkg-config
+      - gcc-aarch64-linux-gnu
+      - libc6-dev-arm64-cross
+      - libwayland-dev
+      - libxkbcommon-dev
+      - libxcb1-dev
+      - patchelf
 
 apps:
   zarg:
     command: bin/zarg
     desktop: usr/share/applications/io.github.brmmm3.Zarg.desktop
-    plugs:
-      - home
-      - removable-media
-      - wayland
-      - x11
-      - desktop
-      - desktop-legacy
-      - opengl
 
   zarc:
     command: bin/zarc
-    plugs:
-      - home
 
   zarmount:
     command: bin/zarmount
-    plugs:
-      - home
-      - removable-media
-      - wayland
-      - x11
-      - desktop
-      - desktop-legacy
-      - opengl
 
   zarmcp:
     command: bin/zarmcp
-    plugs:
-      - home
