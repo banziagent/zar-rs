@@ -14,9 +14,9 @@ and `x86_64`.
 ## Build and run
 
 Install JDK 17, Gradle 9.9.4, Android SDK Platform 35, Android SDK Build Tools
-36.0.0, Android NDK 30.0.16248370 (r30), and the Rust targets `aarch64-linux-android` and
-`x86_64-linux-android`. Set
-`ANDROID_NDK_HOME`, then build from the repository root:
+36.0.0, Android NDK 30.0.16248370 (r30), and the Rust targets
+`aarch64-linux-android` and `x86_64-linux-android`. Set `ANDROID_NDK_HOME`,
+then build from the repository root:
 
 ```sh
 export ANDROID_NDK_HOME=/path/to/android-ndk-r30

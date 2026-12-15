@@ -53,3 +53,6 @@ tmpdata/
 userdata/
 repo/
 .directory
+apps/zarlib-android-example/local.properties
+apps/zarlib-android-example/gradle/wrapper/gradle-wrapper.properties
+apps/zarlib-android-example/build/
