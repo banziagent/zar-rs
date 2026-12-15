@@ -7,15 +7,23 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.text.TextUtils
+import android.text.format.Formatter
 import android.view.Gravity
 import android.view.View
+import android.webkit.MimeTypeMap
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
 import android.widget.TextView
+import android.util.TypedValue
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.documentfile.provider.DocumentFile
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
@@ -27,6 +35,7 @@ import org.zar.jarlib.jni.ZarLibrary
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -38,11 +47,26 @@ private data class ArchiveEntry(
     val size: Long,
 )
 
+private data class DirectorySummary(
+    val itemCount: Int,
+    val size: Long,
+)
+
 private data class LoadedArchive(
     val file: File,
     val displayName: String,
     val entries: List<ArchiveEntry>,
 )
+
+private data class PendingExtraction(
+    val archive: LoadedArchive,
+    val selectedEntries: List<ArchiveEntry>,
+)
+
+private sealed interface ArchiveInput {
+    data class Files(val uris: List<Uri>) : ArchiveInput
+    data class Folder(val uri: Uri) : ArchiveInput
+}
 
 class MainActivity : AppCompatActivity() {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
@@ -52,12 +76,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var createSourcePicker: ActivityResultLauncher<Array<String>>
     private lateinit var createFolderPicker: ActivityResultLauncher<Uri?>
     private lateinit var createOutputPicker: ActivityResultLauncher<String>
-    private lateinit var extractOutputPicker: ActivityResultLauncher<String>
+    private lateinit var extractDestinationPicker: ActivityResultLauncher<Uri?>
     private lateinit var passwordField: TextInputEditText
     private lateinit var archiveLabel: TextView
     private lateinit var statusLabel: TextView
     private lateinit var progress: ProgressBar
     private lateinit var entriesList: LinearLayout
+    private lateinit var breadcrumbScroll: HorizontalScrollView
+    private lateinit var breadcrumbs: LinearLayout
+    private lateinit var archiveBackCallback: OnBackPressedCallback
     private lateinit var extractButton: MaterialButton
     private lateinit var cancelButton: MaterialButton
     private lateinit var openButton: MaterialButton
@@ -65,24 +92,36 @@ class MainActivity : AppCompatActivity() {
     private lateinit var createFolderButton: MaterialButton
 
     private var currentArchive: LoadedArchive? = null
-    private var selectedEntry: ArchiveEntry? = null
-    private var pendingCreateSource: Uri? = null
-    private var pendingCreateSourceIsTree = false
+    private var currentDirectory = ""
+    private val selectedEntries = linkedMapOf<String, ArchiveEntry>()
+    private var pendingExtraction: PendingExtraction? = null
+    private var pendingArchiveInput: ArchiveInput? = null
     private var busy = false
     private var cancellation = AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        archiveBackCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                if (!busy) navigateTo(currentDirectory.substringBeforeLast('/', ""))
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, archiveBackCallback)
+
         openArchivePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) openArchive(uri) else showStatus("Open cancelled.")
         }
-        createSourcePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                pendingCreateSource = uri
-                pendingCreateSourceIsTree = false
-                val sourceName = displayName(uri)
-                createOutputPicker.launch(sourceName.substringBeforeLast('.', sourceName) + ".zar")
+        createSourcePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                pendingArchiveInput = ArchiveInput.Files(uris.toList())
+                val defaultName = if (uris.size == 1) {
+                    val sourceName = displayName(uris.first())
+                    sourceName.substringBeforeLast('.', sourceName) + ".zar"
+                } else {
+                    "archive.zar"
+                }
+                createOutputPicker.launch(defaultName)
             } else showStatus("Archive creation cancelled.")
         }
         createFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -92,8 +131,7 @@ class MainActivity : AppCompatActivity() {
                         uri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION,
                     )
-                    pendingCreateSource = uri
-                    pendingCreateSourceIsTree = true
+                    pendingArchiveInput = ArchiveInput.Folder(uri)
                     val folderName = DocumentFile.fromTreeUri(this, uri)?.name ?: "archive"
                     createOutputPicker.launch("$folderName.zar")
                 } catch (exception: SecurityException) {
@@ -102,26 +140,36 @@ class MainActivity : AppCompatActivity() {
             } else showStatus("Archive creation cancelled.")
         }
         createOutputPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val source = pendingCreateSource
-            val sourceIsTree = pendingCreateSourceIsTree
-            pendingCreateSource = null
-            pendingCreateSourceIsTree = false
-            if (uri != null && source != null) createArchive(source, uri, sourceIsTree)
+            val input = pendingArchiveInput
+            pendingArchiveInput = null
+            if (uri != null && input != null) createArchive(input, uri)
             else {
-                if (source != null && sourceIsTree) releaseTreePermission(source)
+                if (input is ArchiveInput.Folder) releaseTreePermission(input.uri)
                 if (uri == null) showStatus("Archive creation cancelled.")
             }
         }
-        extractOutputPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val archive = currentArchive
-            val entry = selectedEntry
-            if (uri != null && archive != null && entry != null) extractEntry(archive, entry, uri)
-            else if (uri == null) showStatus("Extraction cancelled.")
+        extractDestinationPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            val pending = pendingExtraction
+            pendingExtraction = null
+            if (uri == null) {
+                showStatus("Extraction cancelled.")
+            } else if (pending == null) {
+                showError("No archive extraction is pending.")
+            } else {
+                try {
+                    val permissionFlags =
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    contentResolver.takePersistableUriPermission(uri, permissionFlags)
+                    extractToFolder(pending.archive, pending.selectedEntries, uri, permissionFlags)
+                } catch (exception: SecurityException) {
+                    showError(exception.message ?: "Could not access the selected folder.")
+                }
+            }
         }
 
         setContentView(createContent())
         renderArchive()
-        showStatus("Open a ZAR archive or create one from a file.")
+        showStatus("Open a ZAR archive or create one from files or a folder.")
     }
 
     override fun onDestroy() {
@@ -144,7 +192,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
         }, matchWidth())
         content.addView(TextView(this).apply {
-            text = "Open and browse an archive, extract a file, or create an archive from a file or folder."
+            text = "Open and browse an archive, extract a file, or create an archive from files or a folder."
             textSize = 15f
             setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
             setPadding(0, dp(4), 0, dp(12))
@@ -159,7 +207,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(openButton, verticalButtonParams())
 
         createButton = MaterialButton(this).apply {
-            text = "Create archive from a file"
+            text = "Create archive from files"
             setOnClickListener {
                 createSourcePicker.launch(arrayOf("*/*"))
             }
@@ -212,18 +260,32 @@ class MainActivity : AppCompatActivity() {
             setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
         }, matchWidth())
 
+        breadcrumbs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        breadcrumbScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(breadcrumbs, FrameLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+        }
+        content.addView(breadcrumbScroll, matchWidth())
+
         entriesList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         content.addView(entriesList, matchWidth())
 
         extractButton = MaterialButton(this).apply {
-            text = "Extract selected file"
+            text = "Extract archive"
             setOnClickListener {
                 val archive = currentArchive
-                val entry = selectedEntry
-                if (archive != null && entry?.type == "file") {
-                    extractOutputPicker.launch(entry.path.substringAfterLast('/'))
+                if (archive != null && !busy) {
+                    pendingExtraction = PendingExtraction(archive, selectedEntries.values.toList())
+                    extractDestinationPicker.launch(null)
                 }
             }
         }
@@ -265,29 +327,35 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun createArchive(source: Uri, destination: Uri, sourceIsTree: Boolean) {
+    private fun createArchive(input: ArchiveInput, destination: Uri) {
         showStatus("Creating archive…")
         runOperation(
             work = { cancelled ->
                 val stagedDirectory = File(cacheDir, "zar-input-${UUID.randomUUID()}")
                 if (!stagedDirectory.mkdir()) throw IOException("Could not create temporary input folder")
-                val sourceName = if (sourceIsTree) {
-                    DocumentFile.fromTreeUri(this, source)?.name ?: "input"
-                } else {
-                    displayName(source)
-                }
-                    .substringAfterLast('/')
-                    .substringAfterLast('\\')
-                    .takeIf { it.isNotBlank() && it != "." && it != ".." }
-                    ?: "input"
-                val stagedInput = File(stagedDirectory, sourceName)
                 val stagedArchive = File(cacheDir, "zar-create-${UUID.randomUUID()}.zar")
                 try {
-                    if (sourceIsTree) copyTreeToDirectory(source, stagedInput, cancelled)
-                    else copyUriToFile(source, stagedInput, cancelled)
+                    val inputPaths = when (input) {
+                        is ArchiveInput.Files -> {
+                            val names = mutableSetOf<String>()
+                            input.uris.map { source ->
+                                val name = uniqueStagedInputName(displayName(source), names)
+                                val stagedInput = File(stagedDirectory, name)
+                                copyUriToFile(source, stagedInput, cancelled)
+                                stagedInput.absolutePath
+                            }
+                        }
+                        is ArchiveInput.Folder -> {
+                            val folderName = DocumentFile.fromTreeUri(this, input.uri)?.name ?: "input"
+                            val stagedName = uniqueStagedInputName(folderName, mutableSetOf())
+                            val stagedInput = File(stagedDirectory, stagedName)
+                            copyTreeToDirectory(input.uri, stagedInput, cancelled)
+                            listOf(stagedInput.absolutePath)
+                        }
+                    }
                     val request = JSONObject()
                         .put("archive", stagedArchive.absolutePath)
-                        .put("paths", JSONArray().put(stagedInput.absolutePath))
+                        .put("paths", JSONArray(inputPaths))
                     ZarLibrary.executeJson("create_archive", request.toString(), callbacks(cancelled))
                     checkNotCancelled(cancelled)
                     copyFileToUri(stagedArchive, destination, cancelled)
@@ -297,7 +365,7 @@ class MainActivity : AppCompatActivity() {
                     throw exception
                 } finally {
                     stagedDirectory.deleteRecursively()
-                    if (sourceIsTree) releaseTreePermission(source)
+                    if (input is ArchiveInput.Folder) releaseTreePermission(input.uri)
                 }
             },
             onSuccess = { loaded ->
@@ -307,34 +375,51 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun extractEntry(archive: LoadedArchive, entry: ArchiveEntry, destination: Uri) {
-        showStatus("Extracting ${entry.path}…")
+    private fun extractToFolder(
+        archive: LoadedArchive,
+        selected: List<ArchiveEntry>,
+        destination: Uri,
+        permissionFlags: Int,
+    ) {
+        showStatus(if (selected.isEmpty()) "Extracting archive…" else "Extracting selected items…")
         val password = passwordField.text?.toString().orEmpty()
         runOperation(
             work = { cancelled ->
                 val outputDirectory = File(cacheDir, "zar-extract-${UUID.randomUUID()}")
-                if (!outputDirectory.mkdir()) throw IOException("Could not create temporary extraction folder")
                 try {
+                    if (!outputDirectory.mkdir()) throw IOException("Could not create temporary extraction folder")
+                    val includeFiles = JSONArray()
+                    val includeFolders = JSONArray()
+                    selected.forEach { entry ->
+                        when (entry.type) {
+                            "file" -> includeFiles.put(escapeFilterPath(entry.path))
+                            "directory" -> includeFolders.put(escapeFilterPath(entry.path))
+                            else -> throw IOException("Unsupported selection: ${entry.path}")
+                        }
+                    }
                     val request = JSONObject()
                         .put("archive", archive.file.absolutePath)
                         .put("destination", outputDirectory.absolutePath)
-                        .put("include_files", JSONArray().put(escapeFilterPath(entry.path)))
+                    if (selected.isNotEmpty()) {
+                        request.put("include_files", includeFiles)
+                        request.put("include_folders", includeFolders)
+                    }
                     addPassword(request, password)
                     ZarLibrary.executeJson("extract_archive", request.toString(), callbacks(cancelled))
                     checkNotCancelled(cancelled)
 
-                    val outputRoot = outputDirectory.canonicalFile.toPath()
-                    val extracted = outputRoot.resolve(entry.path).normalize()
-                    if (!extracted.startsWith(outputRoot) || !extracted.toFile().isFile) {
-                        throw IOException("The selected file was not extracted")
-                    }
-                    copyFileToUri(extracted.toFile(), destination, cancelled)
-                    entry.path
+                    val root = DocumentFile.fromTreeUri(this, destination)
+                        ?: throw IOException("Could not open the selected destination folder")
+                    if (!root.isDirectory) throw IOException("The selected destination is not a folder")
+                    val extractionRoot = outputDirectory.canonicalFile
+                    copyDirectoryToTree(extractionRoot, root, extractionRoot, cancelled)
+                    if (selected.isEmpty()) "archive" else "${selected.size} selected items"
                 } finally {
                     outputDirectory.deleteRecursively()
+                    releaseTreePermission(destination, permissionFlags)
                 }
             },
-            onSuccess = { path -> showStatus("Extracted $path.") },
+            onSuccess = { label -> showStatus("Extracted $label.") },
         )
     }
 
@@ -399,7 +484,8 @@ class MainActivity : AppCompatActivity() {
     private fun replaceArchive(loaded: LoadedArchive) {
         val previous = currentArchive?.file
         currentArchive = loaded
-        selectedEntry = null
+        currentDirectory = ""
+        selectedEntries.clear()
         renderArchive()
         if (previous != null && previous != loaded.file) previous.delete()
     }
@@ -407,40 +493,250 @@ class MainActivity : AppCompatActivity() {
     private fun renderArchive() {
         val archive = currentArchive
         archiveLabel.text = archive?.let { "Archive: ${it.displayName}" } ?: "No archive open"
+        renderBreadcrumbs(archive)
         entriesList.removeAllViews()
+        archiveBackCallback.isEnabled = archive != null && currentDirectory.isNotEmpty()
         if (archive == null || archive.entries.isEmpty()) {
             entriesList.addView(TextView(this).apply {
                 text = if (archive == null) "Choose an archive to view its contents."
+                else if (currentDirectory.isNotEmpty()) "This folder contains no entries."
                 else "This archive contains no entries."
                 setPadding(0, dp(4), 0, dp(8))
                 setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
             }, matchWidth())
         } else {
-            archive.entries.forEach { entry ->
-                val label = when (entry.type) {
-                    "file" -> "${entry.path}  ·  ${formatSize(entry.size)}"
-                    else -> "${entry.path}  ·  ${entry.type}"
-                }
-                val item = MaterialButton(this).apply {
-                    text = label
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    isEnabled = entry.type == "file" && !busy
-                    isCheckable = true
-                    isChecked = selectedEntry?.path == entry.path
-                    setOnClickListener {
-                        selectedEntry = entry
-                        statusLabel.setTextColor(MaterialColors.getColor(
-                            statusLabel,
-                            com.google.android.material.R.attr.colorOnSurfaceVariant,
+            val summaries = summarizeDirectories(archive.entries)
+            val visibleEntries = entriesInDirectory(archive.entries, currentDirectory)
+            visibleEntries.forEachIndexed { index, entry ->
+                entriesList.addView(createEntryRow(entry, summaries), matchWidth())
+                if (index < visibleEntries.lastIndex) {
+                    entriesList.addView(View(this).apply {
+                        setBackgroundColor(MaterialColors.getColor(
+                            this,
+                            com.google.android.material.R.attr.colorOutlineVariant,
                         ))
-                        showStatus(if (entry.type == "file") "Selected ${entry.path}." else "Only regular files can be extracted.")
-                        renderArchive()
-                    }
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
                 }
-                entriesList.addView(item, verticalSpacing())
+            }
+            if (visibleEntries.isEmpty()) {
+                entriesList.addView(TextView(this).apply {
+                    text = "This folder contains no entries."
+                    setPadding(0, dp(4), 0, dp(8))
+                    setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
+                }, matchWidth())
             }
         }
         syncControls()
+    }
+
+    private fun renderBreadcrumbs(archive: LoadedArchive?) {
+        breadcrumbs.removeAllViews()
+        if (archive == null) {
+            breadcrumbScroll.visibility = View.GONE
+            return
+        }
+        breadcrumbScroll.visibility = View.VISIBLE
+
+        val segments = currentDirectory.split('/').filter { it.isNotEmpty() }
+        addBreadcrumb(archive.displayName, "", segments.isEmpty())
+        var path = ""
+        segments.forEachIndexed { index, segment ->
+            breadcrumbs.addView(TextView(this).apply {
+                text = "›"
+                textSize = 16f
+                setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            path = if (path.isEmpty()) segment else "$path/$segment"
+            addBreadcrumb(segment, path, index == segments.lastIndex)
+        }
+        breadcrumbScroll.post { breadcrumbScroll.fullScroll(View.FOCUS_RIGHT) }
+    }
+
+    private fun addBreadcrumb(label: String, path: String, isCurrent: Boolean) {
+        breadcrumbs.addView(TextView(this).apply {
+            text = label
+            textSize = 14f
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            setTextColor(MaterialColors.getColor(
+                this,
+                if (isCurrent) com.google.android.material.R.attr.colorOnSurface
+                else android.R.attr.colorAccent,
+            ))
+            isClickable = !isCurrent && !busy
+            isFocusable = isClickable
+            if (isClickable) {
+                val selectableBackground = TypedValue()
+                if (theme.resolveAttribute(android.R.attr.selectableItemBackground, selectableBackground, true)) {
+                    setBackgroundResource(selectableBackground.resourceId)
+                }
+                setOnClickListener { navigateTo(path) }
+            }
+            contentDescription = if (isCurrent) label else "Navigate to $label"
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+    }
+
+    private fun entriesInDirectory(entries: List<ArchiveEntry>, directory: String): List<ArchiveEntry> {
+        val prefix = if (directory.isEmpty()) "" else "$directory/"
+        val visible = linkedMapOf<String, ArchiveEntry>()
+        entries.forEach { entry ->
+            val normalizedPath = entry.path.trimEnd('/')
+            if (!normalizedPath.startsWith(prefix)) return@forEach
+            val relativePath = normalizedPath.removePrefix(prefix)
+            if (relativePath.isEmpty()) return@forEach
+
+            val separator = relativePath.indexOf('/')
+            if (separator >= 0) {
+                val childDirectory = prefix + relativePath.substring(0, separator)
+                visible.putIfAbsent(childDirectory, ArchiveEntry(childDirectory, "directory", 0L))
+            } else {
+                visible[normalizedPath] = entry.copy(path = normalizedPath)
+            }
+        }
+        return visible.values.sortedWith(
+            compareBy<ArchiveEntry>({ it.type != "directory" }, { it.path.substringAfterLast('/').lowercase() }),
+        )
+    }
+
+    private fun navigateTo(directory: String) {
+        if (busy || currentArchive == null || directory == currentDirectory) return
+        currentDirectory = directory
+        renderArchive()
+        showStatus(if (directory.isEmpty()) "Showing archive contents." else "Opened $directory.")
+    }
+
+    private fun createEntryRow(
+        entry: ArchiveEntry,
+        summaries: Map<String, DirectorySummary>,
+    ): View {
+        val isDirectory = entry.type == "directory"
+        val selected = selectedEntries.containsKey(entry.path)
+        val summary = summaries[entry.path]
+        val size = if (isDirectory) summary?.size ?: 0L else entry.size
+        val displayName = entry.path.substringAfterLast('/')
+        val detail = when {
+            isDirectory -> "${summary?.itemCount ?: 0} items"
+            entry.type == "file" -> entry.path.substringBeforeLast('/', "").ifEmpty { "File" }
+            else -> entry.type
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(68)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setBackgroundColor(
+                if (selected) {
+                    MaterialColors.getColor(this, com.google.android.material.R.attr.colorSecondaryContainer)
+                } else {
+                    MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurface)
+                },
+            )
+            val selectableBackground = TypedValue()
+            if (theme.resolveAttribute(android.R.attr.selectableItemBackground, selectableBackground, true)) {
+                foreground = getDrawable(selectableBackground.resourceId)
+            }
+            isEnabled = !busy && (entry.type == "file" || isDirectory)
+            isClickable = isEnabled
+            isFocusable = isEnabled
+            isSelected = selected
+            contentDescription = if (isDirectory) {
+                "$displayName, folder, ${summary?.itemCount ?: 0} items, ${formatSize(size)}"
+            } else {
+                "${entry.path}, ${formatSize(size)}"
+            }
+            setOnClickListener {
+                if (!busy) {
+                    if (isDirectory) {
+                        navigateTo(entry.path)
+                    } else if (entry.type == "file") {
+                        updateEntrySelection(entry, !selected)
+                    }
+                }
+            }
+        }
+
+        val icon = TextView(this).apply {
+            text = if (isDirectory) "📁" else "📄"
+            textSize = 26f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        row.addView(icon, LinearLayout.LayoutParams(dp(42), LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        labels.addView(TextView(this).apply {
+            text = displayName
+            textSize = 17f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
+        }, matchWidth())
+        labels.addView(TextView(this).apply {
+            text = detail
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
+        }, matchWidth())
+        row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        row.addView(CheckBox(this).apply {
+            isChecked = selected
+            isEnabled = !busy && (entry.type == "file" || isDirectory)
+            contentDescription = "Select $displayName"
+            setOnCheckedChangeListener { _, isChecked ->
+                updateEntrySelection(entry, isChecked)
+            }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+
+        row.addView(TextView(this).apply {
+            text = formatSize(size)
+            textSize = 14f
+            maxLines = 1
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(12)
+        })
+
+        return row
+    }
+
+    private fun summarizeDirectories(entries: List<ArchiveEntry>): Map<String, DirectorySummary> {
+        val childNames = mutableMapOf<String, MutableSet<String>>()
+        val directorySizes = mutableMapOf<String, Long>()
+
+        entries.forEach { entry ->
+            val segments = entry.path.split('/')
+            for (index in 1 until segments.size) {
+                val directory = segments.take(index).joinToString("/")
+                childNames.getOrPut(directory) { mutableSetOf() }.add(segments[index])
+                if (entry.type == "file") {
+                    val current = directorySizes[directory] ?: 0L
+                    directorySizes[directory] =
+                        if (entry.size > Long.MAX_VALUE - current) Long.MAX_VALUE else current + entry.size
+                }
+            }
+            if (entry.type == "directory") {
+                childNames.getOrPut(entry.path) { mutableSetOf() }
+            }
+        }
+
+        return childNames.mapValues { (path, names) ->
+            DirectorySummary(names.size, directorySizes[path] ?: 0L)
+        }
     }
 
     private fun setBusy(value: Boolean) {
@@ -450,17 +746,30 @@ class MainActivity : AppCompatActivity() {
         cancelButton.isEnabled = value
         cancelButton.text = "Cancel operation"
         passwordField.isEnabled = !value
+        renderArchive()
         syncControls()
         if (value) statusLabel.setTextColor(
             MaterialColors.getColor(statusLabel, com.google.android.material.R.attr.colorOnSurfaceVariant),
         )
     }
 
+    private fun updateEntrySelection(entry: ArchiveEntry, selected: Boolean) {
+        if (busy) return
+        if (selected) selectedEntries[entry.path] = entry else selectedEntries.remove(entry.path)
+        showStatus(if (selectedEntries.isEmpty()) "No items selected." else "${selectedEntries.size} items selected.")
+        renderArchive()
+    }
+
     private fun syncControls() {
         openButton.isEnabled = !busy
         createButton.isEnabled = !busy
         createFolderButton.isEnabled = !busy
-        extractButton.isEnabled = !busy && selectedEntry?.type == "file"
+        extractButton.text = if (selectedEntries.isEmpty()) {
+            "Extract archive"
+        } else {
+            "Extract selected items (${selectedEntries.size})"
+        }
+        extractButton.isEnabled = !busy && currentArchive != null
     }
 
     private fun showStatus(message: String) {
@@ -486,6 +795,23 @@ class MainActivity : AppCompatActivity() {
             FileOutputStream(destination).use { output ->
                 copyCancellable(source, output, cancelled)
             }
+        }
+    }
+
+    private fun uniqueStagedInputName(name: String, usedNames: MutableSet<String>): String {
+        val baseName = name.substringAfterLast('/').substringAfterLast('\\')
+            .takeIf { it.isNotBlank() && it != "." && it != ".." }
+            ?: "input"
+        if (usedNames.add(baseName)) return baseName
+
+        val extensionStart = baseName.lastIndexOf('.').takeIf { it > 0 } ?: baseName.length
+        val stem = baseName.substring(0, extensionStart)
+        val extension = baseName.substring(extensionStart)
+        var suffix = 2
+        while (true) {
+            val candidate = "$stem ($suffix)$extension"
+            if (usedNames.add(candidate)) return candidate
+            suffix++
         }
     }
 
@@ -520,8 +846,53 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun releaseTreePermission(uri: Uri) {
-        contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    private fun releaseTreePermission(
+        uri: Uri,
+        flags: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION,
+    ) {
+        contentResolver.releasePersistableUriPermission(uri, flags)
+    }
+
+    private fun copyDirectoryToTree(
+        source: File,
+        destination: DocumentFile,
+        extractionRoot: File,
+        cancelled: AtomicBoolean,
+    ) {
+        val children = source.listFiles()
+            ?: throw IOException("Could not list extracted files")
+        for (child in children) {
+            checkNotCancelled(cancelled)
+            if (Files.isSymbolicLink(child.toPath()) ||
+                !child.canonicalFile.toPath().startsWith(extractionRoot.toPath())
+            ) {
+                throw IOException("Unsupported extracted path: ${child.name}")
+            }
+            val name = child.name
+            when {
+                child.isDirectory -> {
+                    val existing = destination.findFile(name)
+                    if (existing != null && !existing.isDirectory) {
+                        throw IOException("A file already exists at $name")
+                    }
+                    val target = existing ?: destination.createDirectory(name)
+                        ?: throw IOException("Could not create destination folder $name")
+                    copyDirectoryToTree(child, target, extractionRoot, cancelled)
+                }
+                child.isFile -> {
+                    if (destination.findFile(name) != null) {
+                        throw IOException("A file already exists at $name")
+                    }
+                    val extension = name.substringAfterLast('.', "").lowercase()
+                    val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+                        ?: "application/octet-stream"
+                    val target = destination.createFile(mimeType, name)
+                        ?: throw IOException("Could not create destination file $name")
+                    copyFileToUri(child, target.uri, cancelled)
+                }
+                else -> throw IOException("Unsupported extracted item: $name")
+            }
+        }
     }
 
     private fun copyFileToUri(source: File, destination: Uri, cancelled: AtomicBoolean) {
@@ -574,11 +945,7 @@ class MainActivity : AppCompatActivity() {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "archive.zar"
     }
 
-    private fun formatSize(size: Long): String = when {
-        size < 1024 -> "$size B"
-        size < 1024 * 1024 -> "%.1f KiB".format(size / 1024.0)
-        else -> "%.1f MiB".format(size / (1024.0 * 1024.0))
-    }
+    private fun formatSize(size: Long): String = Formatter.formatShortFileSize(this, size.coerceAtLeast(0L))
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 

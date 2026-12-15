@@ -4,8 +4,8 @@ This minimal Android app demonstrates the Kotlin AAR in
 [`bindings/android`](../../bindings/android/README.md). It can:
 
 - Open and browse a `.zar` archive through Android's document picker.
-- Create an archive from a selected file or folder and save it through the document picker.
-- Extract a selected regular file from an archive to a chosen document.
+- Create an archive from multiple selected files or a folder. Choose the output folder and archive filename through the document picker.
+- Extract the whole archive or multiple selected files and folders to a chosen destination folder.
 - Open password-protected archives by entering the archive password before opening.
 
 The app and binding require Android API 33 or newer and support `arm64-v8a`
@@ -28,7 +28,7 @@ project includes the local AAR project and builds its JNI libraries as part of
 the app build.
 
 The example uses Android's Storage Access Framework to select files and folders
-and to choose output documents. Those user-granted URI permissions provide the
-required read/write access; the app does not request broad filesystem
-permissions. Selected content is staged in app-private temporary storage
-before calling the native archive API.
+and to choose output destinations. Those user-granted URI permissions provide
+the required read/write access; the app does not request broad filesystem
+permissions. Selected content and extracted entries are staged in app-private
+temporary storage while the native archive API runs.
