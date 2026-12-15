@@ -1,14 +1,22 @@
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.OutputDirectory
+
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
+}
+
+abstract class BuildAndroidNativeTask : Exec() {
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
 }
 
 val repoRoot = projectDir.resolve("../..").canonicalFile
 val generatedJniLibs = layout.buildDirectory.dir("generated/jniLibs")
 val generatedJniJava = layout.buildDirectory.dir("generated/jniJava")
 
-val buildAndroidNative by tasks.registering(Exec::class) {
-    val output = generatedJniLibs.get().asFile
+val buildAndroidNative = tasks.register<BuildAndroidNativeTask>("buildAndroidNative") {
+    outputDirectory.set(generatedJniLibs)
     inputs.files(
         fileTree(repoRoot) {
             include(
@@ -21,17 +29,16 @@ val buildAndroidNative by tasks.registering(Exec::class) {
             )
         },
     )
-    outputs.dir(output)
     workingDir(repoRoot)
     commandLine(
         "bash",
         repoRoot.resolve("bindings/android/build-android.sh").absolutePath,
         "--output",
-        output.absolutePath,
+        generatedJniLibs.get().asFile.absolutePath,
     )
 }
 
-val copyJniJava by tasks.registering(Sync::class) {
+val copyJniJava = tasks.register<Sync>("copyJniJava") {
     from(repoRoot.resolve("bindings/jzarlib-jni/src/main/java")) {
         include("org/zar/jarlib/jni/ZarException.java")
         include("org/zar/jarlib/jni/ZarLibrary.java")
@@ -42,18 +49,12 @@ val copyJniJava by tasks.registering(Sync::class) {
 android {
     namespace = "org.zar.jarlib.android"
     compileSdk = 35
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         minSdk = 33
         ndk {
             abiFilters += setOf("arm64-v8a", "x86_64")
-        }
-    }
-
-    sourceSets {
-        getByName("main") {
-            java.srcDir(generatedJniJava)
-            jniLibs.srcDir(generatedJniLibs)
         }
     }
 
@@ -69,6 +70,13 @@ kotlin {
     }
 }
 
-tasks.named("preBuild").configure {
-    dependsOn(buildAndroidNative, copyJniJava)
+androidComponents {
+    onVariants { variant ->
+        variant.sources.java?.addGeneratedSourceDirectory(copyJniJava) {
+            it.destinationDirectory
+        }
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(buildAndroidNative) {
+            it.outputDirectory
+        }
+    }
 }

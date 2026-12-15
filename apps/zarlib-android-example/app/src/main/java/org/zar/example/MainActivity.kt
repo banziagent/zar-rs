@@ -1,5 +1,6 @@
 package org.zar.example
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -15,6 +16,7 @@ import android.widget.TextView
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.documentfile.provider.DocumentFile
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.textfield.TextInputEditText
@@ -48,6 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var openArchivePicker: ActivityResultLauncher<Array<String>>
     private lateinit var createSourcePicker: ActivityResultLauncher<Array<String>>
+    private lateinit var createFolderPicker: ActivityResultLauncher<Uri?>
     private lateinit var createOutputPicker: ActivityResultLauncher<String>
     private lateinit var extractOutputPicker: ActivityResultLauncher<String>
     private lateinit var passwordField: TextInputEditText
@@ -59,10 +62,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cancelButton: MaterialButton
     private lateinit var openButton: MaterialButton
     private lateinit var createButton: MaterialButton
+    private lateinit var createFolderButton: MaterialButton
 
     private var currentArchive: LoadedArchive? = null
     private var selectedEntry: ArchiveEntry? = null
     private var pendingCreateSource: Uri? = null
+    private var pendingCreateSourceIsTree = false
     private var busy = false
     private var cancellation = AtomicBoolean(false)
 
@@ -75,15 +80,37 @@ class MainActivity : AppCompatActivity() {
         createSourcePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
                 pendingCreateSource = uri
+                pendingCreateSourceIsTree = false
                 val sourceName = displayName(uri)
                 createOutputPicker.launch(sourceName.substringBeforeLast('.', sourceName) + ".zar")
             } else showStatus("Archive creation cancelled.")
         }
+        createFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                    pendingCreateSource = uri
+                    pendingCreateSourceIsTree = true
+                    val folderName = DocumentFile.fromTreeUri(this, uri)?.name ?: "archive"
+                    createOutputPicker.launch("$folderName.zar")
+                } catch (exception: SecurityException) {
+                    showError(exception.message ?: "Could not access the selected folder.")
+                }
+            } else showStatus("Archive creation cancelled.")
+        }
         createOutputPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val source = pendingCreateSource
+            val sourceIsTree = pendingCreateSourceIsTree
             pendingCreateSource = null
-            if (uri != null && source != null) createArchive(source, uri)
-            else if (uri == null) showStatus("Archive creation cancelled.")
+            pendingCreateSourceIsTree = false
+            if (uri != null && source != null) createArchive(source, uri, sourceIsTree)
+            else {
+                if (source != null && sourceIsTree) releaseTreePermission(source)
+                if (uri == null) showStatus("Archive creation cancelled.")
+            }
         }
         extractOutputPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val archive = currentArchive
@@ -117,7 +144,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
         }, matchWidth())
         content.addView(TextView(this).apply {
-            text = "Open and browse an archive, extract a file, or create an archive from a file."
+            text = "Open and browse an archive, extract a file, or create an archive from a file or folder."
             textSize = 15f
             setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
             setPadding(0, dp(4), 0, dp(12))
@@ -138,6 +165,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
         content.addView(createButton, verticalButtonParams())
+
+        createFolderButton = MaterialButton(this).apply {
+            text = "Create archive from a folder"
+            setOnClickListener {
+                createFolderPicker.launch(null)
+            }
+        }
+        content.addView(createFolderButton, verticalButtonParams())
 
         val passwordLayout = TextInputLayout(this).apply {
             hint = "Archive password (optional)"
@@ -230,13 +265,17 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun createArchive(source: Uri, destination: Uri) {
+    private fun createArchive(source: Uri, destination: Uri, sourceIsTree: Boolean) {
         showStatus("Creating archive…")
         runOperation(
             work = { cancelled ->
                 val stagedDirectory = File(cacheDir, "zar-input-${UUID.randomUUID()}")
                 if (!stagedDirectory.mkdir()) throw IOException("Could not create temporary input folder")
-                val sourceName = displayName(source)
+                val sourceName = if (sourceIsTree) {
+                    DocumentFile.fromTreeUri(this, source)?.name ?: "input"
+                } else {
+                    displayName(source)
+                }
                     .substringAfterLast('/')
                     .substringAfterLast('\\')
                     .takeIf { it.isNotBlank() && it != "." && it != ".." }
@@ -244,7 +283,8 @@ class MainActivity : AppCompatActivity() {
                 val stagedInput = File(stagedDirectory, sourceName)
                 val stagedArchive = File(cacheDir, "zar-create-${UUID.randomUUID()}.zar")
                 try {
-                    copyUriToFile(source, stagedInput, cancelled)
+                    if (sourceIsTree) copyTreeToDirectory(source, stagedInput, cancelled)
+                    else copyUriToFile(source, stagedInput, cancelled)
                     val request = JSONObject()
                         .put("archive", stagedArchive.absolutePath)
                         .put("paths", JSONArray().put(stagedInput.absolutePath))
@@ -257,6 +297,7 @@ class MainActivity : AppCompatActivity() {
                     throw exception
                 } finally {
                     stagedDirectory.deleteRecursively()
+                    if (sourceIsTree) releaseTreePermission(source)
                 }
             },
             onSuccess = { loaded ->
@@ -418,6 +459,7 @@ class MainActivity : AppCompatActivity() {
     private fun syncControls() {
         openButton.isEnabled = !busy
         createButton.isEnabled = !busy
+        createFolderButton.isEnabled = !busy
         extractButton.isEnabled = !busy && selectedEntry?.type == "file"
     }
 
@@ -445,6 +487,41 @@ class MainActivity : AppCompatActivity() {
                 copyCancellable(source, output, cancelled)
             }
         }
+    }
+
+    private fun copyTreeToDirectory(uri: Uri, destination: File, cancelled: AtomicBoolean) {
+        val root = DocumentFile.fromTreeUri(this, uri)
+            ?: throw IOException("Could not open the selected folder")
+        if (!root.isDirectory || !destination.mkdir()) {
+            throw IOException("Could not create the temporary input folder")
+        }
+        copyDirectoryContents(root, destination, cancelled)
+    }
+
+    private fun copyDirectoryContents(
+        source: DocumentFile,
+        destination: File,
+        cancelled: AtomicBoolean,
+    ) {
+        for (child in source.listFiles()) {
+            checkNotCancelled(cancelled)
+            val name = child.name?.takeIf {
+                it.isNotBlank() && it != "." && it != ".." && '/' !in it && '\\' !in it
+            } ?: throw IOException("The selected folder contains an invalid file name")
+            val target = File(destination, name)
+            when {
+                child.isDirectory -> {
+                    if (!target.mkdir()) throw IOException("Could not create folder $name")
+                    copyDirectoryContents(child, target, cancelled)
+                }
+                child.isFile -> copyUriToFile(child.uri, target, cancelled)
+                else -> throw IOException("The selected folder contains an unsupported item: $name")
+            }
+        }
+    }
+
+    private fun releaseTreePermission(uri: Uri) {
+        contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
     private fun copyFileToUri(source: File, destination: Uri, cancelled: AtomicBoolean) {

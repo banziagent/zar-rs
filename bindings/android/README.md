@@ -10,12 +10,12 @@ The AAR supports Android API 33 and newer, with native libraries for
 
 ## Build
 
-Install JDK 17, Gradle 8.13, Android SDK Platform 35, Android NDK
-28.2.13676358 (r28c), and the Rust targets:
+Install JDK 17, Gradle 9.9.4, Android SDK Platform 35, Android SDK Build Tools
+36.0.0, Android NDK 30.0.16248370 (r30), and the Rust targets:
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
-export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
+export ANDROID_NDK_HOME=/path/to/android-ndk-r30
 gradle -p bindings/android assembleRelease
 ```
 
