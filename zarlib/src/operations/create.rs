@@ -8,7 +8,7 @@ use crate::{
     generate_dek, generate_nonce, wrap_dek_with_password,
 };
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -435,7 +435,7 @@ pub fn create_archive_with_commit_details(
     if overwrite_existing {
         replace_archive(&temp_archive, archive_path)?;
     } else {
-        std::fs::hard_link(&temp_archive, archive_path)?;
+        publish_new_archive(&temp_archive, archive_path)?;
     }
     drop(cleanup);
     let mut warnings = scan_policy.warning_messages;
@@ -444,6 +444,41 @@ pub fn create_archive_with_commit_details(
         warnings,
         block_size: options.block_size,
     })
+}
+
+fn publish_new_archive(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let source_c = CString::new(source.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let destination_c = CString::new(destination.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source_c.as_ptr(),
+                libc::AT_FDCWD,
+                destination_c.as_ptr(),
+                libc::RENAME_NOREPLACE as _,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+
+        let error = io::Error::last_os_error();
+        #[cfg(target_os = "linux")]
+        if error.raw_os_error() == Some(libc::ENOSYS) {
+            return std::fs::hard_link(source, destination);
+        }
+        return Err(error);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    std::fs::hard_link(source, destination)
 }
 
 #[cfg(unix)]
@@ -490,4 +525,26 @@ fn replace_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn replace_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::rename(source, destination)
+}
+
+#[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+mod publish_new_archive_tests {
+    use super::publish_new_archive;
+    use std::fs;
+
+    #[test]
+    fn publishes_atomically_without_overwriting_existing_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("staged.zar");
+        let destination = directory.path().join("archive.zar");
+        fs::write(&source, b"new archive").unwrap();
+
+        publish_new_archive(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new archive");
+        assert!(!source.exists());
+
+        fs::write(&source, b"replacement").unwrap();
+        assert!(publish_new_archive(&source, &destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"new archive");
+    }
 }
