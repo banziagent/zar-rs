@@ -393,6 +393,7 @@ pub fn create_archive_from_readers_with_entries(
             TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
             | TocChange::PutNamedPipe { path }
+            | TocChange::PutUnixSocket { path }
             | TocChange::PutDevice { path, .. } => path,
             _ => return Err("stream entries must be non-file additions".into()),
         };

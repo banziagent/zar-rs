@@ -70,6 +70,7 @@ pub enum TreeEntryKind {
         target: String,
     },
     NamedPipe,
+    UnixSocket,
     Device {
         kind: DeviceKind,
         major: u32,
@@ -136,6 +137,7 @@ pub fn summarize_tree_entries(
             TreeEntryKind::Symlink { .. } => summary.symlinks += 1,
             TreeEntryKind::NamedPipe => summary.named_pipes += 1,
             TreeEntryKind::Device { .. } => summary.devices += 1,
+            TreeEntryKind::UnixSocket => summary.other_special += 1,
             TreeEntryKind::Unsupported => summary.other_special += 1,
         }
     }
@@ -259,7 +261,9 @@ pub fn scan_tree(
                 {
                     use std::os::unix::fs::FileTypeExt;
                     let file_type = metadata.file_type();
-                    if file_type.is_fifo() {
+                    if file_type.is_socket() {
+                        TreeEntryKind::UnixSocket
+                    } else if file_type.is_fifo() {
                         TreeEntryKind::NamedPipe
                     } else if file_type.is_char_device() || file_type.is_block_device() {
                         use std::os::unix::fs::MetadataExt;
@@ -439,7 +443,9 @@ fn classify_entry(
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
-            if file_type.is_fifo() {
+            if file_type.is_socket() {
+                Ok(TreeEntryKind::UnixSocket)
+            } else if file_type.is_fifo() {
                 Ok(TreeEntryKind::NamedPipe)
             } else if file_type.is_char_device() || file_type.is_block_device() {
                 use std::os::unix::fs::MetadataExt;
@@ -691,6 +697,13 @@ pub fn process_tree_entries(
             TreeEntryKind::Device { kind, major, minor } => {
                 if context.policy.include_special_files {
                     process_device_entry(entry, *kind, *major, *minor, context)?;
+                } else {
+                    warn_skipped_special_file(entry, context)?;
+                }
+            }
+            TreeEntryKind::UnixSocket => {
+                if context.policy.include_special_files {
+                    process_unix_socket_entry(entry, context)?;
                 } else {
                     warn_skipped_special_file(entry, context)?;
                 }
@@ -950,6 +963,35 @@ pub fn process_device_entry(
         major,
         minor,
     });
+    Ok(())
+}
+
+pub fn process_unix_socket_entry(
+    entry: &TreeEntry,
+    context: &mut ScanContext<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    context.policy.warning_messages.push(format!(
+        "warning: W_SPECIAL_FILE: storing Unix-domain socket {}",
+        entry.source_path.display()
+    ));
+    context.policy.warnings = true;
+    let path = ArchivePath::new(entry.archive_path.clone())?;
+    push_unique_path(path.clone(), context.seen_paths)?;
+    let metadata = if context.save_metadata {
+        Some(std::fs::symlink_metadata(&entry.source_path)?)
+    } else {
+        None
+    };
+    context.entry_metadata.push(archive_entry_metadata(
+        &path,
+        entry.modified_unix_millis,
+        entry.created_unix_millis,
+        entry.accessed_unix_millis,
+        entry.archive_metadata.as_ref(),
+        metadata.as_ref(),
+        context.save_metadata,
+    )?);
+    context.changes.push(TocChange::PutUnixSocket { path });
     Ok(())
 }
 
@@ -2153,7 +2195,7 @@ mod tests {
         let _listener = UnixListener::bind(&socket).unwrap();
         assert!(matches!(
             scan_tree(&socket, "").unwrap()[0].kind,
-            TreeEntryKind::Unsupported
+            TreeEntryKind::UnixSocket
         ));
 
         let pipe = directory.path().join("pipe");
@@ -2257,6 +2299,7 @@ mod tests {
                 },
             ),
             entry("pipe", TreeEntryKind::NamedPipe),
+            entry("socket", TreeEntryKind::UnixSocket),
             entry(
                 "device",
                 TreeEntryKind::Device {
@@ -2302,19 +2345,20 @@ mod tests {
             };
             process_tree_entries(&entries, &mut context).unwrap();
             context.policy.strict = true;
-            for entry in [&entries[0], &entries[3], &entries[4]] {
+            for entry in [&entries[0], &entries[4], &entries[5]] {
                 assert!(process_tree_entries(std::slice::from_ref(entry), &mut context).is_err());
             }
             if !include_special_files {
-                assert!(process_tree_entries(&entries[1..2], &mut context).is_err());
+                assert!(process_tree_entries(&entries[1..3], &mut context).is_err());
             }
             assert!(matches!(changes[0], TocChange::PutSymlink { .. }));
-            assert_eq!(changes.len(), if include_special_files { 3 } else { 1 });
+            assert_eq!(changes.len(), if include_special_files { 4 } else { 1 });
             assert_eq!(metadata.len(), changes.len());
             if include_special_files {
                 assert!(matches!(changes[1], TocChange::PutNamedPipe { .. }));
+                assert!(matches!(changes[2], TocChange::PutUnixSocket { .. }));
                 assert!(matches!(
-                    changes[2],
+                    changes[3],
                     TocChange::PutDevice {
                         major: 2,
                         minor: 3,
@@ -2323,7 +2367,7 @@ mod tests {
                 ));
             }
             assert!(policy.warnings);
-            assert_eq!(policy.warning_messages.len(), 5);
+            assert_eq!(policy.warning_messages.len(), 6);
         }
     }
 

@@ -7,7 +7,7 @@
 
 **On-disk framing version:** 0
 
-**Logical-header versions:** 8, 9, and 10
+**Logical-header versions:** 8, 9, 10, and 11
 
 This specification version is a document release, not a change to the bytes
 stored in an archive. All integers described below are unsigned or signed as
@@ -416,6 +416,7 @@ Record types and additional fields are:
 | `5` | Put symlink | Length-prefixed, non-empty UTF-8 link target; target MUST NOT contain NUL |
 | `6` | Put named pipe | None |
 | `7` | Put device | `u8` kind (`1` character, `2` block), `u32` major, `u32` minor |
+| `8` | Put Unix-domain socket | None |
 
 A file entry is:
 
@@ -428,7 +429,7 @@ if file_size > 0:
     if checksum_present == 1: u64 file_checksum
 u8 offset_present
 if offset_present == 1: u32 offset_in_block
-if logical_header_version == 10:
+if logical_header_version >= 10:
     u8 source_commit_present
     if source_commit_present == 1: byte[4] source_commit_id
 ```
@@ -455,13 +456,14 @@ record itself is absent. Removing a path of the wrong kind is invalid.
 
 ### 6.5 Logical-header versions
 
-Readers conforming to this specification MUST support versions 8, 9, and 10.
+Readers conforming to this specification MUST support versions 8 through 11.
 
 | Version | Additional encoding and behavior |
 |---:|---|
 | `8` | File records end after `offset_in_block`; no block index follows the TOC records. Block frame offsets must be found by scanning the data section. |
 | `9` | A block index is mandatory after the TOC records. |
 | `10` | Every file record includes the `source_commit_present` marker. After all TOC records, a one-byte block-index marker follows (`0` absent, `1` present); if present, the version-9 block index follows. |
+| `11` | Uses the version-10 file and block-index encodings and adds TOC record type `8` for a Unix-domain socket entry. |
 
 For versions 9 and 10, a block index is encoded as:
 
@@ -486,9 +488,15 @@ References MUST NOT chain through another source reference. The block indices
 then refer to the earlier commit, not the current commit. Marker values other
 than zero or one are invalid.
 
-The current writer emits version 9 when a block index is present and no file
-uses a cross-commit reference. It emits version 10 when a file uses a
-cross-commit reference. Version 8 is retained for legacy compatibility.
+In version 11, record type `8` represents a socket filesystem node, not a live
+socket connection. Writers MUST use version 11 when encoding this record.
+Readers MUST reject record type `8` in earlier logical-header versions.
+
+The current writer emits version 11 when a Unix-domain socket entry is present,
+version 10 when a file uses a cross-commit reference, version 9 when a block
+index is present, and version 8 otherwise. Version 8 is retained for legacy
+compatibility. Version 11 retains the source-commit marker and optional block
+index marker from version 10.
 
 ## 7. Commit interpretation and data recovery
 

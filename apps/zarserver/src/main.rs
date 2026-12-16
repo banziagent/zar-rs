@@ -728,6 +728,7 @@ fn list_entries(
             TocEntry::Directory => "directory",
             TocEntry::Symlink { .. } => "symlink",
             TocEntry::NamedPipe => "named-pipe",
+            TocEntry::UnixSocket => "unix-socket",
             TocEntry::Device { .. } => "device",
         };
         let value = serde_json::json!({"path": path.as_str(), "type": kind});
@@ -2109,6 +2110,9 @@ fn validate_upload(
             }),
             TocEntry::NamedPipe => {
                 entries.push(zarlib::TocChange::PutNamedPipe { path: path.clone() })
+            }
+            TocEntry::UnixSocket => {
+                entries.push(zarlib::TocChange::PutUnixSocket { path: path.clone() })
             }
             TocEntry::Device { kind, major, minor } => entries.push(zarlib::TocChange::PutDevice {
                 path: path.clone(),

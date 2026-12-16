@@ -43,6 +43,7 @@ pub enum ExtractedKind {
     File,
     Symlink(String),
     NamedPipe,
+    UnixSocket,
     Device {
         kind: DeviceKind,
         major: u32,
@@ -74,6 +75,15 @@ impl ExtractedSource {
             blocks: Vec::new(),
             metadata,
             kind: ExtractedKind::NamedPipe,
+        }
+    }
+
+    pub fn unix_socket(metadata: Option<EntryMetadata>) -> Self {
+        Self {
+            entry: FileEntry::new(0, Vec::new()).expect("empty file metadata is valid"),
+            blocks: Vec::new(),
+            metadata,
+            kind: ExtractedKind::UnixSocket,
         }
     }
 
@@ -1164,6 +1174,10 @@ fn extract_external_archive(
                 toc_changes.push(crate::TocChange::PutNamedPipe { path: path.clone() });
                 specials.push((target.clone(), ExtractedSource::named_pipe(None)));
             }
+            TreeEntryKind::UnixSocket if options.restore_devices => {
+                toc_changes.push(crate::TocChange::PutUnixSocket { path: path.clone() });
+                specials.push((target.clone(), ExtractedSource::unix_socket(None)));
+            }
             TreeEntryKind::Device { kind, major, minor } if options.restore_devices => {
                 toc_changes.push(crate::TocChange::PutDevice {
                     path: path.clone(),
@@ -1723,6 +1737,10 @@ fn extract_archive_impl(
                 target,
                 ExtractedSource::named_pipe(entry_metadata.get(path).cloned()),
             )),
+            TocEntry::UnixSocket => planned_files.push((
+                target,
+                ExtractedSource::unix_socket(entry_metadata.get(path).cloned()),
+            )),
             TocEntry::Device { kind, major, minor } if restore_devices => planned_files.push((
                 target,
                 ExtractedSource::device(*kind, *major, *minor, entry_metadata.get(path).cloned()),
@@ -2004,6 +2022,7 @@ fn summarize_toc(
             }
             TocEntry::Symlink { .. } if restore_symlinks => summary.symlinks += 1,
             TocEntry::NamedPipe => summary.named_pipes += 1,
+            TocEntry::UnixSocket => summary.other_special += 1,
             TocEntry::Device { .. } if restore_devices => summary.devices += 1,
             TocEntry::Symlink { .. } | TocEntry::Device { .. } => {}
         }
@@ -2579,6 +2598,7 @@ pub fn apply_selected_view_to_archive_from_reader_with_limits(
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
                 | TocChange::PutNamedPipe { path }
+                | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
                 | TocChange::RemoveFile { path } => {
                     metadata.remove(path);
@@ -2658,6 +2678,9 @@ pub fn apply_selected_view_to_archive_from_reader_with_limits(
             }
             TocEntry::NamedPipe if options.include_special_entries => {
                 Some(TocChange::PutNamedPipe { path: path.clone() })
+            }
+            TocEntry::UnixSocket if options.include_special_entries => {
+                Some(TocChange::PutUnixSocket { path: path.clone() })
             }
             TocEntry::Device { kind, major, minor } if options.include_special_entries => {
                 Some(TocChange::PutDevice {
@@ -3748,6 +3771,7 @@ fn load_extraction_state_from_reader(
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
                 | TocChange::PutNamedPipe { path }
+                | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
                 | TocChange::RemoveFile { path } => {
                     archived_metadata.remove(path);
@@ -3833,6 +3857,12 @@ fn load_extraction_state_from_reader(
                     archived_special_entries.insert(
                         path.clone(),
                         ExtractedSource::named_pipe(archived_metadata.get(path).cloned()),
+                    );
+                }
+                TocChange::PutUnixSocket { path } => {
+                    archived_special_entries.insert(
+                        path.clone(),
+                        ExtractedSource::unix_socket(archived_metadata.get(path).cloned()),
                     );
                 }
                 TocChange::PutDevice {
@@ -4508,6 +4538,15 @@ fn create_special_entry(
                 return Err(io::Error::last_os_error().into());
             }
         }
+        ExtractedKind::UnixSocket => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let descriptor_root = "/proc/self/fd";
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let descriptor_root = "/dev/fd";
+            let socket_path = PathBuf::from(format!("{descriptor_root}/{}", parent.as_raw_fd()))
+                .join(target.file_name().ok_or("special file has no leaf name")?);
+            drop(std::os::unix::net::UnixListener::bind(socket_path)?);
+        }
         ExtractedKind::Device { kind, major, minor } => {
             let mode = match kind {
                 DeviceKind::Character => libc::S_IFCHR,
@@ -4539,6 +4578,9 @@ fn create_special_entry(
         ExtractedKind::NamedPipe => {
             Err("named-pipe extraction is unsupported on this platform".into())
         }
+        ExtractedKind::UnixSocket => {
+            Err("Unix-domain socket extraction is unsupported on this platform".into())
+        }
         ExtractedKind::Device { .. } => {
             Err("device extraction is unsupported on this platform".into())
         }
@@ -4555,7 +4597,10 @@ fn validate_special_target(
         ExtractedKind::Symlink(link_target) => {
             validate_link_target(link_target, destination, target)?
         }
-        ExtractedKind::File | ExtractedKind::NamedPipe | ExtractedKind::Device { .. } => {}
+        ExtractedKind::File
+        | ExtractedKind::NamedPipe
+        | ExtractedKind::UnixSocket
+        | ExtractedKind::Device { .. } => {}
     }
     Ok(())
 }
@@ -4757,6 +4802,17 @@ fn validate_destination_paths(
                     {
                         use std::os::unix::fs::FileTypeExt;
                         file_type.is_fifo()
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                }
+                ExtractedKind::UnixSocket => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileTypeExt;
+                        file_type.is_socket()
                     }
                     #[cfg(not(unix))]
                     {
@@ -4990,6 +5046,20 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_fifo()
+        );
+        let socket_target = destination.join("archived.sock");
+        create_special_entry(
+            destination,
+            &socket_target,
+            &ExtractedKind::UnixSocket,
+            ExistingPolicy::Error,
+        )
+        .unwrap();
+        assert!(
+            std::fs::symlink_metadata(&socket_target)
+                .unwrap()
+                .file_type()
+                .is_socket()
         );
         let error = create_special_entry(
             destination,

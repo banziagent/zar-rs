@@ -670,7 +670,7 @@ implements confirmation. Otherwise, select a non-interactive policy.
   metadata information. Its `encode` and `decode` methods use the project's
   versioned logical-header encoding.
 - `TocChange` describes puts and removals; `TocEntry` describes the effective
-  file, directory, symlink, named-pipe, or device entry. `Toc::apply_commit`
+  file, directory, symlink, named-pipe, Unix socket, or device entry. `Toc::apply_commit`
   applies an ordered set of changes atomically and checks path-kind conflicts.
 - `FileEntry` carries a logical size, commit-local block indices, and an
   optional xxhash3 file checksum. `Toc::apply_commit_with_available_blocks`

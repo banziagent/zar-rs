@@ -73,6 +73,7 @@ pub struct CommitFileStats {
     pub deduplicated_uncompressed_size: u64,
     pub symlinks: u64,
     pub named_pipes: u64,
+    pub unix_sockets: u64,
     pub devices: u64,
     pub entry_metadata: EntryMetadataStats,
 }
@@ -83,6 +84,7 @@ pub struct HeaderChangeStats {
     pub directories_added_or_updated: u64,
     pub symlinks_added_or_updated: u64,
     pub named_pipes_added_or_updated: u64,
+    pub unix_sockets_added_or_updated: u64,
     pub devices_added_or_updated: u64,
     pub files_removed: u64,
     pub directories_removed: u64,
@@ -889,6 +891,10 @@ pub fn summarize_commit_header_only(
                 stats.named_pipes += 1;
                 continue;
             }
+            TocChange::PutUnixSocket { .. } => {
+                stats.unix_sockets += 1;
+                continue;
+            }
             TocChange::PutDevice { .. } => {
                 stats.devices += 1;
                 continue;
@@ -964,6 +970,7 @@ fn record_header_change(stats: &mut HeaderChangeStats, change: &TocChange) {
         TocChange::PutDirectory { .. } => stats.directories_added_or_updated += 1,
         TocChange::PutSymlink { .. } => stats.symlinks_added_or_updated += 1,
         TocChange::PutNamedPipe { .. } => stats.named_pipes_added_or_updated += 1,
+        TocChange::PutUnixSocket { .. } => stats.unix_sockets_added_or_updated += 1,
         TocChange::PutDevice { .. } => stats.devices_added_or_updated += 1,
         TocChange::RemoveFile { .. } => stats.files_removed += 1,
         TocChange::RemoveDirectory { .. } => stats.directories_removed += 1,
@@ -1003,6 +1010,10 @@ pub fn summarize_commit_files(
             }
             TocChange::PutNamedPipe { .. } => {
                 stats.named_pipes += 1;
+                continue;
+            }
+            TocChange::PutUnixSocket { .. } => {
+                stats.unix_sockets += 1;
                 continue;
             }
             TocChange::PutDevice { .. } => {
@@ -1303,8 +1314,13 @@ mod tests {
         assert_eq!(stats.deduplicated_files, 1);
         assert_eq!(stats.deduplicated_uncompressed_size, 4);
         assert_eq!(
-            (stats.symlinks, stats.named_pipes, stats.devices),
-            (1, 1, 1)
+            (
+                stats.symlinks,
+                stats.named_pipes,
+                stats.unix_sockets,
+                stats.devices
+            ),
+            (1, 1, 0, 1)
         );
         assert_eq!(stats.header_changes.files_removed, 1);
         let error = summarize_commit_files(&header, &HashMap::new()).unwrap_err();
@@ -1424,6 +1440,7 @@ mod tests {
                 directories_added_or_updated: 1,
                 symlinks_added_or_updated: 1,
                 named_pipes_added_or_updated: 1,
+                unix_sockets_added_or_updated: 0,
                 devices_added_or_updated: 1,
                 files_removed: 1,
                 directories_removed: 1,

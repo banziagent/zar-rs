@@ -319,6 +319,7 @@ fn apply_entry_details(
             TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
             | TocChange::PutNamedPipe { path }
+            | TocChange::PutUnixSocket { path }
             | TocChange::PutDevice { path, .. } => {
                 details.insert(path.clone(), entry_details(path, &metadata, None, None));
             }

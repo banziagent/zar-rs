@@ -1443,7 +1443,7 @@ var filters: PathFilters
 
 #### `includeSpecialFiles`
 
-Store named pipes and device nodes.
+Store named pipes, Unix sockets, and device nodes.
 
 ```swift
 var includeSpecialFiles: Bool
@@ -1559,7 +1559,7 @@ var filters: PathFilters
 
 #### `includeSpecialFiles`
 
-Store named pipes and device nodes.
+Store named pipes, Unix sockets, and device nodes.
 
 ```swift
 var includeSpecialFiles: Bool
@@ -1609,7 +1609,7 @@ struct ExtractOptions
 
 ### Overview
 
-By default extraction restores the latest state, refuses to overwrite existing files, and does not restore permissions, timestamps, symbolic links or device nodes. Start with a `dryRun` when you are unsure what an extraction will do.
+By default extraction restores the latest state, refuses to overwrite existing files, and does not restore permissions, timestamps, symbolic links or device nodes. Unix socket entries are recreated only as filesystem nodes; no listening process or service is restored. Start with a `dryRun` when you are unsure what an extraction will do.
 
 ```swift
 let options = ExtractOptions(

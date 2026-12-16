@@ -157,7 +157,7 @@ fn resolve_symlink(target: &str, symlink_path: &str, toc: &zarlib::Toc) -> Optio
                 current_target = target.clone();
                 current_symlink_path = resolved;
             }
-            TocEntry::NamedPipe | TocEntry::Device { .. } => return None,
+            TocEntry::NamedPipe | TocEntry::UnixSocket | TocEntry::Device { .. } => return None,
         }
     }
 
@@ -199,7 +199,7 @@ impl ZarSource {
         for (archive_path, entry) in toc.iter() {
             let path_str = archive_path.as_str().to_string();
             match entry {
-                TocEntry::NamedPipe | TocEntry::Device { .. } => {
+                TocEntry::NamedPipe | TocEntry::UnixSocket | TocEntry::Device { .. } => {
                     return Err(format!("unsupported special file in archive: {path_str}").into());
                 }
                 _ => {}
@@ -271,7 +271,7 @@ impl ZarSource {
                         }
                     }
                 }
-                TocEntry::NamedPipe | TocEntry::Device { .. } => {
+                TocEntry::NamedPipe | TocEntry::UnixSocket | TocEntry::Device { .. } => {
                     // Already rejected above, unreachable
                 }
             }

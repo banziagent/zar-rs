@@ -241,6 +241,7 @@ impl ArchiveFs {
                 TocEntry::Symlink { .. } => {
                     return Err(format!("invalid link target for {path}").into());
                 }
+                TocEntry::UnixSocket => (FileType::Socket, 0, None),
                 TocEntry::NamedPipe | TocEntry::Device { .. } => {
                     return Err(format!("unsupported special file in archive: {path}").into());
                 }

@@ -308,7 +308,9 @@ pub(crate) fn publish_view(
                 target.clone(),
                 selected_target(path.as_str(), target)?,
             )),
-            zarlib::TocEntry::NamedPipe | zarlib::TocEntry::Device { .. } => {
+            zarlib::TocEntry::NamedPipe
+            | zarlib::TocEntry::UnixSocket
+            | zarlib::TocEntry::Device { .. } => {
                 eprintln!("warning: skipping unsupported special entry {path}")
             }
             zarlib::TocEntry::File(_) => {}

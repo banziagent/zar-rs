@@ -2045,6 +2045,7 @@ enum EntryData {
     File(u64),
     Symlink(String),
     NamedPipe,
+    UnixSocket,
     Device(String),
 }
 
@@ -4794,7 +4795,10 @@ impl ZargApp {
                 .filter(|&(_path, entry)| {
                     matches!(
                         entry,
-                        EntryData::Symlink(_) | EntryData::NamedPipe | EntryData::Device(_)
+                        EntryData::Symlink(_)
+                            | EntryData::NamedPipe
+                            | EntryData::UnixSocket
+                            | EntryData::Device(_)
                     )
                 })
                 .map(|(path, _entry)| path.clone())
@@ -5700,6 +5704,7 @@ impl ZargApp {
                     TocEntry::File(file) => EntryData::File(file.size),
                     TocEntry::Symlink { target } => EntryData::Symlink(target.clone()),
                     TocEntry::NamedPipe => EntryData::NamedPipe,
+                    TocEntry::UnixSocket => EntryData::UnixSocket,
                     TocEntry::Device { kind, major, minor } => {
                         EntryData::Device(format!("{kind:?} {major}:{minor}"))
                     }
@@ -7364,7 +7369,9 @@ impl ZargApp {
                             EntryData::Directory => UiIcon::Folder,
                             EntryData::File(_) => file_icon(&path),
                             EntryData::Symlink(_) => UiIcon::Symlink,
-                            EntryData::NamedPipe | EntryData::Device(_) => UiIcon::SpecialData,
+                            EntryData::NamedPipe | EntryData::UnixSocket | EntryData::Device(_) => {
+                                UiIcon::SpecialData
+                            }
                         };
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(cell_width, row_height),
@@ -7519,7 +7526,9 @@ impl ZargApp {
                         EntryData::Directory => UiIcon::Folder,
                         EntryData::File(_) => file_icon(path),
                         EntryData::Symlink(_) => UiIcon::Symlink,
-                        EntryData::NamedPipe | EntryData::Device(_) => UiIcon::SpecialData,
+                        EntryData::NamedPipe | EntryData::UnixSocket | EntryData::Device(_) => {
+                            UiIcon::SpecialData
+                        }
                     };
                     let texture = icon_texture(context, &self.icons, icon);
                     let icon_size = 16.0;
@@ -7752,7 +7761,9 @@ impl ZargApp {
                     EntryData::Directory => UiIcon::Folder,
                     EntryData::File(_) => file_icon(&row.path),
                     EntryData::Symlink(_) => UiIcon::Symlink,
-                    EntryData::NamedPipe | EntryData::Device(_) => UiIcon::SpecialData,
+                    EntryData::NamedPipe | EntryData::UnixSocket | EntryData::Device(_) => {
+                        UiIcon::SpecialData
+                    }
                 };
                 let texture = icon_texture(ui.ctx(), &self.icons, icon);
                 let icon_size = 22.0;
@@ -8821,9 +8832,9 @@ impl eframe::App for ZargApp {
                                     EntryData::Directory => UiIcon::Folder,
                                     EntryData::File(_) => file_icon(path),
                                     EntryData::Symlink(_) => UiIcon::Symlink,
-                                    EntryData::NamedPipe | EntryData::Device(_) => {
-                                        UiIcon::SpecialData
-                                    }
+                                    EntryData::NamedPipe
+                                    | EntryData::UnixSocket
+                                    | EntryData::Device(_) => UiIcon::SpecialData,
                                 };
                                 let hover_text = match data {
                                     EntryData::Symlink(target) => {
@@ -9019,6 +9030,12 @@ fn details_row_values(
             "Symbolic link",
         ),
         EntryData::NamedPipe => ("—".to_owned(), "—".to_owned(), "—".to_owned(), "Named pipe"),
+        EntryData::UnixSocket => (
+            "—".to_owned(),
+            "—".to_owned(),
+            "—".to_owned(),
+            "Unix socket",
+        ),
         EntryData::Device(kind) => (
             "—".to_owned(),
             "—".to_owned(),
@@ -10086,7 +10103,8 @@ fn entry_type_key(path: &str, data: &EntryData) -> String {
         ),
         EntryData::Symlink(_) => "2-link".to_owned(),
         EntryData::NamedPipe => "3-pipe".to_owned(),
-        EntryData::Device(_) => "4-device".to_owned(),
+        EntryData::UnixSocket => "4-socket".to_owned(),
+        EntryData::Device(_) => "5-device".to_owned(),
     }
 }
 

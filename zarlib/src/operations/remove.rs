@@ -206,6 +206,9 @@ fn build_rename_changes(
             TocEntry::NamedPipe => TocChange::PutNamedPipe {
                 path: destination.clone(),
             },
+            TocEntry::UnixSocket => TocChange::PutUnixSocket {
+                path: destination.clone(),
+            },
             TocEntry::Device { kind, major, minor } => TocChange::PutDevice {
                 path: destination.clone(),
                 kind,
@@ -268,6 +271,7 @@ fn read_rename_state_from_reader(
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
                 | TocChange::PutNamedPipe { path }
+                | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
                 | TocChange::RemoveFile { path }
                 | TocChange::RemoveDirectory { path } => path,
@@ -777,9 +781,12 @@ fn remove_archive_entries_with_initial_toc(
             Some(TocEntry::Directory) => {
                 changes.push(TocChange::RemoveDirectory { path: path.clone() });
             }
-            Some(TocEntry::Symlink { .. } | TocEntry::NamedPipe | TocEntry::Device { .. }) => {
-                changes.push(TocChange::RemoveFile { path: path.clone() });
-            }
+            Some(
+                TocEntry::Symlink { .. }
+                | TocEntry::NamedPipe
+                | TocEntry::UnixSocket
+                | TocEntry::Device { .. },
+            ) => changes.push(TocChange::RemoveFile { path: path.clone() }),
             None => return Err(format!("path not found in archive: {path}").into()),
         }
         toc.apply_commit(std::slice::from_ref(

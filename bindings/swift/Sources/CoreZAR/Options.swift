@@ -224,7 +224,7 @@ public struct CreateOptions: Sendable, Hashable {
     public var encryption: Encryption?
     public var filters: PathFilters
     public var savedMetadata: SavedMetadata
-    /// Store named pipes and device nodes.
+    /// Store named pipes, Unix sockets, and device nodes.
     public var includeSpecialFiles: Bool
     /// Replace an existing archive file.
     public var overwrite: Bool

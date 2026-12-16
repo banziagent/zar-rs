@@ -1269,6 +1269,7 @@ fn info(request: &Value) -> Result<Value, String> {
                     "deduplicated_uncompressed_size": details.deduplicated_uncompressed_size,
                     "symlinks": details.symlinks,
                     "named_pipes": details.named_pipes,
+                    "unix_sockets": details.unix_sockets,
                     "devices": details.devices,
                     "header_changes": header_changes_json(&details.header_changes),
                     "entry_metadata": {
@@ -1337,6 +1338,7 @@ fn header_changes_json(changes: &operations::HeaderChangeStats) -> Value {
         "directories_added_or_updated": changes.directories_added_or_updated,
         "symlinks_added_or_updated": changes.symlinks_added_or_updated,
         "named_pipes_added_or_updated": changes.named_pipes_added_or_updated,
+        "unix_sockets_added_or_updated": changes.unix_sockets_added_or_updated,
         "devices_added_or_updated": changes.devices_added_or_updated,
         "files_removed": changes.files_removed,
         "directories_removed": changes.directories_removed,
@@ -1427,6 +1429,10 @@ fn toc_json(
                 zarlib::TocEntry::NamedPipe => json!({
                     "path": path.as_str(),
                     "type": "named_pipe",
+                }),
+                zarlib::TocEntry::UnixSocket => json!({
+                    "path": path.as_str(),
+                    "type": "unix_socket",
                 }),
                 zarlib::TocEntry::Device { kind, major, minor } => json!({
                     "path": path.as_str(),
@@ -1623,6 +1629,9 @@ fn extract(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, St
                 }
                 operations::ExtractedKind::NamedPipe => {
                     item.insert("type".to_owned(), json!("named_pipe"));
+                }
+                operations::ExtractedKind::UnixSocket => {
+                    item.insert("type".to_owned(), json!("unix_socket"));
                 }
                 operations::ExtractedKind::Device { kind, major, minor } => {
                     item.insert("type".to_owned(), json!("device"));

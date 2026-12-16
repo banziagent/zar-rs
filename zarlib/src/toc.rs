@@ -127,6 +127,7 @@ pub enum TocEntry {
         target: String,
     },
     NamedPipe,
+    UnixSocket,
     Device {
         kind: DeviceKind,
         major: u32,
@@ -148,6 +149,9 @@ pub enum TocChange {
         target: String,
     },
     PutNamedPipe {
+        path: ArchivePath,
+    },
+    PutUnixSocket {
         path: ArchivePath,
     },
     PutDevice {
@@ -404,6 +408,13 @@ fn apply_change(
             }
             entries.insert(path.clone(), TocEntry::NamedPipe);
         }
+        TocChange::PutUnixSocket { path } => {
+            ensure_no_non_directory_ancestor(entries, path)?;
+            if has_descendant(entries, path) {
+                return Err(TocError::FileHasDescendants(path.clone()));
+            }
+            entries.insert(path.clone(), TocEntry::UnixSocket);
+        }
         TocChange::PutDevice {
             path,
             kind,
@@ -432,6 +443,7 @@ fn apply_change(
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
                 | TocEntry::NamedPipe
+                | TocEntry::UnixSocket
                 | TocEntry::Device { .. },
             ) => {
                 entries.remove(path);
@@ -444,6 +456,7 @@ fn apply_change(
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
                 | TocEntry::NamedPipe
+                | TocEntry::UnixSocket
                 | TocEntry::Device { .. },
             ) => return Err(TocError::WrongEntryKind(path.clone())),
             Some(TocEntry::Directory) => {
@@ -562,6 +575,12 @@ mod tests {
         toc.apply_commit(&[TocChange::PutNamedPipe { path: path("node") }])
             .unwrap();
         assert_eq!(toc.get(&path("node")), Some(&TocEntry::NamedPipe));
+        toc.apply_commit(&[TocChange::RemoveFile { path: path("node") }])
+            .unwrap();
+        assert!(toc.get(&path("node")).is_none());
+        toc.apply_commit(&[TocChange::PutUnixSocket { path: path("node") }])
+            .unwrap();
+        assert_eq!(toc.get(&path("node")), Some(&TocEntry::UnixSocket));
         toc.apply_commit(&[TocChange::RemoveFile { path: path("node") }])
             .unwrap();
         assert!(toc.get(&path("node")).is_none());

@@ -173,7 +173,7 @@ pub(crate) enum Command {
         commit_description: Option<String>,
         #[arg(
             long,
-            help = "Include named pipes and Unix device nodes found in input paths"
+            help = "Include named pipes, Unix sockets, and Unix device nodes found in input paths"
         )]
         special_files: bool,
         #[arg(long = "include-file", alias = "if", value_name = "PATTERN", action = clap::ArgAction::Append, help = "Include matching file fnmatch patterns; may be repeated")]
@@ -364,7 +364,7 @@ pub(crate) enum Command {
         commit_description: Option<String>,
         #[arg(
             long,
-            help = "Include named pipes and Unix device nodes found in input paths"
+            help = "Include named pipes, Unix sockets, and Unix device nodes found in input paths"
         )]
         special_files: bool,
         #[arg(

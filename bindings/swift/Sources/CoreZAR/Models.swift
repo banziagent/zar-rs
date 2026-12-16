@@ -33,6 +33,7 @@ public struct ArchiveEntry: Sendable, Hashable {
         case directory
         case symlink(target: String)
         case namedPipe
+        case unixSocket
         case device(DeviceKind, major: UInt32, minor: UInt32)
     }
 
@@ -60,6 +61,7 @@ public struct ArchiveEntry: Sendable, Hashable {
         case "directory": kind = .directory
         case "symlink": kind = .symlink(target: try json["target"].string())
         case "named_pipe": kind = .namedPipe
+        case "unix_socket": kind = .unixSocket
         case "device":
             kind = .device(
                 try DeviceKind(json: json["device_kind"]),
@@ -96,6 +98,7 @@ public struct CommitInfo: Sendable, Hashable {
         public let deduplicatedUncompressedSize: UInt64
         public let symlinks: UInt64
         public let namedPipes: UInt64
+        public let unixSockets: UInt64
         public let devices: UInt64
         public let entryMetadata: EntryMetadataCounts
     }
@@ -166,6 +169,7 @@ public struct CommitInfo: Sendable, Hashable {
                 deduplicatedUncompressedSize: try details["deduplicated_uncompressed_size"].integer(),
                 symlinks: try details["symlinks"].integer(),
                 namedPipes: try details["named_pipes"].integer(),
+                unixSockets: try details["unix_sockets"].integer(),
                 devices: try details["devices"].integer(),
                 entryMetadata: EntryMetadataCounts(
                     owner: try metadata["owner"].integer(),
@@ -298,6 +302,7 @@ public struct ExtractionResult: Sendable, Hashable {
             case "file": kind = .file
             case "symlink": kind = .symlink(target: try item["target"].string())
             case "named_pipe": kind = .namedPipe
+            case "unix_socket": kind = .unixSocket
             case "device":
                 kind = .device(
                     try DeviceKind(json: item["device_kind"]),

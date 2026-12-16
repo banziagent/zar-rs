@@ -634,6 +634,10 @@ fn render_commit_info(
                     "Named pipes added or updated",
                     changes.named_pipes_added_or_updated,
                 ),
+                (
+                    "Unix sockets added or updated",
+                    changes.unix_sockets_added_or_updated,
+                ),
                 ("Devices added or updated", changes.devices_added_or_updated),
                 ("File entries removed", changes.files_removed),
                 ("Directories removed", changes.directories_removed),
@@ -698,13 +702,20 @@ fn render_commit_info(
                     ),
                 );
             }
-            if file_stats.symlinks > 0 || file_stats.named_pipes > 0 || file_stats.devices > 0 {
+            if file_stats.symlinks > 0
+                || file_stats.named_pipes > 0
+                || file_stats.unix_sockets > 0
+                || file_stats.devices > 0
+            {
                 info_row(
                     ui,
                     "Special entries",
                     format!(
-                        "{} symlinks, {} pipes, {} devices",
-                        file_stats.symlinks, file_stats.named_pipes, file_stats.devices
+                        "{} symlinks, {} pipes, {} Unix sockets, {} devices",
+                        file_stats.symlinks,
+                        file_stats.named_pipes,
+                        file_stats.unix_sockets,
+                        file_stats.devices
                     ),
                 );
             }

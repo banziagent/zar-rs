@@ -397,10 +397,16 @@ def _run(args: argparse.Namespace) -> int:
                             "saved uncompressed space: "
                             f"{_display_size(details['deduplicated_uncompressed_size'])}"
                         )
-                    if details["symlinks"] or details["named_pipes"] or details["devices"]:
+                    if (
+                        details["symlinks"]
+                        or details["named_pipes"]
+                        or details["unix_sockets"]
+                        or details["devices"]
+                    ):
                         print(
                             f"  special entries: {details['symlinks']} symlinks, "
-                            f"{details['named_pipes']} pipes, {details['devices']} devices"
+                            f"{details['named_pipes']} pipes, {details['unix_sockets']} Unix sockets, "
+                            f"{details['devices']} devices"
                         )
             print(f"{len(commits)} commit(s)")
         return 0
@@ -422,6 +428,8 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"{path} -> {entry['target']}")
             elif entry["type"] == "named_pipe":
                 print(f"{path} [named pipe]")
+            elif entry["type"] == "unix_socket":
+                print(f"{path} [unix socket]")
             elif entry["type"] == "device":
                 print(
                     f"{path} [{entry['device_kind']} device "

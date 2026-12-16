@@ -1,4 +1,5 @@
 import io
+import os
 import socket
 import tempfile
 import threading
@@ -26,14 +27,25 @@ class TransferTests(unittest.TestCase):
             (root / "folder").mkdir()
             (root / "folder" / "data.bin").write_bytes(b"snapshot")
             (root / "link").symlink_to("folder/data.bin")
-
-            files, entries, metadata, total = _snapshot(root, [], True)
+            expected_entries = {"empty", "folder", "link"}
+            source_socket = None
+            if os.name != "nt" and hasattr(socket, "AF_UNIX"):
+                source_socket = socket.socket(socket.AF_UNIX)
+                source_socket.bind(str(root / "unix.sock"))
+                expected_entries.add("unix.sock")
+            try:
+                files, entries, metadata, total = _snapshot(root, [], True)
+            finally:
+                if source_socket is not None:
+                    source_socket.close()
 
             self.assertEqual(files, [("folder/data.bin", b"snapshot")])
             self.assertEqual(
                 {entry["path"] for entry in entries},
-                {"empty", "folder", "link"},
+                expected_entries,
             )
+            if "unix.sock" in expected_entries:
+                self.assertIn({"path": "unix.sock", "type": "unix_socket"}, entries)
             self.assertEqual(total, len(b"snapshot"))
             self.assertTrue(metadata)
             self.assertTrue(all(item["path"] for item in metadata))

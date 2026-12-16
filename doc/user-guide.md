@@ -203,6 +203,9 @@ password, the connection is not authenticated. See the
 - `zarc extract` restores symlinks and devices only when explicitly requested.
   Device creation may require privileges, and symlink targets must remain
   within the extraction root.
+- Unix sockets can be included with `create --special-files` or
+  `add --special-files`. Extraction recreates a filesystem socket node; it
+  does not restore the listening process or a working service.
 - `create` and `add` can record entry modification times with
   `--modification-time` (`--mt`), creation times with `--creation-time`
   (`--ct`), and access times with `--access-time` (`--at`). Creation- or
@@ -266,7 +269,8 @@ password, the connection is not authenticated. See the
   Without the password, encrypted payloads cannot be authenticated or
   decrypted and password-encrypted headers cannot be interpreted.
 - `zarc extract` does not restore symlinks or device nodes unless their
-  corresponding options are enabled. Symlink targets are restricted to the
+  corresponding options are enabled. Stored Unix sockets restore as filesystem
+  nodes only; no process listens on them. Symlink targets are restricted to the
   extraction root. Unix extraction uses no-follow directory-relative file
   operations; the non-Unix fallback does not provide equivalent resistance
   to path races.

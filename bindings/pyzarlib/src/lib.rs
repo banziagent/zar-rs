@@ -2403,6 +2403,7 @@ fn extract_archive<'py>(
                 file.set_item("target", target)?;
             }
             ExtractedKind::NamedPipe => file.set_item("type", "named_pipe")?,
+            ExtractedKind::UnixSocket => file.set_item("type", "unix_socket")?,
             ExtractedKind::Device { kind, major, minor } => {
                 file.set_item("type", "device")?;
                 file.set_item(
@@ -2668,6 +2669,7 @@ fn commit_info_dict(py: Python<'_>, commit: CommitInfo) -> PyResult<Bound<'_, Py
         )?;
         details_dict.set_item("symlinks", details.symlinks)?;
         details_dict.set_item("named_pipes", details.named_pipes)?;
+        details_dict.set_item("unix_sockets", details.unix_sockets)?;
         details_dict.set_item("devices", details.devices)?;
         details_dict.set_item(
             "header_changes",
@@ -2709,6 +2711,10 @@ fn header_changes_dict<'py>(
         "named_pipes_added_or_updated",
         changes.named_pipes_added_or_updated,
     )?;
+    result.set_item(
+        "unix_sockets_added_or_updated",
+        changes.unix_sockets_added_or_updated,
+    )?;
     result.set_item("devices_added_or_updated", changes.devices_added_or_updated)?;
     result.set_item("files_removed", changes.files_removed)?;
     result.set_item("directories_removed", changes.directories_removed)?;
@@ -2741,6 +2747,7 @@ fn toc_dicts<'py>(
                 record.set_item("target", target)?;
             }
             TocEntry::NamedPipe => record.set_item("type", "named_pipe")?,
+            TocEntry::UnixSocket => record.set_item("type", "unix_socket")?,
             TocEntry::Device { kind, major, minor } => {
                 record.set_item("type", "device")?;
                 record.set_item(

@@ -1651,6 +1651,8 @@ fn snapshot_directory(
                             use cap_std::fs::{FileTypeExt, MetadataExt};
                             if kind.is_fifo() && before.file_type().is_fifo() {
                                 zarlib::TocChange::PutNamedPipe { path: archive_path.clone() }
+                            } else if kind.is_socket() && before.file_type().is_socket() {
+                                zarlib::TocChange::PutUnixSocket { path: archive_path.clone() }
                             } else if (kind.is_char_device() && before.file_type().is_char_device()) || (kind.is_block_device() && before.file_type().is_block_device()) {
                                 #[allow(clippy::useless_conversion)]
                                 let device = before.rdev().try_into()?;
@@ -2813,8 +2815,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn folder_snapshot_preserves_named_pipes_without_opening_them() {
+    fn folder_snapshot_preserves_special_entries_without_opening_them() {
+        use std::os::unix::net::UnixListener;
+
         let temp = tempfile::tempdir().unwrap();
+        let _socket = UnixListener::bind(temp.path().join("socket")).unwrap();
         assert!(
             std::process::Command::new("mkfifo")
                 .arg(temp.path().join("pipe"))
@@ -2831,6 +2836,7 @@ mod tests {
         let header =
             zarlib::LogicalHeader::decode(&frame.uncompressed(4 * 1024 * 1024).unwrap()).unwrap();
         assert!(header.changes.iter().any(|change| matches!(change, zarlib::TocChange::PutNamedPipe { path } if path.as_str() == "pipe")));
+        assert!(header.changes.iter().any(|change| matches!(change, zarlib::TocChange::PutUnixSocket { path } if path.as_str() == "socket")));
         assert!(
             header
                 .entry_metadata

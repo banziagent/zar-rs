@@ -234,7 +234,7 @@ fn info_json_includes_commit_ids_and_framing_sizes() {
 
     assert_eq!(
         json,
-        "{\"commit_count\":1,\"cross_commit_reference_count\":0,\"commits\":[{\"id\":\"00000001\",\"size\":128,\"header_size\":64,\"data_size\":64,\"header_encrypted\":false,\"data_encrypted\":false,\"encryption_algorithm\":null,\"header_changes\":{\"files_added_or_updated\":2,\"directories_added_or_updated\":0,\"symlinks_added_or_updated\":0,\"named_pipes_added_or_updated\":0,\"devices_added_or_updated\":0,\"files_removed\":0,\"directories_removed\":0},\"cross_commit_reference_count\":0,\"created_at\":\"2023-11-14 22:13 UTC\",\"created_unix_millis\":1700000000000,\"user\":\"alice\",\"name\":null,\"description\":null}]}"
+        "{\"commit_count\":1,\"cross_commit_reference_count\":0,\"commits\":[{\"id\":\"00000001\",\"size\":128,\"header_size\":64,\"data_size\":64,\"header_encrypted\":false,\"data_encrypted\":false,\"encryption_algorithm\":null,\"header_changes\":{\"files_added_or_updated\":2,\"directories_added_or_updated\":0,\"symlinks_added_or_updated\":0,\"named_pipes_added_or_updated\":0,\"unix_sockets_added_or_updated\":0,\"devices_added_or_updated\":0,\"files_removed\":0,\"directories_removed\":0},\"cross_commit_reference_count\":0,\"created_at\":\"2023-11-14 22:13 UTC\",\"created_unix_millis\":1700000000000,\"user\":\"alice\",\"name\":null,\"description\":null}]}"
     );
     assert_eq!(
         render_info_json(&[]),
@@ -406,12 +406,14 @@ fn verbose_info_renders_stored_special_entry_counts() {
     let stats = CommitFileStats {
         symlinks: 2,
         named_pipes: 3,
+        unix_sockets: 5,
         devices: 4,
         ..CommitFileStats::default()
     };
 
     assert!(
-        render_commit_stats(&stats).contains("special entries: 2 symlinks, 3 pipes, 4 devices")
+        render_commit_stats(&stats)
+            .contains("special entries: 2 symlinks, 3 pipes, 5 Unix sockets, 4 devices")
     );
 }
 
@@ -475,6 +477,7 @@ fn verbose_info_counts_header_content_changes() {
             directories_added_or_updated: 1,
             symlinks_added_or_updated: 1,
             named_pipes_added_or_updated: 1,
+            unix_sockets_added_or_updated: 0,
             devices_added_or_updated: 1,
             files_removed: 1,
             directories_removed: 1,
@@ -506,6 +509,7 @@ fn verbose_info_only_renders_deduplication_when_files_were_deduplicated() {
         )]),
         symlinks: 1,
         named_pipes: 2,
+        unix_sockets: 4,
         devices: 3,
         entry_metadata: EntryMetadataStats {
             owner: 1,
@@ -518,7 +522,7 @@ fn verbose_info_only_renders_deduplication_when_files_were_deduplicated() {
         ..CommitFileStats::default()
     });
     assert!(details.contains("ratio n/a (some encrypted sizes unavailable)"));
-    assert!(details.contains("special entries: 1 symlinks, 2 pipes, 3 devices"));
+    assert!(details.contains("special entries: 1 symlinks, 2 pipes, 4 Unix sockets, 3 devices"));
     assert!(details.contains(
         "saved metadata: owner (1), group (2), permissions (3), modification time (4), creation time (5), access time (6)"
     ));

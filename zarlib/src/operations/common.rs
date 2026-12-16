@@ -593,7 +593,9 @@ pub fn scan_input_summary(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileTypeExt;
-                if file_type.is_fifo() {
+                if file_type.is_socket() {
+                    summary.other_special += 1;
+                } else if file_type.is_fifo() {
                     summary.named_pipes += 1;
                 } else if file_type.is_char_device() || file_type.is_block_device() {
                     summary.devices += 1;

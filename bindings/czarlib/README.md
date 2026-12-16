@@ -66,6 +66,7 @@ archive paths; `entries` contains non-file objects:
     {"type": "directory", "path": "other"},
     {"type": "symlink", "path": "link", "target": "other"},
     {"type": "named_pipe", "path": "pipe"},
+    {"type": "unix_socket", "path": "socket"},
     {"type": "character_device", "path": "char", "major": 1, "minor": 2},
     {"type": "block_device", "path": "block", "major": 3, "minor": 4}
   ],

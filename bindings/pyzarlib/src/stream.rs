@@ -511,7 +511,7 @@ pub(crate) fn create_archive_from_streams(
         let path = path(&entry)?;
         let kind = required(&entry, "type")?;
         let allowed: &[&str] = match kind.as_str() {
-            "directory" | "named_pipe" => &["path", "type"],
+            "directory" | "named_pipe" | "unix_socket" => &["path", "type"],
             "symlink" => &["path", "type", "target"],
             "character_device" | "block_device" => &["path", "type", "major", "minor"],
             _ => {
@@ -529,6 +529,7 @@ pub(crate) fn create_archive_from_streams(
                 target: required(&entry, "target")?,
             },
             "named_pipe" => TocChange::PutNamedPipe { path },
+            "unix_socket" => TocChange::PutUnixSocket { path },
             "character_device" | "block_device" => TocChange::PutDevice {
                 path,
                 kind: if kind == "character_device" {

@@ -269,6 +269,7 @@ pub fn copy_selected_commits_from_bytes_with_limits(
                     TocChange::PutFile { path, .. }
                     | TocChange::PutSymlink { path, .. }
                     | TocChange::PutNamedPipe { path }
+                    | TocChange::PutUnixSocket { path }
                     | TocChange::PutDevice { path, .. }
                     | TocChange::RemoveFile { path } => {
                         directories.remove(path);
@@ -308,6 +309,7 @@ pub fn copy_selected_commits_from_bytes_with_limits(
                     | TocChange::PutDirectory { path }
                     | TocChange::PutSymlink { path, .. }
                     | TocChange::PutNamedPipe { path }
+                    | TocChange::PutUnixSocket { path }
                     | TocChange::PutDevice { path, .. } => Some(path),
                     _ => None,
                 })

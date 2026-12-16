@@ -41,7 +41,7 @@ pub fn parse_stream_entries_json(
         let path = path(value)?;
         let kind = crate::required_string(value, "type")?;
         let allowed: &[&str] = match kind {
-            "directory" | "named_pipe" => &["path", "type"],
+            "directory" | "named_pipe" | "unix_socket" => &["path", "type"],
             "symlink" => &["path", "type", "target"],
             "character_device" | "block_device" => &["path", "type", "major", "minor"],
             _ => return Err(format!("unknown stream entry type: {kind}")),
@@ -56,6 +56,7 @@ pub fn parse_stream_entries_json(
                 target: crate::required_string(value, "target")?.to_owned(),
             },
             "named_pipe" => TocChange::PutNamedPipe { path },
+            "unix_socket" => TocChange::PutUnixSocket { path },
             "character_device" | "block_device" => {
                 let number = |key: &str| -> Result<u32, String> {
                     value
@@ -1692,6 +1693,7 @@ mod tests {
             "entries":[
                 {"type":"symlink","path":"link","target":"file"},
                 {"type":"named_pipe","path":"pipe"},
+                {"type":"unix_socket","path":"socket"},
                 {"type":"character_device","path":"char","major":1,"minor":2},
                 {"type":"block_device","path":"block","major":3,"minor":4}
             ],
@@ -1722,8 +1724,9 @@ mod tests {
         let frame = zarlib::HeaderFrame::read_from(&mut archive, 4 * 1024 * 1024).unwrap();
         let header =
             zarlib::LogicalHeader::decode(&frame.uncompressed(4 * 1024 * 1024).unwrap()).unwrap();
-        assert_eq!(header.changes.len(), 5);
+        assert_eq!(header.changes.len(), 6);
         assert!(header.changes.iter().any(|entry| matches!(entry, zarlib::TocChange::PutSymlink { target, .. } if target == "file")));
+        assert!(header.changes.iter().any(|entry| matches!(entry, zarlib::TocChange::PutUnixSocket { path } if path.as_str() == "socket")));
         assert!(header.changes.iter().any(|entry| matches!(
             entry,
             zarlib::TocChange::PutDevice {

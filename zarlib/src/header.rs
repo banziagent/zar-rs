@@ -6,6 +6,7 @@ const HEADER_MAGIC: [u8; 4] = *b"ZHDR";
 const HEADER_VERSION: u16 = 8;
 const INDEXED_HEADER_VERSION: u16 = 9;
 const CROSS_COMMIT_HEADER_VERSION: u16 = 10;
+const UNIX_SOCKET_HEADER_VERSION: u16 = 11;
 const RECORD_PUT_FILE: u8 = 1;
 const RECORD_PUT_DIRECTORY: u8 = 2;
 const RECORD_REMOVE_FILE: u8 = 3;
@@ -13,6 +14,7 @@ const RECORD_REMOVE_DIRECTORY: u8 = 4;
 const RECORD_PUT_SYMLINK: u8 = 5;
 const RECORD_PUT_NAMED_PIPE: u8 = 6;
 const RECORD_PUT_DEVICE: u8 = 7;
+const RECORD_PUT_UNIX_SOCKET: u8 = 8;
 const DEVICE_CHARACTER: u8 = 1;
 const DEVICE_BLOCK: u8 = 2;
 const HEADER_PREFIX_SIZE: usize = 22;
@@ -202,7 +204,13 @@ impl LogicalHeader {
         }
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&HEADER_MAGIC);
-        let version = if self.changes.iter().any(|change| matches!(change, TocChange::PutFile { entry, .. } if entry.source_commit.is_some())) {
+        let version = if self
+            .changes
+            .iter()
+            .any(|change| matches!(change, TocChange::PutUnixSocket { .. }))
+        {
+            UNIX_SOCKET_HEADER_VERSION
+        } else if self.changes.iter().any(|change| matches!(change, TocChange::PutFile { entry, .. } if entry.source_commit.is_some())) {
             CROSS_COMMIT_HEADER_VERSION
         } else if self.block_index.is_some() {
             INDEXED_HEADER_VERSION
@@ -227,6 +235,7 @@ impl LogicalHeader {
                 TocChange::PutSymlink { path, .. } => (RECORD_PUT_SYMLINK, path),
                 TocChange::PutNamedPipe { path } => (RECORD_PUT_NAMED_PIPE, path),
                 TocChange::PutDevice { path, .. } => (RECORD_PUT_DEVICE, path),
+                TocChange::PutUnixSocket { path } => (RECORD_PUT_UNIX_SOCKET, path),
             };
             bytes.push(tag);
             write_path(&mut bytes, path, limits)?;
@@ -269,7 +278,7 @@ impl LogicalHeader {
                     }
                     None => bytes.push(0),
                 }
-                if version == CROSS_COMMIT_HEADER_VERSION {
+                if version >= CROSS_COMMIT_HEADER_VERSION {
                     match entry.source_commit {
                         Some(commit) if entry.size != 0 => {
                             bytes.push(1);
@@ -284,7 +293,7 @@ impl LogicalHeader {
                 return Err(LogicalHeaderError::LimitExceeded);
             }
         }
-        if version == CROSS_COMMIT_HEADER_VERSION {
+        if version >= CROSS_COMMIT_HEADER_VERSION {
             bytes.push(u8::from(self.block_index.is_some()));
             if bytes.len() > limits.max_encoded_size {
                 return Err(LogicalHeaderError::LimitExceeded);
@@ -330,6 +339,7 @@ impl LogicalHeader {
         if version != HEADER_VERSION
             && version != INDEXED_HEADER_VERSION
             && version != CROSS_COMMIT_HEADER_VERSION
+            && version != UNIX_SOCKET_HEADER_VERSION
         {
             return Err(LogicalHeaderError::UnsupportedVersion(version));
         }
@@ -385,7 +395,7 @@ impl LogicalHeader {
                         1 => Some(reader.u32()?),
                         _ => return Err(LogicalHeaderError::InvalidFileEntry),
                     };
-                    if version == CROSS_COMMIT_HEADER_VERSION {
+                    if version >= CROSS_COMMIT_HEADER_VERSION {
                         entry.source_commit = match reader.u8()? {
                             0 => None,
                             1 if entry.size != 0 => {
@@ -414,6 +424,9 @@ impl LogicalHeader {
                     target: read_link_target(&mut reader, limits)?,
                 },
                 RECORD_PUT_NAMED_PIPE => TocChange::PutNamedPipe { path },
+                RECORD_PUT_UNIX_SOCKET if version >= UNIX_SOCKET_HEADER_VERSION => {
+                    TocChange::PutUnixSocket { path }
+                }
                 RECORD_PUT_DEVICE => {
                     let kind = match reader.u8()? {
                         DEVICE_CHARACTER => crate::DeviceKind::Character,
@@ -433,7 +446,7 @@ impl LogicalHeader {
         }
         let has_block_index = match version {
             INDEXED_HEADER_VERSION => true,
-            CROSS_COMMIT_HEADER_VERSION => match reader.u8()? {
+            CROSS_COMMIT_HEADER_VERSION..=UNIX_SOCKET_HEADER_VERSION => match reader.u8()? {
                 0 => false,
                 1 => true,
                 _ => return Err(LogicalHeaderError::InvalidFileEntry),
@@ -573,6 +586,7 @@ fn validate_entry_metadata(
             | TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
             | TocChange::PutNamedPipe { path }
+            | TocChange::PutUnixSocket { path }
             | TocChange::PutDevice { path, .. } => Some(path),
             TocChange::RemoveFile { .. } | TocChange::RemoveDirectory { .. } => None,
         })
@@ -920,11 +934,20 @@ mod tests {
     fn logical_header_round_trips_special_file_records() {
         let header = LogicalHeader::with_block_size(
             vec![
+                TocChange::PutFile {
+                    path: path("shared"),
+                    entry: FileEntry::new(1, vec![0])
+                        .unwrap()
+                        .with_source_commit([1, 0, 0, 0]),
+                },
                 TocChange::PutSymlink {
                     path: path("link"),
                     target: "target/file".to_owned(),
                 },
                 TocChange::PutNamedPipe { path: path("pipe") },
+                TocChange::PutUnixSocket {
+                    path: path("socket"),
+                },
                 TocChange::PutDevice {
                     path: path("device"),
                     kind: crate::DeviceKind::Character,
@@ -933,10 +956,22 @@ mod tests {
                 },
             ],
             64 * 1024,
-        );
+        )
+        .with_block_index(vec![HeaderBlockIndexEntry {
+            index: 0,
+            offset: 0,
+            encoded_size: 1,
+        }]);
         let encoded = header.encode().unwrap();
-        assert_eq!(&encoded[4..6], &HEADER_VERSION.to_le_bytes());
+        assert_eq!(&encoded[4..6], &UNIX_SOCKET_HEADER_VERSION.to_le_bytes());
         assert_eq!(LogicalHeader::decode(&encoded).unwrap(), header);
+
+        let mut unsupported_socket = encoded;
+        unsupported_socket[4..6].copy_from_slice(&CROSS_COMMIT_HEADER_VERSION.to_le_bytes());
+        assert_eq!(
+            LogicalHeader::decode(&unsupported_socket),
+            Err(LogicalHeaderError::InvalidRecord(RECORD_PUT_UNIX_SOCKET))
+        );
     }
 
     #[test]
@@ -1187,7 +1222,7 @@ mod tests {
     #[test]
     fn rejects_unknown_version_tag_truncation_and_trailing_bytes() {
         let encoded = sample_header().encode().unwrap();
-        for version in (0u16..HEADER_VERSION).chain([CROSS_COMMIT_HEADER_VERSION + 1, u16::MAX]) {
+        for version in (0u16..HEADER_VERSION).chain([UNIX_SOCKET_HEADER_VERSION + 1, u16::MAX]) {
             let mut invalid_version = encoded.clone();
             invalid_version[4..6].copy_from_slice(&version.to_le_bytes());
             assert_eq!(

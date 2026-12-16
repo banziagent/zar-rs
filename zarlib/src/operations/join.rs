@@ -915,6 +915,7 @@ fn join_archive_to_writer(
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
                 | TocChange::PutNamedPipe { path }
+                | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. } => {
                     if let Some(entry) = metadata.get(path) {
                         joined_metadata.insert(path.clone(), (*entry).clone());
@@ -1042,6 +1043,9 @@ fn join_archive_to_writer(
                 TocChange::PutNamedPipe { path } => {
                     joined_special.insert(path.clone(), TocEntry::NamedPipe);
                 }
+                TocChange::PutUnixSocket { path } => {
+                    joined_special.insert(path.clone(), TocEntry::UnixSocket);
+                }
                 TocChange::PutDevice {
                     path,
                     kind,
@@ -1075,6 +1079,7 @@ fn join_archive_to_writer(
             | (TocEntry::File(_), Some(TocEntry::File(_)))
             | (TocEntry::Symlink { .. }, Some(TocEntry::Symlink { .. }))
             | (TocEntry::NamedPipe, Some(TocEntry::NamedPipe))
+            | (TocEntry::UnixSocket, Some(TocEntry::UnixSocket))
             | (TocEntry::Device { .. }, Some(TocEntry::Device { .. })) => {}
             (TocEntry::Directory, _) => {
                 changes.push(TocChange::RemoveDirectory { path: path.clone() })
@@ -1083,6 +1088,7 @@ fn join_archive_to_writer(
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
                 | TocEntry::NamedPipe
+                | TocEntry::UnixSocket
                 | TocEntry::Device { .. },
                 _,
             ) => {
@@ -1103,6 +1109,9 @@ fn join_archive_to_writer(
                     }),
                     TocEntry::NamedPipe => {
                         changes.push(TocChange::PutNamedPipe { path: path.clone() })
+                    }
+                    TocEntry::UnixSocket => {
+                        changes.push(TocChange::PutUnixSocket { path: path.clone() })
                     }
                     TocEntry::Device { kind, major, minor } => changes.push(TocChange::PutDevice {
                         path: path.clone(),
@@ -1269,6 +1278,7 @@ fn join_archive_to_writer(
             | TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
             | TocChange::PutNamedPipe { path }
+            | TocChange::PutUnixSocket { path }
             | TocChange::PutDevice { path, .. } => joined_metadata.remove(path),
             TocChange::RemoveFile { .. } | TocChange::RemoveDirectory { .. } => None,
         })

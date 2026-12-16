@@ -231,14 +231,15 @@ Options:
   unavailable for a stored entry. Filesystem policies and reads during scanning
   can affect access times. Timestamps are shown in `zarg`, but archive
   extraction does not restore them.
-- `--special-files`: include named pipes and Unix device nodes; these are
+- `--special-files`: include named pipes, Unix sockets, and Unix device nodes; these are
   otherwise skipped with warnings.
 - `--verbose`: print the warning when storing a symbolic link. By default,
   symlinks are stored without this warning.
 - `--strict`: reject symlinks and unsupported special input types. Without
   strict mode, symlinks are recorded in the archive and require
   `extract --symlinks` to restore; unreadable files are skipped with a warning;
-  named pipes and device nodes are skipped unless `--special-files` is set.
+  named pipes, Unix sockets, and device nodes are skipped unless
+  `--special-files` is set.
 - `--include-file PATTERN` / `--exclude-file PATTERN` (aliases `--if` / `--ef`):
   filter files using fnmatch patterns. Repeat either option to provide multiple
   patterns.
@@ -409,7 +410,7 @@ zarc check --recover backup.zar
   output ends with `...`. Header-encrypted commits show the uncompressed size as
   unavailable without credentials. `-v` adds
   per-file-group compression and deduplication statistics, plus counts for
-  stored symlinks, pipes, and devices; use `list` to see their paths and device
+  stored symlinks, pipes, Unix sockets, and devices; use `list` to see their paths and device
   numbers. `-vv` additionally lists each block's compressed size, compression
   ratio, file count, and file groups. Both verbose levels read frame metadata
   without decompressing file contents. `--json` includes the header content
@@ -471,6 +472,8 @@ reconstructed file sizes.
   root. This is disabled by default.
 - `--devices`: create archived Unix character and block devices; privileges
   may be required.
+- Archived Unix sockets are recreated as filesystem socket nodes during
+  extraction; no listening process or service is restored.
 - `--password`: prompt for a password to unlock encrypted headers and blocks.
 - `--password-stdin`: read the default password from redirected standard input;
   cannot be combined with `--password` or `--password-for`.

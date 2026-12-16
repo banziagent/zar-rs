@@ -193,6 +193,7 @@ fn list_diagnostics_selected(
                         TocChange::PutDirectory { path }
                         | TocChange::PutSymlink { path, .. }
                         | TocChange::PutNamedPipe { path }
+                        | TocChange::PutUnixSocket { path }
                         | TocChange::PutDevice { path, .. }
                         | TocChange::RemoveFile { path } => {
                             active_files.remove(&path);
@@ -681,11 +682,12 @@ fn render_header_changes_json(changes: Option<&HeaderChangeStats>) -> String {
         return "null".to_owned();
     };
     format!(
-        "{{\"files_added_or_updated\":{},\"directories_added_or_updated\":{},\"symlinks_added_or_updated\":{},\"named_pipes_added_or_updated\":{},\"devices_added_or_updated\":{},\"files_removed\":{},\"directories_removed\":{}}}",
+        "{{\"files_added_or_updated\":{},\"directories_added_or_updated\":{},\"symlinks_added_or_updated\":{},\"named_pipes_added_or_updated\":{},\"unix_sockets_added_or_updated\":{},\"devices_added_or_updated\":{},\"files_removed\":{},\"directories_removed\":{}}}",
         changes.files_added_or_updated,
         changes.directories_added_or_updated,
         changes.symlinks_added_or_updated,
         changes.named_pipes_added_or_updated,
+        changes.unix_sockets_added_or_updated,
         changes.devices_added_or_updated,
         changes.files_removed,
         changes.directories_removed
@@ -709,6 +711,10 @@ fn render_header_changes(changes: Option<&HeaderChangeStats>) -> String {
         (
             "named pipes added or updated",
             changes.named_pipes_added_or_updated,
+        ),
+        (
+            "Unix sockets added or updated",
+            changes.unix_sockets_added_or_updated,
         ),
         ("devices added or updated", changes.devices_added_or_updated),
         ("file entries removed", changes.files_removed),
@@ -906,6 +912,7 @@ fn format_extraction_plan(plan: &ExtractionPlan) -> Vec<String> {
             zarlib::TocEntry::File(file) => lines.push(format!("  {path}\t{} bytes", file.size)),
             zarlib::TocEntry::Symlink { target } => lines.push(format!("  {path} -> {target}")),
             zarlib::TocEntry::NamedPipe => lines.push(format!("  {path} [named pipe]")),
+            zarlib::TocEntry::UnixSocket => lines.push(format!("  {path} [unix socket]")),
             zarlib::TocEntry::Device { kind, major, minor } => {
                 lines.push(format!("  {path} [{kind:?} device {major}:{minor}]"));
             }
@@ -922,6 +929,7 @@ fn format_extraction_plan(plan: &ExtractionPlan) -> Vec<String> {
             format!("create symlink {} -> {target}", path.display())
         }
         ExtractedKind::NamedPipe => format!("create named pipe {}", path.display()),
+        ExtractedKind::UnixSocket => format!("create unix socket {}", path.display()),
         ExtractedKind::Device { kind, major, minor } => format!(
             "create {kind:?} device {} ({major}:{minor})",
             path.display()
@@ -969,10 +977,10 @@ fn render_commit_stats(stats: &CommitFileStats) -> String {
             display_size(stats.deduplicated_uncompressed_size)
         ));
     }
-    if stats.symlinks > 0 || stats.named_pipes > 0 || stats.devices > 0 {
+    if stats.symlinks > 0 || stats.named_pipes > 0 || stats.unix_sockets > 0 || stats.devices > 0 {
         output.push_str(&format!(
-            "  special entries: {} symlinks, {} pipes, {} devices\n",
-            stats.symlinks, stats.named_pipes, stats.devices
+            "  special entries: {} symlinks, {} pipes, {} Unix sockets, {} devices\n",
+            stats.symlinks, stats.named_pipes, stats.unix_sockets, stats.devices
         ));
     }
     let metadata = &stats.entry_metadata;
@@ -1991,6 +1999,9 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                         println!("{} -> {}", archive_path, target)
                     }
                     zarlib::TocEntry::NamedPipe => println!("{} [named pipe]", archive_path),
+                    zarlib::TocEntry::UnixSocket => {
+                        println!("{} [unix socket]", archive_path)
+                    }
                     zarlib::TocEntry::Device { kind, major, minor } => {
                         println!("{} [{kind:?} device {major}:{minor}]", archive_path)
                     }

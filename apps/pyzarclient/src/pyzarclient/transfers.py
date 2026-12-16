@@ -273,6 +273,14 @@ def _snapshot(source: Path, patterns: list[str], include_metadata: bool) -> tupl
                             _metadata(relative, value) if include_metadata else None,
                         )
                     )
+                elif os.name != "nt" and stat.S_ISSOCK(value.st_mode):
+                    special.append(
+                        (
+                            relative,
+                            {"path": relative, "type": "unix_socket"},
+                            _metadata(relative, value) if include_metadata else None,
+                        )
+                    )
                 elif os.name != "nt" and (stat.S_ISCHR(value.st_mode) or stat.S_ISBLK(value.st_mode)):
                     major, minor = os.major(value.st_rdev), os.minor(value.st_rdev)
                     special.append(

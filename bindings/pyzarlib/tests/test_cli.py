@@ -247,6 +247,7 @@ def test_cli_info_check_and_list_render_metadata_and_entry_types(
                     "deduplicated_uncompressed_size": 2048,
                     "symlinks": 1,
                     "named_pipes": 1,
+                    "unix_sockets": 2,
                     "devices": 1,
                 },
             }
@@ -257,7 +258,7 @@ def test_cli_info_check_and_list_render_metadata_and_entry_types(
     assert "ratio=n/a encryption=header-and-data algorithm=none" in info
     assert "regular: 2 file(s)" in info
     assert "deduplicated files: 1" in info
-    assert "special entries: 1 symlinks, 1 pipes, 1 devices" in info
+    assert "special entries: 1 symlinks, 1 pipes, 2 Unix sockets, 1 devices" in info
 
     monkeypatch.setattr(
         pyzarlib_cli,

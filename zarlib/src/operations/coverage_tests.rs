@@ -5743,19 +5743,57 @@ fn filesystem_input_summary_counts_links_and_special_files() {
     assert_eq!(summary.named_pipes, 1);
     assert_eq!(summary.other_special, 1);
     let archive = directory.path().join("socket.zar");
-    let error = create_archive_with_options(
+    let report = create_archive_with_options(
         archive.to_str().unwrap(),
         &[directory.path().join("socket")],
         true,
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("strict mode"));
-    assert!(!archive.exists());
+    .unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Unix-domain socket"))
+    );
+    assert_eq!(
+        list_archive(archive.to_str().unwrap(), None, None)
+            .unwrap()
+            .get(&ArchivePath::new("socket").unwrap()),
+        Some(&TocEntry::UnixSocket)
+    );
     #[cfg(target_os = "linux")]
     {
         let summary = scan_input_summary(&[PathBuf::from("/dev/null")], directory.path()).unwrap();
         assert_eq!(summary.devices, 1);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_entries_round_trip_through_archive_and_extraction() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.sock");
+    let _listener = UnixListener::bind(&source).unwrap();
+    let archive = directory.path().join("socket.zar");
+    create_archive(archive.to_str().unwrap(), std::slice::from_ref(&source)).unwrap();
+
+    let toc = list_archive(archive.to_str().unwrap(), None, None).unwrap();
+    assert_eq!(
+        toc.get(&ArchivePath::new("source.sock").unwrap()),
+        Some(&TocEntry::UnixSocket)
+    );
+
+    let destination = directory.path().join("extracted");
+    extract_archive(archive.to_str().unwrap(), &destination, false).unwrap();
+    assert!(
+        std::fs::symlink_metadata(destination.join("source.sock"))
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
 }
 
 #[test]
