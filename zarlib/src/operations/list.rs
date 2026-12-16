@@ -325,6 +325,9 @@ fn apply_entry_details(
             | TocChange::PutDevice { path, .. } => {
                 details.insert(path.clone(), entry_details(path, &metadata, None, None));
             }
+            TocChange::PutHardLink { path, .. } => {
+                details.insert(path.clone(), entry_details(path, &metadata, None, None));
+            }
             TocChange::RemoveFile { path } => {
                 details.remove(path);
             }

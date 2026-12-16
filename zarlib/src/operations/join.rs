@@ -916,6 +916,7 @@ fn join_archive_to_writer(
                 | TocChange::PutSymlink { path, .. }
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
+                | TocChange::PutHardLink { path, .. }
                 | TocChange::PutDevice { path, .. } => {
                     if let Some(entry) = metadata.get(path) {
                         joined_metadata.insert(path.clone(), (*entry).clone());
@@ -1019,6 +1020,11 @@ fn join_archive_to_writer(
                     written_references.remove(path);
                     joined_special.remove(path);
                 }
+                TocChange::PutHardLink { path, .. } => {
+                    written_files.remove(path);
+                    written_references.remove(path);
+                    joined_special.remove(path);
+                }
                 TocChange::RemoveDirectory { path } => {
                     let prefix = format!("{}/", path.as_str());
                     written_files.retain(|existing, _| {
@@ -1097,6 +1103,16 @@ fn join_archive_to_writer(
             }
         }
     }
+    let mut link_anchors = BTreeMap::<u64, ArchivePath>::new();
+    for (path, entry) in prefix_toc.iter() {
+        let (TocEntry::File(prefix_entry), Some(group)) = (entry, joined_toc.hard_link_group(path))
+        else {
+            continue;
+        };
+        if joined_toc.get(path) == Some(&TocEntry::File(prefix_entry.clone())) {
+            link_anchors.entry(group).or_insert_with(|| path.clone());
+        }
+    }
     for (path, entry) in joined_toc.iter() {
         progress.check_cancelled()?;
         if !matches!(entry, TocEntry::File(_) | TocEntry::Directory) {
@@ -1128,15 +1144,41 @@ fn join_archive_to_writer(
             TocEntry::Directory if !matches!(prefix_toc.get(path), Some(TocEntry::Directory)) => {
                 changes.push(TocChange::PutDirectory { path: path.clone() });
             }
-            TocEntry::File(file_entry)
-                if !matches!(prefix_toc.get(path), Some(TocEntry::File(_)))
+            TocEntry::File(file_entry) => {
+                let prefix_is_file = matches!(prefix_toc.get(path), Some(TocEntry::File(_)));
+                let group = joined_toc.hard_link_group(path);
+                let needs_change = !prefix_is_file
                     || written_files.contains_key(path)
-                    || written_references.contains_key(path) =>
-            {
-                changes.push(TocChange::PutFile {
-                    path: path.clone(),
-                    entry: file_entry.clone(),
-                });
+                    || written_references.contains_key(path)
+                    || prefix_toc.hard_link_group(path) != group;
+                if needs_change {
+                    if let Some(group) = group {
+                        if let Some(anchor) = link_anchors.get(&group) {
+                            if anchor != path {
+                                changes.push(TocChange::PutHardLink {
+                                    path: path.clone(),
+                                    target: anchor.clone(),
+                                });
+                            } else if !prefix_is_file {
+                                changes.push(TocChange::PutFile {
+                                    path: path.clone(),
+                                    entry: file_entry.clone(),
+                                });
+                            }
+                        } else {
+                            changes.push(TocChange::PutFile {
+                                path: path.clone(),
+                                entry: file_entry.clone(),
+                            });
+                            link_anchors.insert(group, path.clone());
+                        }
+                    } else {
+                        changes.push(TocChange::PutFile {
+                            path: path.clone(),
+                            entry: file_entry.clone(),
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -1279,6 +1321,7 @@ fn join_archive_to_writer(
             | TocChange::PutSymlink { path, .. }
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
+            | TocChange::PutHardLink { path, .. }
             | TocChange::PutDevice { path, .. } => joined_metadata.remove(path),
             TocChange::RemoveFile { .. } | TocChange::RemoveDirectory { .. } => None,
         })

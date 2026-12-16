@@ -967,6 +967,7 @@ fn summarize_header_changes(header: &LogicalHeader) -> HeaderChangeStats {
 fn record_header_change(stats: &mut HeaderChangeStats, change: &TocChange) {
     match change {
         TocChange::PutFile { .. } => stats.files_added_or_updated += 1,
+        TocChange::PutHardLink { .. } => stats.files_added_or_updated += 1,
         TocChange::PutDirectory { .. } => stats.directories_added_or_updated += 1,
         TocChange::PutSymlink { .. } => stats.symlinks_added_or_updated += 1,
         TocChange::PutNamedPipe { .. } => stats.named_pipes_added_or_updated += 1,

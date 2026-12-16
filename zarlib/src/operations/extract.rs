@@ -57,6 +57,7 @@ pub struct ExtractedSource {
     pub blocks: Vec<ExtractedBlock>,
     pub metadata: Option<EntryMetadata>,
     pub kind: ExtractedKind,
+    pub hard_link_group: Option<u64>,
 }
 
 impl ExtractedSource {
@@ -66,6 +67,7 @@ impl ExtractedSource {
             blocks: Vec::new(),
             metadata,
             kind: ExtractedKind::Symlink(target),
+            hard_link_group: None,
         }
     }
 
@@ -75,6 +77,7 @@ impl ExtractedSource {
             blocks: Vec::new(),
             metadata,
             kind: ExtractedKind::NamedPipe,
+            hard_link_group: None,
         }
     }
 
@@ -84,6 +87,7 @@ impl ExtractedSource {
             blocks: Vec::new(),
             metadata,
             kind: ExtractedKind::UnixSocket,
+            hard_link_group: None,
         }
     }
 
@@ -98,6 +102,7 @@ impl ExtractedSource {
             blocks: Vec::new(),
             metadata,
             kind: ExtractedKind::Device { kind, major, minor },
+            hard_link_group: None,
         }
     }
 }
@@ -1058,67 +1063,92 @@ fn extract_external_archive(
     };
     let temporary_root = temporary.path().canonicalize()?;
     progress.set_message("Unpacking archive");
-    match kind {
-        ImportArchiveKind::Zip => extract_zip_parallel(archive, &temporary_root, &progress)?,
-        ImportArchiveKind::SevenZip => extract_7z(archive, &temporary_root, &progress)?,
-        ImportArchiveKind::Rar => extract_rar(archive, &temporary_root, &progress)?,
-        ImportArchiveKind::Iso => extract_iso(archive, &temporary_root, &progress)?,
-        ImportArchiveKind::Tar => {
-            extract_tar(File::open(archive)?, &temporary_root, &progress).map(|_| ())?
+    let tar_metadata = match kind {
+        ImportArchiveKind::Zip => {
+            extract_zip_parallel(archive, &temporary_root, &progress)?;
+            None
         }
-        ImportArchiveKind::TarBzip2 => extract_tar(
+        ImportArchiveKind::SevenZip => {
+            extract_7z(archive, &temporary_root, &progress)?;
+            None
+        }
+        ImportArchiveKind::Rar => {
+            extract_rar(archive, &temporary_root, &progress)?;
+            None
+        }
+        ImportArchiveKind::Iso => {
+            extract_iso(archive, &temporary_root, &progress)?;
+            None
+        }
+        ImportArchiveKind::Tar => Some(extract_tar(
+            File::open(archive)?,
+            &temporary_root,
+            &progress,
+        )?),
+        ImportArchiveKind::TarBzip2 => Some(extract_tar(
             bzip2::read::MultiBzDecoder::new(File::open(archive)?),
             &temporary_root,
             &progress,
-        )
-        .map(|_| ())?,
-        ImportArchiveKind::TarGz => {
-            extract_tar_gzip(archive, &temporary_root, &progress).map(|_| ())?
+        )?),
+        ImportArchiveKind::TarGz => Some(extract_tar_gzip(archive, &temporary_root, &progress)?),
+        ImportArchiveKind::TarXz => Some(extract_tar(
+            lzma_rust2::XzReader::new(File::open(archive)?, true),
+            &temporary_root,
+            &progress,
+        )?),
+        ImportArchiveKind::TarZstd => Some(extract_tar(
+            zstd::stream::read::Decoder::new(File::open(archive)?)?,
+            &temporary_root,
+            &progress,
+        )?),
+        ImportArchiveKind::Bzip2 => {
+            extract_compressed_file(
+                bzip2::read::MultiBzDecoder::new(File::open(archive)?),
+                &temporary_root,
+                archive,
+                ".bz2",
+                &progress,
+            )?;
+            None
         }
-        ImportArchiveKind::TarXz => extract_tar(
-            lzma_rust2::XzReader::new(File::open(archive)?, true),
-            &temporary_root,
-            &progress,
-        )
-        .map(|_| ())?,
-        ImportArchiveKind::TarZstd => extract_tar(
-            zstd::stream::read::Decoder::new(File::open(archive)?)?,
-            &temporary_root,
-            &progress,
-        )
-        .map(|_| ())?,
-        ImportArchiveKind::Bzip2 => extract_compressed_file(
-            bzip2::read::MultiBzDecoder::new(File::open(archive)?),
-            &temporary_root,
-            archive,
-            ".bz2",
-            &progress,
-        )?,
-        ImportArchiveKind::Gzip => extract_compressed_file(
-            flate2::read::MultiGzDecoder::new(File::open(archive)?),
-            &temporary_root,
-            archive,
-            ".gz",
-            &progress,
-        )?,
-        ImportArchiveKind::Xz => extract_compressed_file(
-            lzma_rust2::XzReader::new(File::open(archive)?, true),
-            &temporary_root,
-            archive,
-            ".xz",
-            &progress,
-        )?,
-        ImportArchiveKind::Zstd => extract_compressed_file(
-            zstd::stream::read::Decoder::new(File::open(archive)?)?,
-            &temporary_root,
-            archive,
-            ".zst",
-            &progress,
-        )?,
-    }
+        ImportArchiveKind::Gzip => {
+            extract_compressed_file(
+                flate2::read::MultiGzDecoder::new(File::open(archive)?),
+                &temporary_root,
+                archive,
+                ".gz",
+                &progress,
+            )?;
+            None
+        }
+        ImportArchiveKind::Xz => {
+            extract_compressed_file(
+                lzma_rust2::XzReader::new(File::open(archive)?, true),
+                &temporary_root,
+                archive,
+                ".xz",
+                &progress,
+            )?;
+            None
+        }
+        ImportArchiveKind::Zstd => {
+            extract_compressed_file(
+                zstd::stream::read::Decoder::new(File::open(archive)?)?,
+                &temporary_root,
+                archive,
+                ".zst",
+                &progress,
+            )?;
+            None
+        }
+    };
 
     progress.check_cancelled()?;
-    let entries = filter_tree_entries(scan_tree(&temporary_root, "")?, filters);
+    let mut entries = scan_tree(&temporary_root, "")?;
+    if let Some(tar_metadata) = tar_metadata {
+        tar_metadata.apply_to_tree_entries(&mut entries);
+    }
+    let entries = filter_tree_entries(entries, filters);
     progress.check_cancelled()?;
     let mut toc = Toc::default();
     let mut toc_changes = Vec::with_capacity(entries.len());
@@ -1265,6 +1295,7 @@ fn extract_external_archive(
                 blocks: Vec::new(),
                 metadata: None,
                 kind: ExtractedKind::File,
+                hard_link_group: None,
             },
         ));
     }
@@ -1671,6 +1702,7 @@ fn extract_archive_impl(
                 }
                 let mut source = source.clone();
                 source.metadata = entry_metadata.get(path).cloned();
+                source.hard_link_group = toc.hard_link_group(path);
                 let collision_key = extraction_collision_key(relative, case_sensitive);
                 if let Some((index, colliding_path)) = collision_indices.get(&collision_key) {
                     match collision_policy {
@@ -1915,6 +1947,15 @@ fn extract_archive_impl(
         }
         progress.inc(1);
     }
+    let mut hard_link_groups = BTreeMap::<u64, Vec<PathBuf>>::new();
+    for (target, source) in &regular_files {
+        if let Some(group) = &source.hard_link_group {
+            hard_link_groups
+                .entry(*group)
+                .or_default()
+                .push(target.clone());
+        }
+    }
     regular_files.sort_by_key(|(_, source)| {
         (
             source.blocks.first().map(|b| b.offset).unwrap_or(0),
@@ -1987,6 +2028,16 @@ fn extract_archive_impl(
                 )
             })
             .map_err(extraction_worker_error)?;
+    }
+    for paths in hard_link_groups.values() {
+        let Some((anchor, aliases)) = paths.split_first() else {
+            continue;
+        };
+        for alias in aliases {
+            progress.check_cancelled()?;
+            std::fs::remove_file(alias)?;
+            std::fs::hard_link(anchor, alias)?;
+        }
     }
     if restore_metadata {
         progress.check_cancelled()?;
@@ -2600,6 +2651,7 @@ pub fn apply_selected_view_to_archive_from_reader_with_limits(
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
+                | TocChange::PutHardLink { path, .. }
                 | TocChange::RemoveFile { path } => {
                     metadata.remove(path);
                 }
@@ -3185,6 +3237,7 @@ impl PreparedGrep {
                     blocks: source_blocks,
                     metadata: None,
                     kind: ExtractedKind::File,
+                    hard_link_group: None,
                 },
             );
         }
@@ -3378,6 +3431,7 @@ fn load_selected_extraction_headers_with_limits(
 fn referenced_blocks(
     commits: &[ExtractionCommit],
     filters: Option<&FilterSet>,
+    hard_link_targets: &std::collections::HashSet<ArchivePath>,
 ) -> HashMap<[u8; 4], HashSet<u32>> {
     let mut references = HashMap::<[u8; 4], HashSet<u32>>::new();
     for commit in commits {
@@ -3387,7 +3441,8 @@ fn referenced_blocks(
             for change in &header.changes {
                 if let TocChange::PutFile { path, entry } = change
                     && let Some(source) = entry.source_commit
-                    && filters.is_none_or(|filters| filters.includes(path.as_str(), false))
+                    && (filters.is_none_or(|filters| filters.includes(path.as_str(), false))
+                        || hard_link_targets.contains(path))
                 {
                     references
                         .entry(source)
@@ -3400,7 +3455,40 @@ fn referenced_blocks(
     references
 }
 
-/// Blocks that only belong to files rejected by `filters` are not read or validated.
+fn hard_link_targets(
+    commits: &[ExtractionCommit],
+    filters: Option<&FilterSet>,
+) -> std::collections::HashSet<ArchivePath> {
+    let mut targets: std::collections::HashSet<ArchivePath> = commits
+        .iter()
+        .filter(|commit| commit.selected)
+        .filter_map(|commit| commit.validated.logical_header.as_ref())
+        .flat_map(|header| &header.changes)
+        .filter_map(|change| match change {
+            TocChange::PutHardLink { path, target }
+                if filters.is_none_or(|filters| filters.includes(path.as_str(), false)) =>
+            {
+                Some(target.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for commit in commits.iter().filter(|commit| commit.selected) {
+        let Some(header) = commit.validated.logical_header.as_ref() else {
+            continue;
+        };
+        for change in &header.changes {
+            if let TocChange::PutHardLink { path, target } = change
+                && targets.contains(path)
+            {
+                targets.insert(target.clone());
+            }
+        }
+    }
+    targets
+}
+
+/// Filtered file blocks are skipped unless needed by a selected hard-link target.
 /// Cached headers and their TOC are reused without rereading the archive headers.
 fn load_extraction_state_impl(
     archive: &str,
@@ -3447,7 +3535,8 @@ fn load_extraction_state_from_reader(
         Some(headers) => headers,
         None => load_extraction_headers(file, to, passwords, progress)?,
     };
-    let references = referenced_blocks(&commits, filters);
+    let hard_link_targets = hard_link_targets(&commits, filters);
+    let references = referenced_blocks(&commits, filters, &hard_link_targets);
     let mut historical_blocks = HashMap::<[u8; 4], HashMap<u32, ExtractedBlock>>::new();
     let mut file_contents = BTreeMap::<ArchivePath, ExtractedSource>::new();
     let mut archived_special_entries = BTreeMap::<ArchivePath, ExtractedSource>::new();
@@ -3539,7 +3628,8 @@ fn load_extraction_state_from_reader(
                 .filter_map(|change| match change {
                     TocChange::PutFile { path, entry }
                         if entry.source_commit.is_none()
-                            && filters.includes(path.as_str(), false) =>
+                            && (filters.includes(path.as_str(), false)
+                                || hard_link_targets.contains(path)) =>
                     {
                         Some(entry.block_indices.iter().copied())
                     }
@@ -3723,7 +3813,9 @@ fn load_extraction_state_from_reader(
         {
             for change in &header.changes {
                 if let TocChange::PutFile { path, entry } = change {
-                    if filters.is_some_and(|filters| !filters.includes(path.as_str(), false)) {
+                    if filters.is_some_and(|filters| !filters.includes(path.as_str(), false))
+                        && !hard_link_targets.contains(path)
+                    {
                         continue;
                     }
                     let source_blocks = match entry.source_commit {
@@ -3773,6 +3865,7 @@ fn load_extraction_state_from_reader(
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
+                | TocChange::PutHardLink { path, .. }
                 | TocChange::RemoveFile { path } => {
                     archived_metadata.remove(path);
                     archived_special_entries.remove(path);
@@ -3806,7 +3899,9 @@ fn load_extraction_state_from_reader(
         for change in &header.changes {
             match change {
                 TocChange::PutFile { path, entry } => {
-                    if filters.is_some_and(|filters| !filters.includes(path.as_str(), false)) {
+                    if filters.is_some_and(|filters| !filters.includes(path.as_str(), false))
+                        && !hard_link_targets.contains(path)
+                    {
                         continue;
                     }
                     let mut source_blocks = Vec::with_capacity(entry.block_indices.len());
@@ -3831,8 +3926,22 @@ fn load_extraction_state_from_reader(
                             blocks: source_blocks,
                             metadata: archived_metadata,
                             kind: ExtractedKind::File,
+                            hard_link_group: None,
                         },
                     );
+                }
+                TocChange::PutHardLink { path, target } => {
+                    if filters.is_some_and(|filters| !filters.includes(path.as_str(), false))
+                        && !hard_link_targets.contains(path)
+                    {
+                        continue;
+                    }
+                    let mut source = file_contents.get(target).cloned().ok_or_else(|| {
+                        format!("missing extraction source for hard-link target {target}")
+                    })?;
+                    source.metadata = archived_metadata.get(path).cloned();
+                    source.hard_link_group = toc.hard_link_group(path);
+                    file_contents.insert(path.clone(), source);
                 }
                 TocChange::RemoveFile { path } => {
                     file_contents.remove(path);

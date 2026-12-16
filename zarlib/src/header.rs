@@ -15,6 +15,7 @@ const RECORD_PUT_SYMLINK: u8 = 5;
 const RECORD_PUT_NAMED_PIPE: u8 = 6;
 const RECORD_PUT_DEVICE: u8 = 7;
 const RECORD_PUT_UNIX_SOCKET: u8 = 8;
+const RECORD_PUT_HARD_LINK: u8 = 9;
 const DEVICE_CHARACTER: u8 = 1;
 const DEVICE_BLOCK: u8 = 2;
 const HEADER_PREFIX_SIZE: usize = 22;
@@ -209,7 +210,12 @@ impl LogicalHeader {
         let version = if self
             .changes
             .iter()
-            .any(|change| matches!(change, TocChange::PutUnixSocket { .. }))
+            .any(|change| {
+                matches!(
+                    change,
+                    TocChange::PutUnixSocket { .. } | TocChange::PutHardLink { .. }
+                )
+            })
             || self
                 .entry_metadata
                 .iter()
@@ -242,6 +248,7 @@ impl LogicalHeader {
                 TocChange::PutNamedPipe { path } => (RECORD_PUT_NAMED_PIPE, path),
                 TocChange::PutDevice { path, .. } => (RECORD_PUT_DEVICE, path),
                 TocChange::PutUnixSocket { path } => (RECORD_PUT_UNIX_SOCKET, path),
+                TocChange::PutHardLink { path, .. } => (RECORD_PUT_HARD_LINK, path),
             };
             bytes.push(tag);
             write_path(&mut bytes, path, limits)?;
@@ -258,6 +265,9 @@ impl LogicalHeader {
                     });
                     bytes.extend_from_slice(&major.to_le_bytes());
                     bytes.extend_from_slice(&minor.to_le_bytes());
+                }
+                TocChange::PutHardLink { target, .. } => {
+                    write_path(&mut bytes, target, limits)?;
                 }
                 _ => {}
             }
@@ -459,6 +469,17 @@ impl LogicalHeader {
                 RECORD_PUT_UNIX_SOCKET if version >= UNIX_SOCKET_HEADER_VERSION => {
                     TocChange::PutUnixSocket { path }
                 }
+                RECORD_PUT_HARD_LINK if version >= UNIX_SOCKET_HEADER_VERSION => {
+                    let target_len = reader.u32()? as usize;
+                    if target_len > limits.max_path_size {
+                        return Err(LogicalHeaderError::LimitExceeded);
+                    }
+                    let target_text = std::str::from_utf8(reader.take(target_len)?)
+                        .map_err(|_| LogicalHeaderError::InvalidUtf8Path)?;
+                    let target = ArchivePath::try_from(target_text)
+                        .map_err(LogicalHeaderError::InvalidPath)?;
+                    TocChange::PutHardLink { path, target }
+                }
                 RECORD_PUT_DEVICE => {
                     let kind = match reader.u8()? {
                         DEVICE_CHARACTER => crate::DeviceKind::Character,
@@ -619,6 +640,7 @@ fn validate_entry_metadata(
             | TocChange::PutSymlink { path, .. }
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
+            | TocChange::PutHardLink { path, .. }
             | TocChange::PutDevice { path, .. } => Some(path),
             TocChange::RemoveFile { .. } | TocChange::RemoveDirectory { .. } => None,
         })
@@ -1135,6 +1157,32 @@ mod tests {
                 ..Default::default()
             }),
             Err(LogicalHeaderError::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn logical_header_round_trips_hard_link_records_in_version_11() {
+        let header = LogicalHeader::new(vec![
+            TocChange::PutFile {
+                path: path("target"),
+                entry: FileEntry::new(1, vec![0]).unwrap(),
+            },
+            TocChange::PutHardLink {
+                path: path("alias"),
+                target: path("target"),
+            },
+        ]);
+        let encoded = header.encode().unwrap();
+        assert_eq!(
+            u16::from_le_bytes(encoded[4..6].try_into().unwrap()),
+            UNIX_SOCKET_HEADER_VERSION
+        );
+        assert_eq!(LogicalHeader::decode(&encoded).unwrap(), header);
+        let mut unsupported_version = encoded;
+        unsupported_version[4..6].copy_from_slice(&CROSS_COMMIT_HEADER_VERSION.to_le_bytes());
+        assert_eq!(
+            LogicalHeader::decode(&unsupported_version),
+            Err(LogicalHeaderError::InvalidRecord(RECORD_PUT_HARD_LINK))
         );
     }
 

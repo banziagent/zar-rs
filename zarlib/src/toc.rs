@@ -6,12 +6,23 @@ use crate::ArchivePath;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TocError {
     InvalidFileBlocks,
-    MissingBlockReference { path: ArchivePath, block_index: u32 },
+    MissingBlockReference {
+        path: ArchivePath,
+        block_index: u32,
+    },
     MissingPath(ArchivePath),
     WrongEntryKind(ArchivePath),
     FileAncestor(ArchivePath),
     FileHasDescendants(ArchivePath),
-    InvalidSourceCommit { path: ArchivePath, commit: [u8; 4] },
+    InvalidHardLink {
+        path: ArchivePath,
+        target: ArchivePath,
+    },
+    HardLinkGroupIdOverflow,
+    InvalidSourceCommit {
+        path: ArchivePath,
+        commit: [u8; 4],
+    },
     DuplicateCommitId([u8; 4]),
 }
 
@@ -33,6 +44,10 @@ impl fmt::Display for TocError {
                     "cannot replace a directory with descendants by a file: {path}"
                 )
             }
+            Self::InvalidHardLink { path, target } => {
+                write!(f, "hard link {path} has an invalid target: {target}")
+            }
+            Self::HardLinkGroupIdOverflow => f.write_str("too many hard-link groups"),
             Self::InvalidSourceCommit { path, commit } => write!(
                 f,
                 "file {path} references missing or mismatched source commit {:08x}",
@@ -141,6 +156,10 @@ pub enum TocChange {
         path: ArchivePath,
         entry: FileEntry,
     },
+    PutHardLink {
+        path: ArchivePath,
+        target: ArchivePath,
+    },
     PutDirectory {
         path: ArchivePath,
     },
@@ -174,6 +193,8 @@ pub struct Toc {
     sources: HashMap<[u8; 4], Vec<FileEntry>>,
     ambiguous_sources: HashSet<[u8; 4]>,
     file_origins: BTreeMap<ArchivePath, [u8; 4]>,
+    hard_link_groups: BTreeMap<ArchivePath, u64>,
+    next_hard_link_group: u64,
 }
 
 impl Toc {
@@ -194,15 +215,28 @@ impl Toc {
         mut include: impl FnMut(&ArchivePath, &TocEntry) -> bool,
     ) -> Self {
         // A subset of validated entries needs no replay of its commit history.
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(path, entry)| include(path, entry))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let hard_link_groups = self
+            .hard_link_groups
+            .iter()
+            .filter(|(path, _)| entries.contains_key(*path))
+            .map(|(path, group)| (path.clone(), *group))
+            .collect();
         Self {
-            entries: self
-                .entries
-                .iter()
-                .filter(|(path, entry)| include(path, entry))
-                .map(|(path, entry)| (path.clone(), entry.clone()))
-                .collect(),
+            entries,
+            hard_link_groups,
+            next_hard_link_group: self.next_hard_link_group,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn hard_link_group(&self, path: &ArchivePath) -> Option<u64> {
+        self.hard_link_groups.get(path).copied()
     }
 
     pub fn len(&self) -> usize {
@@ -283,9 +317,16 @@ impl Toc {
         if selected {
             self.apply_commit(changes)?;
             for change in changes {
-                if let TocChange::PutFile { path, entry } = change {
-                    self.file_origins
-                        .insert(path.clone(), entry.source_commit.unwrap_or(commit));
+                match change {
+                    TocChange::PutFile { path, entry } => {
+                        self.file_origins
+                            .insert(path.clone(), entry.source_commit.unwrap_or(commit));
+                    }
+                    TocChange::PutHardLink { path, target } => {
+                        let origin = self.file_origins.get(target).copied().unwrap_or(commit);
+                        self.file_origins.insert(path.clone(), origin);
+                    }
+                    _ => {}
                 }
             }
             self.file_origins
@@ -344,16 +385,27 @@ impl Toc {
     /// Apply one commit's ordered changes atomically; on error the TOC is unchanged.
     pub fn apply_commit(&mut self, changes: &[TocChange]) -> Result<(), TocError> {
         let mut updated = self.entries.clone();
+        let mut updated_hard_link_groups = self.hard_link_groups.clone();
+        let mut next_hard_link_group = self.next_hard_link_group;
         for change in changes {
-            apply_change(&mut updated, change)?;
+            apply_change(
+                &mut updated,
+                &mut updated_hard_link_groups,
+                &mut next_hard_link_group,
+                change,
+            )?;
         }
         self.entries = updated;
+        self.hard_link_groups = updated_hard_link_groups;
+        self.next_hard_link_group = next_hard_link_group;
         Ok(())
     }
 }
 
 fn apply_change(
     entries: &mut BTreeMap<ArchivePath, TocEntry>,
+    hard_link_groups: &mut BTreeMap<ArchivePath, u64>,
+    next_hard_link_group: &mut u64,
     change: &TocChange,
 ) -> Result<(), TocError> {
     match change {
@@ -380,10 +432,44 @@ fn apply_change(
             if has_descendant(entries, path) {
                 return Err(TocError::FileHasDescendants(path.clone()));
             }
+            hard_link_groups.remove(path);
             entries.insert(path.clone(), TocEntry::File(entry.clone()));
+        }
+        TocChange::PutHardLink { path, target } => {
+            let Some(TocEntry::File(entry)) = entries.get(target) else {
+                return Err(TocError::InvalidHardLink {
+                    path: path.clone(),
+                    target: target.clone(),
+                });
+            };
+            if path == target {
+                return Err(TocError::InvalidHardLink {
+                    path: path.clone(),
+                    target: target.clone(),
+                });
+            }
+            ensure_no_non_directory_ancestor(entries, path)?;
+            if has_descendant(entries, path) {
+                return Err(TocError::FileHasDescendants(path.clone()));
+            }
+            let entry = entry.clone();
+            let group = match hard_link_groups.get(target) {
+                Some(&group) => group,
+                None => {
+                    let group = *next_hard_link_group;
+                    *next_hard_link_group = next_hard_link_group
+                        .checked_add(1)
+                        .ok_or(TocError::HardLinkGroupIdOverflow)?;
+                    group
+                }
+            };
+            hard_link_groups.insert(target.clone(), group);
+            hard_link_groups.insert(path.clone(), group);
+            entries.insert(path.clone(), TocEntry::File(entry));
         }
         TocChange::PutDirectory { path } => {
             ensure_no_non_directory_ancestor(entries, path)?;
+            hard_link_groups.remove(path);
             entries.insert(path.clone(), TocEntry::Directory);
         }
         TocChange::PutSymlink { path, target } => {
@@ -394,6 +480,7 @@ fn apply_change(
             if has_descendant(entries, path) {
                 return Err(TocError::FileHasDescendants(path.clone()));
             }
+            hard_link_groups.remove(path);
             entries.insert(
                 path.clone(),
                 TocEntry::Symlink {
@@ -406,6 +493,7 @@ fn apply_change(
             if has_descendant(entries, path) {
                 return Err(TocError::FileHasDescendants(path.clone()));
             }
+            hard_link_groups.remove(path);
             entries.insert(path.clone(), TocEntry::NamedPipe);
         }
         TocChange::PutUnixSocket { path } => {
@@ -413,6 +501,7 @@ fn apply_change(
             if has_descendant(entries, path) {
                 return Err(TocError::FileHasDescendants(path.clone()));
             }
+            hard_link_groups.remove(path);
             entries.insert(path.clone(), TocEntry::UnixSocket);
         }
         TocChange::PutDevice {
@@ -428,6 +517,7 @@ fn apply_change(
             if has_descendant(entries, path) {
                 return Err(TocError::FileHasDescendants(path.clone()));
             }
+            hard_link_groups.remove(path);
             entries.insert(
                 path.clone(),
                 TocEntry::Device {
@@ -447,11 +537,15 @@ fn apply_change(
                 | TocEntry::Device { .. },
             ) => {
                 entries.remove(path);
+                hard_link_groups.remove(path);
             }
             Some(TocEntry::Directory) => return Err(TocError::WrongEntryKind(path.clone())),
         },
         TocChange::RemoveDirectory { path } => match entries.get(path) {
-            None => entries.retain(|existing, _| !is_descendant(existing, path)),
+            None => {
+                entries.retain(|existing, _| !is_descendant(existing, path));
+                hard_link_groups.retain(|existing, _| !is_descendant(existing, path));
+            }
             Some(
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
@@ -461,6 +555,8 @@ fn apply_change(
             ) => return Err(TocError::WrongEntryKind(path.clone())),
             Some(TocEntry::Directory) => {
                 entries.retain(|existing, _| existing != path && !is_descendant(existing, path));
+                hard_link_groups
+                    .retain(|existing, _| existing != path && !is_descendant(existing, path));
             }
         },
     }
@@ -681,6 +777,69 @@ mod tests {
         .unwrap();
         assert_eq!(toc.len(), 1);
         assert_eq!(toc.get(&path("item")), Some(&TocEntry::File(file(3, &[1]))));
+    }
+
+    #[test]
+    fn hard_links_share_file_content_and_group_until_replaced() {
+        let mut toc = Toc::default();
+        toc.apply_commit(&[
+            TocChange::PutFile {
+                path: path("original"),
+                entry: file(3, &[0]),
+            },
+            TocChange::PutHardLink {
+                path: path("alias"),
+                target: path("original"),
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            toc.get(&path("alias")),
+            Some(&TocEntry::File(file(3, &[0])))
+        );
+        assert_eq!(toc.hard_link_group(&path("original")), Some(0));
+        assert_eq!(toc.hard_link_group(&path("alias")), Some(0));
+
+        toc.apply_commit(&[TocChange::PutFile {
+            path: path("original"),
+            entry: file(2, &[1]),
+        }])
+        .unwrap();
+        assert_eq!(toc.hard_link_group(&path("original")), None);
+        assert_eq!(toc.hard_link_group(&path("alias")), Some(0));
+        assert_eq!(
+            toc.get(&path("alias")),
+            Some(&TocEntry::File(file(3, &[0])))
+        );
+        toc.apply_commit(&[TocChange::PutHardLink {
+            path: path("new-alias"),
+            target: path("original"),
+        }])
+        .unwrap();
+        assert_eq!(toc.hard_link_group(&path("alias")), Some(0));
+        assert_eq!(toc.hard_link_group(&path("original")), Some(1));
+        assert_eq!(toc.hard_link_group(&path("new-alias")), Some(1));
+    }
+
+    #[test]
+    fn hard_link_requires_an_existing_file_and_is_atomic() {
+        let mut toc = Toc::default();
+        toc.apply_commit(&[TocChange::PutDirectory {
+            path: path("directory"),
+        }])
+        .unwrap();
+        let before = toc.clone();
+        assert_eq!(
+            toc.apply_commit(&[TocChange::PutHardLink {
+                path: path("alias"),
+                target: path("directory"),
+            }]),
+            Err(TocError::InvalidHardLink {
+                path: path("alias"),
+                target: path("directory"),
+            })
+        );
+        assert_eq!(toc, before);
     }
 
     #[test]

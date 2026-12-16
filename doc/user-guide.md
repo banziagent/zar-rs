@@ -51,16 +51,19 @@ then the primary filesystem. ISO links, special entries, and UDF-only images
 are not supported. ISO import is limited to 100,000 entries, 16 MiB of
 directory metadata, and 64 directory levels.
 
-TAR symbolic links are preserved where the host supports them; hard links are
-imported as regular files. TAR paths with harmless `.` components are
-normalized; parent traversal and special entries are rejected. Local and global
-PAX path and link-path overrides are honored. PAX `mtime` and `atime`,
-`uid`/`gid`, `SCHILY.mode`, and `LIBARCHIVE.creationtime` are retained where
-representable by ZAR; timestamps are stored to millisecond precision. Unknown
-or unrepresentable PAX fields produce warnings, and global PAX `size` overrides
-are rejected because they cannot be safely applied by the TAR reader. TAR
-header and PAX timestamps are retained when their corresponding timestamp
-options are enabled.
+TAR symbolic links are preserved where the host supports them. Hard links are
+preserved in the ZAR TOC and recreated during extraction where the destination
+filesystem supports hard links. FIFOs and character/block devices are imported
+as special entries, and Unix sockets are recognized through the PAX
+`SCHILY.filetype=socket` field. TAR paths with harmless `.` components are
+normalized; parent traversal is rejected. Local and global PAX path and
+link-path overrides are honored. PAX `uname`/`gname`, `mtime`/`atime`,
+`uid`/`gid`, `SCHILY.mode`, `SCHILY.devmajor`/`SCHILY.devminor`, and
+`LIBARCHIVE.creationtime` are retained where representable by ZAR; timestamps
+are stored to millisecond precision. Unknown or unrepresentable PAX fields
+produce warnings, and global PAX `size` overrides are rejected because they
+cannot be safely applied by the TAR reader. TAR header and PAX timestamps are
+retained when their corresponding timestamp options are enabled.
 
 Use `zarc convert FOLDER` to convert supported archive files directly inside a
 folder into separate `.zar` files. An optional fnmatch filename filter and a

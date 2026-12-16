@@ -178,7 +178,7 @@ fn list_diagnostics_selected(
             if let Some(header) = validated.logical_header {
                 for change in header.changes {
                     match change {
-                        TocChange::PutFile { path, .. } => {
+                        TocChange::PutFile { path, .. } | TocChange::PutHardLink { path, .. } => {
                             if let Some(previous_commit) =
                                 active_files.insert(path.clone(), validated.commit_header.commit_id)
                                 && previous_commit != validated.commit_header.commit_id

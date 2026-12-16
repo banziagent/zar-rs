@@ -422,6 +422,7 @@ Record types and additional fields are:
 | `6` | Put named pipe | None |
 | `7` | Put device | `u8` kind (`1` character, `2` block), `u32` major, `u32` minor |
 | `8` | Put Unix-domain socket | None |
+| `9` | Put hard link | Length-prefixed archive path of an existing regular-file target |
 
 A file entry is:
 
@@ -459,6 +460,13 @@ entry at exactly its path and is a no-op if absent. `RemoveDirectory` removes
 the directory and its descendants; it also removes descendants if the directory
 record itself is absent. Removing a path of the wrong kind is invalid.
 
+A hard-link record requires its target path to identify a regular file already
+present when the record is applied. The new path is a regular file with the
+same file entry and content as the target, and both paths refer to the same
+hard-link group. Hard-link records cannot target themselves, directories, or
+special entries. Replacing or removing one path does not change the content or
+link-group membership of other paths in that group.
+
 ### 6.5 Logical-header versions
 
 Readers conforming to this specification MUST support versions 8 through 11.
@@ -468,7 +476,7 @@ Readers conforming to this specification MUST support versions 8 through 11.
 | `8` | File records end after `offset_in_block`; no block index follows the TOC records. Block frame offsets must be found by scanning the data section. |
 | `9` | A block index is mandatory after the TOC records. |
 | `10` | Every file record includes the `source_commit_present` marker. After all TOC records, a one-byte block-index marker follows (`0` absent, `1` present); if present, the version-9 block index follows. |
-| `11` | Uses the version-10 file and block-index encodings, adds TOC record type `8` for a Unix-domain socket entry, and appends optional owner-name and group-name strings to each entry-metadata record. |
+| `11` | Uses the version-10 file and block-index encodings, adds TOC record types `8` (Unix-domain socket) and `9` (hard link), and appends optional owner-name and group-name strings to each entry-metadata record. |
 
 In version 11, each optional name is encoded as a one-byte marker (`0` absent,
 `1` present). A present name is followed by a little-endian `u32` byte length
@@ -506,11 +514,16 @@ In version 11, record type `8` represents a socket filesystem node, not a live
 socket connection. Writers MUST use version 11 when encoding this record.
 Readers MUST reject record type `8` in earlier logical-header versions.
 
-The current writer emits version 11 when an owner or group name or a Unix-domain
-socket entry is present, version 10 when a file uses a cross-commit reference,
-version 9 when a block index is present, and version 8 otherwise. Version 8 is
-retained for legacy compatibility. Version 11 retains the source-commit marker
-and optional block-index marker from version 10.
+In version 11, record type `9` is followed by a length-prefixed target archive
+path. It represents a regular-file hard link to a target that must already
+exist when the record is applied. Writers MUST use version 11 for this record;
+readers MUST reject it in earlier logical-header versions.
+
+The current writer emits version 11 when an owner or group name, Unix-domain
+socket entry, or hard-link entry is present, version 10 when a file uses a
+cross-commit reference, version 9 when a block index is present, and version 8
+otherwise. Version 8 is retained for legacy compatibility. Version 11 retains
+the source-commit marker and optional block-index marker from version 10.
 
 ## 7. Commit interpretation and data recovery
 

@@ -4025,6 +4025,7 @@ fn dry_run_plan_lists_toc_and_planned_actions() {
             }],
             metadata: None,
             kind: ExtractedKind::File,
+            hard_link_group: None,
         },
     )];
 

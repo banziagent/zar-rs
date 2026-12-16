@@ -49,7 +49,7 @@ pub struct ScanPolicy {
 }
 
 /// A single entry collected from the file tree by the `scandir` walker.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TreeEntry {
     pub archive_path: String,
     pub source_path: PathBuf,
@@ -791,13 +791,12 @@ pub fn process_tree_entries(
     }
 
     for hard_link in pending_hard_links {
-        let target_entry = entry_by_path
-            .get(&hard_link.target_path)
-            .ok_or_else(|| format!("hard link target {} not found", hard_link.target_path))?
-            .clone();
-        context.changes.push(TocChange::PutFile {
+        if !entry_by_path.contains_key(&hard_link.target_path) {
+            return Err(format!("hard link target {} not found", hard_link.target_path).into());
+        }
+        context.changes.push(TocChange::PutHardLink {
             path: hard_link.archive_path.clone(),
-            entry: target_entry,
+            target: hard_link.target_path,
         });
         let source_metadata = if context.save_metadata {
             Some(std::fs::symlink_metadata(&hard_link.source_path)?)
@@ -911,7 +910,7 @@ pub fn process_named_pipe_entry(
     context.policy.warnings = true;
     let path = ArchivePath::new(entry.archive_path.clone())?;
     push_unique_path(path.clone(), context.seen_paths)?;
-    let metadata = if context.save_metadata {
+    let metadata = if context.save_metadata && entry.archive_metadata.is_none() {
         Some(std::fs::symlink_metadata(&entry.source_path)?)
     } else {
         None
@@ -943,7 +942,7 @@ pub fn process_device_entry(
     context.policy.warnings = true;
     let path = ArchivePath::new(entry.archive_path.clone())?;
     push_unique_path(path.clone(), context.seen_paths)?;
-    let metadata = if context.save_metadata {
+    let metadata = if context.save_metadata && entry.archive_metadata.is_none() {
         Some(std::fs::symlink_metadata(&entry.source_path)?)
     } else {
         None
@@ -977,7 +976,7 @@ pub fn process_unix_socket_entry(
     context.policy.warnings = true;
     let path = ArchivePath::new(entry.archive_path.clone())?;
     push_unique_path(path.clone(), context.seen_paths)?;
-    let metadata = if context.save_metadata {
+    let metadata = if context.save_metadata && entry.archive_metadata.is_none() {
         Some(std::fs::symlink_metadata(&entry.source_path)?)
     } else {
         None
@@ -2376,7 +2375,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_source_paths_share_blocks_and_preserve_metadata() {
+    fn repeated_source_paths_emit_hard_links_and_preserve_metadata() {
         let mut source = tempfile::NamedTempFile::new().unwrap();
         source.write_all(b"shared hard link contents").unwrap();
         let entries = ["original", "duplicate"].map(|name| TreeEntry {
@@ -2429,13 +2428,12 @@ mod tests {
             else {
                 panic!("expected a file")
             };
-            let TocChange::PutFile {
-                entry: duplicate, ..
-            } = &changes[1]
-            else {
-                panic!("expected a file")
-            };
-            assert_eq!(original, duplicate);
+            assert!(matches!(
+                &changes[1],
+                TocChange::PutHardLink { path, target }
+                    if path.as_str() == "duplicate" && target.as_str() == "original"
+            ));
+            assert_eq!(original.size, 25);
             assert_eq!(metadata.len(), 2);
             assert_eq!(metadata[1].path.as_str(), "duplicate");
         }

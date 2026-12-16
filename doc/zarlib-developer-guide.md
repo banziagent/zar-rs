@@ -390,16 +390,19 @@ links are rejected. Multi-volume RAR archives and RAR special entries are
 rejected. ISO import reads ISO 9660, preferring Rock Ridge over Joliet and the
 primary namespace. ISO links, special entries, and UDF-only images are not
 supported. ISO imports are limited to 100,000 entries, 16 MiB of directory
-metadata, and 64 directory levels. TAR symbolic links are preserved where the host supports
-them, hard links are imported as regular files, and TAR special entries are
-rejected. Safe TAR paths with leading `./` components are normalized, but
-parent traversal is rejected. Local and global PAX path/link-path overrides
-are honored. PAX `mtime` and `atime`, `uid`/`gid`, `SCHILY.mode`, and
-`LIBARCHIVE.creationtime` are retained where representable by ZAR; timestamps
-are stored to millisecond precision. Unknown or unrepresentable PAX fields
-produce warnings, and global PAX `size` overrides are rejected because the TAR
-reader cannot safely apply them. TAR header and PAX timestamps are retained
-when their corresponding timestamp options are enabled. 7z entries using COPY, LZMA/LZMA2,
+metadata, and 64 directory levels. TAR symbolic links are preserved where the
+host supports them. Hard links are preserved in the ZAR TOC and recreated
+during extraction where the destination filesystem supports hard links. FIFOs
+and character/block devices are imported as special entries, and Unix sockets are
+recognized through PAX `SCHILY.filetype=socket`. Safe TAR paths with leading
+`./` components are normalized, but parent traversal is rejected. Local and
+global PAX path/link-path overrides are honored. PAX `uname`/`gname`,
+`mtime`/`atime`, `uid`/`gid`, `SCHILY.mode`, `SCHILY.devmajor`/`SCHILY.devminor`,
+and `LIBARCHIVE.creationtime` are retained where representable by ZAR;
+timestamps are stored to millisecond precision. Unknown or unrepresentable PAX
+fields produce warnings, and global PAX `size` overrides are rejected because
+the TAR reader cannot safely apply them. TAR header and PAX timestamps are
+retained when their corresponding timestamp options are enabled. 7z entries using COPY, LZMA/LZMA2,
 BZip2, PPMD, DEFLATE, Brotli, LZ4, or Zstandard are supported.
 
 ### Add or replace files

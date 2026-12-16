@@ -182,18 +182,47 @@ fn build_rename_changes(
         }
     }
     let mut moved_metadata = Vec::new();
+    let mut group_targets = toc
+        .iter()
+        .filter_map(|(path, entry)| {
+            let group = toc.hard_link_group(path)?;
+            (!originals.contains(path) && matches!(entry, TocEntry::File(_)))
+                .then(|| (group, path.clone()))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     for (original, destination, entry) in moved {
         let change = match entry {
             TocEntry::File(mut entry) => {
-                if entry.size > 0 {
-                    entry.source_commit = Some(
-                        toc.file_origin(&original)
-                            .ok_or("file data origin is unavailable")?,
-                    );
-                }
-                TocChange::PutFile {
-                    path: destination.clone(),
-                    entry,
+                if let Some(group) = toc.hard_link_group(&original) {
+                    if let Some(target) = group_targets.get(&group) {
+                        TocChange::PutHardLink {
+                            path: destination.clone(),
+                            target: target.clone(),
+                        }
+                    } else {
+                        if entry.size > 0 {
+                            entry.source_commit = Some(
+                                toc.file_origin(&original)
+                                    .ok_or("file data origin is unavailable")?,
+                            );
+                        }
+                        group_targets.insert(group, destination.clone());
+                        TocChange::PutFile {
+                            path: destination.clone(),
+                            entry,
+                        }
+                    }
+                } else {
+                    if entry.size > 0 {
+                        entry.source_commit = Some(
+                            toc.file_origin(&original)
+                                .ok_or("file data origin is unavailable")?,
+                        );
+                    }
+                    TocChange::PutFile {
+                        path: destination.clone(),
+                        entry,
+                    }
                 }
             }
             TocEntry::Directory => TocChange::PutDirectory {
@@ -272,6 +301,7 @@ fn read_rename_state_from_reader(
                 | TocChange::PutSymlink { path, .. }
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
+                | TocChange::PutHardLink { path, .. }
                 | TocChange::PutDevice { path, .. }
                 | TocChange::RemoveFile { path }
                 | TocChange::RemoveDirectory { path } => path,

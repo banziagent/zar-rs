@@ -1,6 +1,6 @@
 use super::common::{Progress, ProgressReporter, copy_interruptibly};
-use super::pipeline::{TreeEntry, archive_prefix, scan_tree};
-use crate::{ArchivePath, EntryMetadata};
+use super::pipeline::{TreeEntry, TreeEntryKind, archive_prefix, scan_tree};
+use crate::{ArchivePath, DeviceKind, EntryMetadata};
 use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use sevenz_rust2::{ArchiveReader, Password};
@@ -21,6 +21,22 @@ pub(super) struct ScannedInputs {
 pub(super) struct TarImportMetadata {
     entries: HashMap<String, EntryMetadata>,
     warnings: Vec<String>,
+    special_entries: Vec<TreeEntry>,
+}
+
+impl TarImportMetadata {
+    pub(super) fn apply_to_tree_entries(mut self, entries: &mut Vec<TreeEntry>) -> Vec<String> {
+        for entry in entries.iter_mut() {
+            if let Some(metadata) = self.entries.remove(&entry.archive_path) {
+                entry.modified_unix_millis = metadata.modified_unix_millis;
+                entry.created_unix_millis = metadata.created_unix_millis;
+                entry.accessed_unix_millis = metadata.accessed_unix_millis;
+                entry.archive_metadata = Some(metadata);
+            }
+        }
+        entries.extend(self.special_entries);
+        self.warnings
+    }
 }
 
 type PaxRecord = (String, Vec<u8>);
@@ -155,16 +171,8 @@ pub(super) fn scan_input_paths_in_folder(
                 .map(|()| None)?,
             };
             let mut scanned_entries = scan_tree(&temporary_root, "")?;
-            if let Some(mut tar_metadata) = tar_metadata {
-                for entry in &mut scanned_entries {
-                    if let Some(metadata) = tar_metadata.entries.remove(&entry.archive_path) {
-                        entry.modified_unix_millis = metadata.modified_unix_millis;
-                        entry.created_unix_millis = metadata.created_unix_millis;
-                        entry.accessed_unix_millis = metadata.accessed_unix_millis;
-                        entry.archive_metadata = Some(metadata);
-                    }
-                }
-                warnings.extend(tar_metadata.warnings);
+            if let Some(tar_metadata) = tar_metadata {
+                warnings.extend(tar_metadata.apply_to_tree_entries(&mut scanned_entries));
             }
             progress.check_cancelled()?;
             entries.extend(scanned_entries);
@@ -727,6 +735,7 @@ pub(super) fn extract_tar<R: Read>(
     let mut created_directories = HashSet::new();
     let mut global_pax = HashMap::new();
     let mut metadata = HashMap::new();
+    let mut special_entries = Vec::new();
     let mut unsupported_pax_fields = HashSet::new();
     for result in archive.entries()? {
         progress.check_cancelled()?;
@@ -754,6 +763,22 @@ pub(super) fn extract_tar<R: Read>(
                 unsupported_pax_fields.insert(key.clone());
             }
         }
+        let pax_file_type = pax_path(&effective_pax, "SCHILY.filetype")?;
+        if let Some(file_type) = pax_file_type
+            && !matches!(
+                file_type,
+                "regular"
+                    | "contiguous"
+                    | "symlink"
+                    | "directory"
+                    | "fifo"
+                    | "character special"
+                    | "block special"
+                    | "socket"
+            )
+        {
+            unsupported_pax_fields.insert(format!("SCHILY.filetype={file_type}"));
+        }
 
         let entry_name = if let Some(path) = pax_path(&effective_pax, "path")? {
             path.to_owned()
@@ -771,11 +796,16 @@ pub(super) fn extract_tar<R: Read>(
         if entry_name.is_empty() {
             return Err("TAR entry path is empty".into());
         }
-        let is_directory = entry_type.is_dir();
-        let is_file = entry_type.is_file() || entry_type.is_contiguous();
+        let special_kind = tar_special_entry_kind(&entry, pax_file_type, &effective_pax)?;
+        let is_directory = entry_type.is_dir() || pax_file_type == Some("directory");
+        let is_file = entry_type.is_file()
+            || entry_type.is_contiguous()
+            || matches!(pax_file_type, Some("regular" | "contiguous"));
+        let is_symlink = entry_type.is_symlink() || pax_file_type == Some("symlink");
+        let is_hard_link = entry_type.is_hard_link();
         let archive_path = tar_archive_path(&entry_name, is_directory)?;
 
-        if !is_directory && !is_file && !entry_type.is_symlink() && !entry_type.is_hard_link() {
+        if special_kind.is_none() && !is_directory && !is_file && !is_symlink && !is_hard_link {
             return Err(format!("unsupported TAR entry type: {entry_name:?}").into());
         }
 
@@ -790,7 +820,7 @@ pub(super) fn extract_tar<R: Read>(
         )?;
         let destination_path = destination.join(archive_path.as_str());
 
-        if entry_type.is_symlink() {
+        if entry_type.is_symlink() || pax_file_type == Some("symlink") {
             let target = match pax_path(&effective_pax, "linkpath")? {
                 Some(target) => target.to_owned(),
                 None => tar_link_name(&entry, local_linkpath_removed, "symbolic")?,
@@ -802,7 +832,7 @@ pub(super) fn extract_tar<R: Read>(
             metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
         }
-        if entry_type.is_hard_link() {
+        if is_hard_link {
             let target = match pax_path(&effective_pax, "linkpath")? {
                 Some(target) => target.to_owned(),
                 None => tar_link_name(&entry, local_linkpath_removed, "hard")?,
@@ -818,6 +848,32 @@ pub(super) fn extract_tar<R: Read>(
                 entry_name,
             ));
             metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
+            continue;
+        }
+
+        if let Some(kind) = special_kind {
+            if entry.size() != 0 {
+                return Err(format!(
+                    "TAR special entry {entry_name:?} has nonzero data size {}",
+                    entry.size()
+                )
+                .into());
+            }
+            let parent = destination_path
+                .parent()
+                .ok_or("TAR special entry has no parent directory")?;
+            ensure_cached_directory(parent, &mut created_directories)?;
+            metadata.insert(archive_path.as_str().to_owned(), entry_metadata.clone());
+            special_entries.push(TreeEntry {
+                archive_path: archive_path.as_str().to_owned(),
+                source_path: destination_path,
+                kind,
+                size: 0,
+                modified_unix_millis: entry_metadata.modified_unix_millis,
+                created_unix_millis: entry_metadata.created_unix_millis,
+                accessed_unix_millis: entry_metadata.accessed_unix_millis,
+                archive_metadata: Some(entry_metadata),
+            });
             continue;
         }
 
@@ -908,6 +964,7 @@ pub(super) fn extract_tar<R: Read>(
     Ok(TarImportMetadata {
         entries: metadata,
         warnings,
+        special_entries,
     })
 }
 
@@ -980,11 +1037,60 @@ fn is_supported_pax_field(key: &str) -> bool {
             | "gid"
             | "uname"
             | "gname"
+            | "SCHILY.filetype"
+            | "SCHILY.devmajor"
+            | "SCHILY.devminor"
             | "mtime"
             | "atime"
             | "SCHILY.mode"
             | "LIBARCHIVE.creationtime"
     )
+}
+
+fn tar_special_entry_kind<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    pax_file_type: Option<&str>,
+    pax: &HashMap<String, Vec<u8>>,
+) -> Result<Option<TreeEntryKind>, Box<dyn std::error::Error>> {
+    let entry_type = entry.header().entry_type();
+    if pax_file_type == Some("socket") {
+        return Ok(Some(TreeEntryKind::UnixSocket));
+    }
+    if pax_file_type == Some("fifo") || entry_type.is_fifo() {
+        return Ok(Some(TreeEntryKind::NamedPipe));
+    }
+
+    let device_kind =
+        if pax_file_type == Some("character special") || entry_type.is_character_special() {
+            Some(DeviceKind::Character)
+        } else if pax_file_type == Some("block special") || entry_type.is_block_special() {
+            Some(DeviceKind::Block)
+        } else {
+            None
+        };
+    let Some(kind) = device_kind else {
+        return Ok(None);
+    };
+
+    let major = tar_pax_device_number(pax, "SCHILY.devmajor")?
+        .or(entry.header().device_major()?)
+        .ok_or("TAR device entry has no major number")?;
+    let minor = tar_pax_device_number(pax, "SCHILY.devminor")?
+        .or(entry.header().device_minor()?)
+        .ok_or("TAR device entry has no minor number")?;
+    Ok(Some(TreeEntryKind::Device { kind, major, minor }))
+}
+
+fn tar_pax_device_number(
+    pax: &HashMap<String, Vec<u8>>,
+    key: &str,
+) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    let Some(value) = pax_u64(pax, key)? else {
+        return Ok(None);
+    };
+    u32::try_from(value)
+        .map(Some)
+        .map_err(|_| format!("PAX {key} exceeds ZAR's 32-bit device-number limit").into())
 }
 
 fn tar_entry_metadata<R: Read>(
@@ -1817,19 +1923,296 @@ mod import_tests {
     }
 
     #[test]
-    fn tar_import_rejects_unsupported_special_entries() {
+    fn imports_tar_hardlinks_and_special_entries() {
         let directory = tempfile::tempdir().unwrap();
         let mut builder = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Fifo);
-        header.set_size(0);
-        header.set_mode(0o644);
-        builder.append_data(&mut header, "pipe", &[][..]).unwrap();
-        let archive = builder.into_inner().unwrap();
-        let error =
-            extract_tar(&archive[..], directory.path(), &ProgressReporter(None)).unwrap_err();
-        assert!(error.to_string().contains("unsupported TAR entry type"));
-        assert!(!directory.path().join("pipe").exists());
+        let mut hard_link = tar::Header::new_gnu();
+        hard_link.set_entry_type(tar::EntryType::Link);
+        hard_link.set_size(0);
+        hard_link.set_mode(0o644);
+        hard_link.set_link_name("target").unwrap();
+        builder
+            .append_data(&mut hard_link, "hard-link", &[][..])
+            .unwrap();
+        builder
+            .append_pax_extensions([
+                ("uname", b"archive-owner".as_slice()),
+                ("gname", b"archive-group".as_slice()),
+            ])
+            .unwrap();
+        let mut target = tar::Header::new_gnu();
+        target.set_size(1);
+        target.set_mode(0o644);
+        builder
+            .append_data(&mut target, "target", &b"x"[..])
+            .unwrap();
+
+        builder
+            .append_pax_extensions([("SCHILY.filetype", b"socket".as_slice())])
+            .unwrap();
+        let mut socket = tar::Header::new_ustar();
+        socket.set_size(0);
+        socket.set_mode(0o755);
+        builder.append_data(&mut socket, "socket", &[][..]).unwrap();
+
+        let mut fifo = tar::Header::new_gnu();
+        fifo.set_entry_type(tar::EntryType::Fifo);
+        fifo.set_size(0);
+        fifo.set_mode(0o644);
+        builder.append_data(&mut fifo, "fifo", &[][..]).unwrap();
+
+        builder
+            .append_pax_extensions([
+                ("SCHILY.devmajor", b"14".as_slice()),
+                ("SCHILY.devminor", b"99".as_slice()),
+            ])
+            .unwrap();
+        let mut character_device = tar::Header::new_gnu();
+        character_device.set_entry_type(tar::EntryType::character_special());
+        character_device.set_size(0);
+        character_device.set_mode(0o600);
+        character_device.set_device_major(1).unwrap();
+        character_device.set_device_minor(2).unwrap();
+        builder
+            .append_data(&mut character_device, "character-device", &[][..])
+            .unwrap();
+
+        let mut block_device = tar::Header::new_gnu();
+        block_device.set_entry_type(tar::EntryType::block_special());
+        block_device.set_size(0);
+        block_device.set_mode(0o600);
+        block_device.set_device_major(3).unwrap();
+        block_device.set_device_minor(4).unwrap();
+        builder
+            .append_data(&mut block_device, "block-device", &[][..])
+            .unwrap();
+
+        let source = directory.path().join("types.tar");
+        std::fs::write(&source, builder.into_inner().unwrap()).unwrap();
+        let scanned = scan_input_paths(
+            std::slice::from_ref(&source),
+            directory.path(),
+            directory.path(),
+            None,
+        )
+        .unwrap();
+        let entries = scanned
+            .entries
+            .iter()
+            .map(|entry| (entry.archive_path.as_str(), entry))
+            .collect::<HashMap<_, _>>();
+        assert!(matches!(&entries["socket"].kind, TreeEntryKind::UnixSocket));
+        assert!(matches!(&entries["fifo"].kind, TreeEntryKind::NamedPipe));
+        assert!(matches!(
+            &entries["character-device"].kind,
+            TreeEntryKind::Device {
+                kind: DeviceKind::Character,
+                major: 14,
+                minor: 99,
+            }
+        ));
+        assert!(matches!(
+            &entries["block-device"].kind,
+            TreeEntryKind::Device {
+                kind: DeviceKind::Block,
+                major: 3,
+                minor: 4,
+            }
+        ));
+
+        let target_metadata = std::fs::symlink_metadata(&entries["target"].source_path).unwrap();
+        let hard_link_metadata =
+            std::fs::symlink_metadata(&entries["hard-link"].source_path).unwrap();
+        assert_eq!(
+            super::super::pipeline::get_hard_link_id(
+                &entries["target"].source_path,
+                &target_metadata
+            ),
+            super::super::pipeline::get_hard_link_id(
+                &entries["hard-link"].source_path,
+                &hard_link_metadata
+            )
+        );
+        assert_eq!(
+            entries["target"]
+                .archive_metadata
+                .as_ref()
+                .unwrap()
+                .owner_name
+                .as_deref(),
+            Some("archive-owner")
+        );
+        assert_eq!(
+            entries["target"]
+                .archive_metadata
+                .as_ref()
+                .unwrap()
+                .group_name
+                .as_deref(),
+            Some("archive-group")
+        );
+        assert!(scanned.warnings.is_empty());
+
+        let archive = directory.path().join("imported.zar");
+        crate::operations::create_archive_with_password_progress_and_special_files(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+            false,
+            Default::default(),
+            None,
+            None,
+            crate::operations::CreateInputOptions {
+                save_metadata: true,
+                include_special_files: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (toc, details) =
+            crate::operations::list_archive_with_details(archive.to_str().unwrap(), None, None)
+                .unwrap();
+        assert_eq!(
+            toc.get(&ArchivePath::new("socket").unwrap()),
+            Some(&crate::TocEntry::UnixSocket)
+        );
+        assert_eq!(
+            toc.get(&ArchivePath::new("fifo").unwrap()),
+            Some(&crate::TocEntry::NamedPipe)
+        );
+        assert_eq!(
+            toc.get(&ArchivePath::new("character-device").unwrap()),
+            Some(&crate::TocEntry::Device {
+                kind: DeviceKind::Character,
+                major: 14,
+                minor: 99,
+            })
+        );
+        assert_eq!(
+            toc.get(&ArchivePath::new("block-device").unwrap()),
+            Some(&crate::TocEntry::Device {
+                kind: DeviceKind::Block,
+                major: 3,
+                minor: 4,
+            })
+        );
+        assert_eq!(
+            toc.get(&ArchivePath::new("target").unwrap()),
+            toc.get(&ArchivePath::new("hard-link").unwrap())
+        );
+        assert_eq!(
+            toc.hard_link_group(&ArchivePath::new("target").unwrap()),
+            toc.hard_link_group(&ArchivePath::new("hard-link").unwrap())
+        );
+        assert_eq!(
+            details[&ArchivePath::new("target").unwrap()]
+                .owner_name
+                .as_deref(),
+            Some("archive-owner")
+        );
+        assert_eq!(
+            details[&ArchivePath::new("target").unwrap()]
+                .group_name
+                .as_deref(),
+            Some("archive-group")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let linked_archive = directory.path().join("hard-links.zar");
+            crate::operations::create_archive_with_password_progress_and_special_files(
+                linked_archive.to_str().unwrap(),
+                std::slice::from_ref(&source),
+                false,
+                Default::default(),
+                None,
+                None,
+                crate::operations::CreateInputOptions {
+                    save_metadata: true,
+                    include_special_files: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let extracted = directory.path().join("extracted");
+            crate::operations::extract_archive(linked_archive.to_str().unwrap(), &extracted, false)
+                .unwrap();
+            let target = std::fs::metadata(extracted.join("target")).unwrap();
+            let hard_link = std::fs::metadata(extracted.join("hard-link")).unwrap();
+            assert_eq!(target.ino(), hard_link.ino());
+
+            let filters = crate::operations::filters::FilterSet::from_patterns(
+                &["hard-link".to_owned()],
+                &[],
+                &[],
+                &[],
+                &[] as &[std::path::PathBuf],
+            )
+            .unwrap();
+            let filtered_extracted = directory.path().join("filtered-extracted");
+            crate::operations::extract_archive_with_progress_and_filters(
+                linked_archive.to_str().unwrap(),
+                &filtered_extracted,
+                crate::operations::extract::ExtractionOptions {
+                    dry_run: false,
+                    to: None,
+                    collision_policy: crate::operations::extract::CollisionPolicy::Rename,
+                    existing_policy: crate::operations::extract::ExistingPolicy::Error,
+                    restore_metadata: false,
+                    restore_symlinks: false,
+                    restore_devices: false,
+                    strip_top_level: false,
+                },
+                None,
+                None,
+                &filters,
+            )
+            .unwrap();
+            assert!(!filtered_extracted.join("target").exists());
+            assert_eq!(
+                std::fs::read(filtered_extracted.join("hard-link")).unwrap(),
+                b"x"
+            );
+
+            let commits =
+                crate::operations::info_archive(linked_archive.to_str().unwrap(), false).unwrap();
+            let commit_id = format!("{:08x}", u32::from_le_bytes(commits[0].id));
+            crate::operations::join_archive_with_encoding(
+                linked_archive.to_str().unwrap(),
+                &commit_id,
+                &commit_id,
+                Default::default(),
+            )
+            .unwrap();
+            let joined_extracted = directory.path().join("joined-extracted");
+            crate::operations::extract_archive(
+                linked_archive.to_str().unwrap(),
+                &joined_extracted,
+                false,
+            )
+            .unwrap();
+            let target = std::fs::metadata(joined_extracted.join("target")).unwrap();
+            let hard_link = std::fs::metadata(joined_extracted.join("hard-link")).unwrap();
+            assert_eq!(target.ino(), hard_link.ino());
+
+            crate::operations::rename_archive_entry(
+                linked_archive.to_str().unwrap(),
+                &ArchivePath::new("hard-link").unwrap(),
+                &ArchivePath::new("renamed-hard-link").unwrap(),
+            )
+            .unwrap();
+            let renamed_extracted = directory.path().join("renamed-extracted");
+            crate::operations::extract_archive(
+                linked_archive.to_str().unwrap(),
+                &renamed_extracted,
+                false,
+            )
+            .unwrap();
+            let target = std::fs::metadata(renamed_extracted.join("target")).unwrap();
+            let renamed = std::fs::metadata(renamed_extracted.join("renamed-hard-link")).unwrap();
+            assert_eq!(target.ino(), renamed.ino());
+        }
     }
 
     #[test]
