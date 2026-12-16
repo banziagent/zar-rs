@@ -37,14 +37,19 @@ multiple ZIP entries can also be decompressed in parallel. For standalone
 compressed files, extraction removes the compression suffix from the output
 filename.
 
+See the [compatibility matrix](./compatibility-matrix.md) for the complete
+format and operating system summary.
+
 These formats can also be passed to `create` or `add`; their contents are
 imported under their archive paths. Import is provided by `zarlib`, and is
 available through `zarc`, `zarg`, and the language bindings.
 
 Supported 7z entry compression methods are COPY, LZMA/LZMA2, BZip2, PPMD,
-DEFLATE, Brotli, LZ4, and Zstandard. Encrypted ZIP, 7z, and RAR archives are
-not supported. ZIP, 7z, and RAR links are not supported. Multi-volume RAR
-archives and RAR special entries are rejected.
+DEFLATE, Brotli, LZ4, and Zstandard. Password-protected ZIP and 7z archives
+are supported when a source password is provided; RAR encryption is not
+supported. ZIP and 7z symbolic links and supported Windows reparse points are
+imported. RAR links and special entries, and multi-volume RAR archives, are
+not supported.
 
 ISO images use their ISO 9660 filesystem, preferring Rock Ridge, then Joliet,
 then the primary filesystem. ISO links, special entries, and UDF-only images

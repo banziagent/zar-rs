@@ -588,9 +588,11 @@ fn imported_tree_entry(path: ArchivePath, kind: TreeEntryKind, size: u64) -> Tre
 fn decode_link_target(bytes: &[u8]) -> Result<String, io::Error> {
     let target = match std::str::from_utf8(bytes) {
         Ok(target) => target.to_owned(),
-        Err(_) if bytes.len() % 2 == 0 => {
+        Err(_) if bytes.len().is_multiple_of(2) => {
             let words = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>();
             String::from_utf16(&words)

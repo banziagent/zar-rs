@@ -1,0 +1,44 @@
+# Compatibility matrix
+
+This page summarizes foreign-file import support and the documented operating
+system targets for ZAR. Unless a limitation is listed below, the shared
+`zarlib` importer handles the same input formats on supported native
+platforms. Restoring links and special filesystem entries can still depend on
+the destination filesystem and its permissions.
+
+## Foreign archive and file formats
+
+All listed archive formats can be imported while creating or adding to a ZAR
+archive, and can be extracted directly without first creating a ZAR archive.
+
+| Input format | Recognized suffixes | Support and limitations |
+| --- | --- | --- |
+| ZIP | `.zip` | Password-protected inputs are supported with a separate password for each source archive. Symbolic links and supported Windows reparse points are imported. |
+| 7-Zip | `.7z` | Password-protected inputs are supported with a separate password for each source archive. Symbolic links and supported Windows reparse points are imported. Supported entry compression methods: COPY, LZMA/LZMA2, BZip2, PPMD, DEFLATE, Brotli, LZ4, and Zstandard. |
+| RAR | `.rar` | Unencrypted, single-volume archives are supported. Encrypted entries, links, reparse points, and special entries are not supported. |
+| ISO 9660 | `.iso` | Rock Ridge is preferred, followed by Joliet and the primary namespace. UDF-only images, links, and special entries are not supported. Limits: 100,000 entries, 16 MiB of directory metadata, and 64 directory levels. |
+| TAR | `.tar` | TAR metadata and PAX extensions are imported where representable. Symbolic links, hard links, and supported special entries are preserved in the ZAR archive; restoration depends on the destination filesystem. |
+| Compressed TAR | `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst` | Same TAR entry and metadata support as uncompressed TAR. |
+| Single compressed file | `.gz`, `.bz2`, `.xz`, `.zst` | The compressed contents are imported or extracted as one file, with the compression suffix removed from its output name. These are not archive formats. |
+
+ZIP and 7z input passwords are distinct from passwords used to encrypt the
+resulting ZAR archive. The CLI, GUI, and password-aware Rust APIs support
+per-source passwords. See the [user guide](./user-guide.md) and
+[`zarc` command reference](../zarlib-cli/README.md) for usage.
+
+## Operating systems
+
+| Operating system | Documented targets | Applications and platform-specific notes |
+| --- | --- | --- |
+| Linux | x86-64 and ARM64 | `zarc`, `zarg`, and native library bindings. `zarmount` uses FUSE 3. Linux musl release targets are also available. |
+| Windows | x86-64 and ARM64 | `zarc`, `zarg`, and native library bindings. `zarmount` uses ProjFS. |
+| macOS | x86-64 and ARM64 | `zarc`, `zarg`, and native library bindings. `zarmount` is not available. |
+| Android | API 33 or newer; `arm64-v8a` and `x86_64` | Kotlin/JNI AAR. 32-bit ARM (`armeabi-v7a`) is not included; desktop applications are not provided for Android. |
+
+The Android AAR's API and ABI requirements are documented in the
+[Android binding guide](../bindings/android/README.md). The WASI binding also
+builds for `wasm32-wasip2`; WASI is a runtime target, not an operating system.
+
+These are documented product and release targets, not a claim that every
+format/platform combination has been independently qualified. Filesystem
+features such as symlink creation may require platform-specific permissions.

@@ -96,8 +96,8 @@ pub(crate) enum Command {
             deduplicates identical contents using xxhash3 and content comparison, compresses data \
             blocks using Zstandard, and optionally encrypts block payloads and headers using AEAD \
             (AES-256-GCM or ChaCha20-Poly1305) with an Argon2id-derived key.\n\n\
-            ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ input paths are imported using their internal entry paths (standalone GZ files use their basename without `.gz`), not stored as a single source archive. \
-            ISO imports support ISO 9660, Joliet, and Rock Ridge; ISO links and special entries are rejected. ZIP and 7z symbolic links and Windows reparse points are imported; protected ZIP/7z inputs can be unlocked with --import-password-for PATH. RAR links, multi-volume RAR archives, and RAR special entries are not supported. TAR symbolic links are preserved where the host supports them; hard links are imported as regular files. TAR special entries are not supported.\n\n\
+            ZIP, 7z, RAR, ISO, TAR, and standalone GZ/BZ2/XZ/ZST input paths are imported using their contents; standalone compressed files use their basename without the compression suffix. \
+            Protected ZIP/7z inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
             USAGE EXAMPLES:\n  \
               zarc create archive.zar docs/ src/ file.txt\n  \
               zarc create converted.zar downloaded.zip\n  \
@@ -301,7 +301,7 @@ pub(crate) enum Command {
             repeatedly to unlock earlier commits that use different passwords. Existing files with matching \
             archive paths will be updated in the new commit's table of contents (TOC), while \
             untouched files from earlier commits remain preserved. ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ input paths are imported \
-            using their internal entry paths. ISO imports support ISO 9660, Joliet, and Rock Ridge; ISO links and special entries are rejected. ZIP and 7z symbolic links and Windows reparse points are imported; protected ZIP/7z inputs can be unlocked with --import-password-for PATH. RAR links, multi-volume RAR archives, and RAR special entries are not supported. TAR symbolic links are preserved where the host supports them; hard links are imported as regular files. TAR special entries are not supported.\n\n\
+            using their contents. Protected ZIP/7z inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
             USAGE EXAMPLES:\n  \
               zarc add archive.zar newfile.txt extra_docs/\n  \
               zarc add archive.zar downloaded.zip\n  \

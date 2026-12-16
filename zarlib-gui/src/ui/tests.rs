@@ -7647,7 +7647,6 @@ fn details_time_columns_and_values_follow_type() {
         modified_unix_millis: Some(0),
         created_unix_millis: Some(86_400_000),
         accessed_unix_millis: Some(172_800_000),
-        ..Default::default()
     };
     for mask in 0..8 {
         let times = EntryTimes {

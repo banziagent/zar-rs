@@ -22,7 +22,7 @@ fn name_ranges(tag: u32, data: &[u8]) -> Result<(usize, usize, usize), &'static 
     let print_offset = u16::from_le_bytes([data[4], data[5]]) as usize;
     let print_length = u16::from_le_bytes([data[6], data[7]]) as usize;
     let path_buffer_length = data.len() - path_buffer_offset;
-    if path_buffer_length % 2 != 0 {
+    if !path_buffer_length.is_multiple_of(2) {
         return Err("invalid Windows reparse path buffer length");
     }
     for (offset, length) in [
@@ -52,7 +52,9 @@ fn read_name(
     let start = path_buffer_offset + offset;
     let end = start + length;
     let words = data[start..end]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect::<Vec<_>>();
     let value = String::from_utf16(&words).map_err(|_| "invalid UTF-16 in Windows reparse data")?;

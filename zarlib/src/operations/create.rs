@@ -513,6 +513,7 @@ fn publish_new_archive(source: &Path, destination: &Path) -> io::Result<()> {
         if error.raw_os_error() == Some(libc::ENOSYS) {
             return std::fs::hard_link(source, destination);
         }
+        #[allow(clippy::needless_return)]
         return Err(error);
     }
 

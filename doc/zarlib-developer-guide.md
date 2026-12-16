@@ -384,10 +384,13 @@ create_archive(
 `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`,
 and standalone `.gz`, `.bz2`, `.xz`, and `.zst` paths in their input lists.
 Archive entries are imported using their internal paths; standalone compressed
-files are imported with their compression suffix removed. Encrypted ZIP/7z/RAR
-sources and ZIP/7z/RAR
-links are rejected. Multi-volume RAR archives and RAR special entries are
-rejected. ISO import reads ISO 9660, preferring Rock Ridge over Joliet and the
+files are imported with their compression suffix removed. Password-protected
+ZIP and 7z sources are supported when a source password is supplied; ZIP and
+7z symbolic links and supported Windows reparse points are imported.
+Password-protected RAR sources, RAR links and special entries, and multi-volume
+RAR archives are not supported. See the
+[compatibility matrix](./compatibility-matrix.md) for format limitations.
+ISO import reads ISO 9660, preferring Rock Ridge over Joliet and the
 primary namespace. ISO links, special entries, and UDF-only images are not
 supported. ISO imports are limited to 100,000 entries, 16 MiB of directory
 metadata, and 64 directory levels. TAR symbolic links are preserved where the

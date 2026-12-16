@@ -382,7 +382,7 @@ impl LogicalHeader {
             });
         if has_v11_owner_group_names {
             match Self::decode_with_limits_and_name_fields(input, limits, true) {
-                Ok(header) => return Ok(header),
+                Ok(header) => Ok(header),
                 Err(_) => Self::decode_with_limits_and_name_fields(input, limits, false),
             }
         } else {
@@ -1366,7 +1366,7 @@ mod tests {
         write_metadata(&mut encoded, &HashMap::new(), limits).unwrap();
         write_entry_metadata(
             &mut encoded,
-            &[entry.clone()],
+            std::slice::from_ref(&entry),
             CROSS_COMMIT_HEADER_VERSION,
             limits,
         )

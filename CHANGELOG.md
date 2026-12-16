@@ -9,6 +9,8 @@ until a version is released.
 
 - Implemented the Kotlin Android AAR for API 33+, targeting arm64-v8a and x86_64 only—no armv7 support.
 - Added a simple Android example app to browse, create, and extract ZAR archives using the Kotlin binding.
+- Added ZIP and 7z import support for symlinks and supported Windows reparse points, including password-protected source archives with per-input passwords.
+- Created the compatibility matrix, covering supported foreign formats, their limitations, and documented OS targets.
 
 ## 0.21.0 - 2026-12-12
 

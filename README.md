@@ -94,6 +94,7 @@ with types, methods, and examples.
 ## Documentation and project information
 
 - [Installing ZAR and release compatibility](./doc/installing.md)
+- [Compatibility matrix for foreign archives and operating systems](./doc/compatibility-matrix.md)
 - [User guide](./doc/user-guide.md)
 - [Development guide](./doc/development.md)
 - [Benchmark reports and methodology](./doc/benchmarks/README.md)

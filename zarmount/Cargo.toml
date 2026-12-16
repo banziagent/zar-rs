@@ -44,7 +44,7 @@ zarlib = { version = "0.21.0", path = "../zarlib" }
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = "0.19"
+fuser = "0.20"
 libc = "0.2"
 signal-hook = "0.4"
 ksni = { version = "0.3", features = ["blocking"] }

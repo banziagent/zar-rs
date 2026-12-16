@@ -31,25 +31,15 @@ autobenches = false
 description = "egui framework - write GUI apps that compiles to web and/or natively"
 homepage = "https://github.com/emilk/egui/tree/main/crates/eframe"
 readme = "README.md"
-keywords = [
-    "egui",
-    "gui",
-    "gamedev",
-]
-categories = [
-    "gui",
-    "game-development",
-]
+keywords = ["egui", "gui", "gamedev"]
+categories = ["gui", "game-development"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/emilk/egui/tree/main/crates/eframe"
 resolver = "2"
 
 [package.metadata.docs.rs]
 all-features = true
-targets = [
-    "x86_64-unknown-linux-gnu",
-    "wasm32-unknown-unknown",
-]
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 rustdoc-args = ["--generate-link-to-definition"]
 
 [features]
@@ -72,23 +62,10 @@ default = [
 ]
 default_fonts = ["egui/default_fonts"]
 experimental = ["egui/experimental"]
-glow = [
-    "dep:egui_glow",
-    "dep:glow",
-    "dep:glutin-winit",
-    "dep:glutin",
-]
-inspection = [
-    "dep:egui_inspection",
-    "accesskit",
-]
+glow = ["dep:egui_glow", "dep:glow", "dep:glutin-winit", "dep:glutin"]
+inspection = ["dep:egui_inspection", "accesskit"]
 links = ["egui-winit/links"]
-persistence = [
-    "egui-winit/serde",
-    "egui/persistence",
-    "ron",
-    "serde",
-]
+persistence = ["egui-winit/serde", "egui/persistence", "ron", "serde"]
 system_fonts = ["dep:egui_system_font_provider"]
 wayland = [
     "egui-winit/wayland",
@@ -101,15 +78,8 @@ web_screen_reader = [
     "web-sys/SpeechSynthesis",
     "web-sys/SpeechSynthesisUtterance",
 ]
-wgpu = [
-    "wgpu_no_default_features",
-    "egui-wgpu/default",
-]
-wgpu_no_default_features = [
-    "dep:wgpu",
-    "dep:egui-wgpu",
-    "dep:pollster",
-]
+wgpu = ["wgpu_no_default_features", "egui-wgpu/default"]
+wgpu_no_default_features = ["dep:wgpu", "dep:egui-wgpu", "dep:pollster"]
 x11 = [
     "egui-winit/x11",
     "egui-wgpu?/x11",
@@ -126,10 +96,7 @@ path = "src/lib.rs"
 
 [dependencies.ahash]
 version = "0.8.12"
-features = [
-    "no-rng",
-    "std",
-]
+features = ["no-rng", "std"]
 default-features = false
 
 [dependencies.document-features]
@@ -160,7 +127,7 @@ version = "0.4.35"
 features = ["std"]
 
 [dependencies.parking_lot]
-version = "0.12.5"
+version = "0.13.0"
 
 [dependencies.profiling]
 version = "1.0"
@@ -209,12 +176,7 @@ default-features = false
 
 [target.'cfg(any(target_os = "macos"))'.dependencies.objc2-foundation]
 version = "0.3.2"
-features = [
-    "std",
-    "block2",
-    "NSData",
-    "NSString",
-]
+features = ["std", "block2", "NSData", "NSString"]
 default-features = false
 
 [target.'cfg(any(target_os = "windows"))'.dependencies.windows-sys]
@@ -229,10 +191,7 @@ features = [
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.egui-wgpu]
 version = "0.38.0"
-features = [
-    "winit",
-    "capture",
-]
+features = ["winit", "capture"]
 optional = true
 default-features = false
 
@@ -247,19 +206,13 @@ default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.glutin]
 version = "0.32.3"
-features = [
-    "egl",
-    "wgl",
-]
+features = ["egl", "wgl"]
 optional = true
 default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.glutin-winit]
 version = "0.5.0"
-features = [
-    "egl",
-    "wgl",
-]
+features = ["egl", "wgl"]
 optional = true
 default-features = false
 
@@ -374,7 +327,7 @@ features = [
 ]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
-version = "30.0"
+version = "31.0"
 features = ["std"]
 optional = true
 default-features = false

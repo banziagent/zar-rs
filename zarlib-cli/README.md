@@ -199,20 +199,12 @@ Directories are scanned recursively. Paths inside the current working
 directory are stored relative to it; an absolute input outside it is stored
 using its basename (for example, `/var/log` is stored as `log`). Empty files
 are supported.
-ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ files passed as input are imported by their
-internal paths rather than stored as a single archive file. This also applies
-to paths passed to `zarc add`. Encrypted ZIP/7z/RAR sources and ZIP/7z/RAR links are not
-supported. Multi-volume RAR archives and RAR special entries are rejected.
-ISO import uses ISO 9660 with Rock Ridge preferred over Joliet and the primary
-namespace. ISO links and special entries and UDF-only images are not supported.
-ISO imports are limited to 100,000 entries, 16 MiB of directory metadata, and
-64 directory levels.
-TAR symbolic links are preserved where the host supports them, and
-hard links are imported as regular files. TAR paths with harmless `.` components
-are normalized; parent traversal and special entries are rejected. Source
-archive timestamps are not retained; timestamp options record the staged files' import-time
-filesystem timestamps instead. 7z entries using COPY, LZMA/LZMA2, BZip2,
-PPMD, DEFLATE, Brotli, LZ4, or Zstandard are supported.
+ZIP, 7z, RAR, ISO, TAR, and supported standalone compressed files passed as
+input are imported by their contents rather than stored as a single source
+file. This also applies to paths passed to `zarc add`. Use
+`--import-password-for PATH` to provide a password for each protected ZIP or
+7z source. See the [compatibility matrix](../doc/compatibility-matrix.md) for
+supported suffixes, entry types, and format limitations.
 
 Options:
 
