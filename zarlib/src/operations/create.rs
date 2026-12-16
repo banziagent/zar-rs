@@ -300,6 +300,13 @@ pub fn create_archive_with_commit_details(
         historical_duplicates: None,
     };
     let scanned_inputs = super::archive_input::scan_input_paths(paths, &cwd, parent, progress)?;
+    if !scanned_inputs.warnings.is_empty() {
+        scan_context.policy.warnings = true;
+        scan_context
+            .policy
+            .warning_messages
+            .extend(scanned_inputs.warnings.iter().cloned());
+    }
     ProgressReporter::new(progress).check_cancelled()?;
     let all_tree_entries = filter_tree_entries(scanned_inputs.entries, filters);
     if let Some(progress) = progress {

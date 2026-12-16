@@ -1,10 +1,10 @@
 use super::common::{Progress, ProgressReporter, copy_interruptibly};
 use super::pipeline::{TreeEntry, archive_prefix, scan_tree};
-use crate::ArchivePath;
+use crate::{ArchivePath, EntryMetadata};
 use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use sevenz_rust2::{ArchiveReader, Password};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,8 +13,17 @@ use zip::ZipArchive;
 
 pub(super) struct ScannedInputs {
     pub entries: Vec<TreeEntry>,
+    pub warnings: Vec<String>,
     _temporary_dirs: Vec<TempDir>,
 }
+
+#[derive(Debug)]
+pub(super) struct TarImportMetadata {
+    entries: HashMap<String, EntryMetadata>,
+    warnings: Vec<String>,
+}
+
+type PaxRecord = (String, Vec<u8>);
 
 #[derive(Clone, Copy)]
 pub(super) enum ImportArchiveKind {
@@ -55,6 +64,7 @@ pub(super) fn scan_input_paths_in_folder(
     folder: Option<&ArchivePath>,
 ) -> Result<ScannedInputs, Box<dyn std::error::Error>> {
     let mut entries = Vec::new();
+    let mut warnings = Vec::new();
     let mut temporary_dirs = Vec::new();
     let mut temporary_roots = Vec::new();
     let progress = ProgressReporter::new(progress);
@@ -71,62 +81,91 @@ pub(super) fn scan_input_paths_in_folder(
                 .prefix(".zarlib-archive-import-")
                 .tempdir_in(temporary_parent)?;
             let temporary_root = temporary_dir.path().canonicalize()?;
-            match kind {
+            let tar_metadata = match kind {
                 ImportArchiveKind::Zip => {
-                    extract_zip_parallel(&source, &temporary_root, &progress)?
+                    extract_zip_parallel(&source, &temporary_root, &progress)?;
+                    None
                 }
-                ImportArchiveKind::SevenZip => extract_7z(&source, &temporary_root, &progress)?,
-                ImportArchiveKind::Rar => extract_rar(&source, &temporary_root, &progress)?,
-                ImportArchiveKind::Iso => extract_iso(&source, &temporary_root, &progress)?,
-                ImportArchiveKind::Tar => {
-                    extract_tar(File::open(&source)?, &temporary_root, &progress)?
+                ImportArchiveKind::SevenZip => {
+                    extract_7z(&source, &temporary_root, &progress)?;
+                    None
                 }
-                ImportArchiveKind::TarBzip2 => extract_tar(
+                ImportArchiveKind::Rar => {
+                    extract_rar(&source, &temporary_root, &progress)?;
+                    None
+                }
+                ImportArchiveKind::Iso => {
+                    extract_iso(&source, &temporary_root, &progress)?;
+                    None
+                }
+                ImportArchiveKind::Tar => Some(extract_tar(
+                    File::open(&source)?,
+                    &temporary_root,
+                    &progress,
+                )?),
+                ImportArchiveKind::TarBzip2 => Some(extract_tar(
                     MultiBzDecoder::new(File::open(&source)?),
                     &temporary_root,
                     &progress,
-                )?,
-                ImportArchiveKind::TarGz => extract_tar_gzip(&source, &temporary_root, &progress)?,
-                ImportArchiveKind::TarXz => extract_tar(
+                )?),
+                ImportArchiveKind::TarGz => {
+                    Some(extract_tar_gzip(&source, &temporary_root, &progress)?)
+                }
+                ImportArchiveKind::TarXz => Some(extract_tar(
                     lzma_rust2::XzReader::new(File::open(&source)?, true),
                     &temporary_root,
                     &progress,
-                )?,
-                ImportArchiveKind::TarZstd => extract_tar(
+                )?),
+                ImportArchiveKind::TarZstd => Some(extract_tar(
                     zstd::stream::read::Decoder::new(File::open(&source)?)?,
                     &temporary_root,
                     &progress,
-                )?,
+                )?),
                 ImportArchiveKind::Bzip2 => extract_compressed_file(
                     MultiBzDecoder::new(File::open(&source)?),
                     &temporary_root,
                     input,
                     ".bz2",
                     &progress,
-                )?,
+                )
+                .map(|()| None)?,
                 ImportArchiveKind::Gzip => extract_compressed_file(
                     MultiGzDecoder::new(File::open(&source)?),
                     &temporary_root,
                     input,
                     ".gz",
                     &progress,
-                )?,
+                )
+                .map(|()| None)?,
                 ImportArchiveKind::Xz => extract_compressed_file(
                     lzma_rust2::XzReader::new(File::open(&source)?, true),
                     &temporary_root,
                     input,
                     ".xz",
                     &progress,
-                )?,
+                )
+                .map(|()| None)?,
                 ImportArchiveKind::Zstd => extract_compressed_file(
                     zstd::stream::read::Decoder::new(File::open(&source)?)?,
                     &temporary_root,
                     input,
                     ".zst",
                     &progress,
-                )?,
+                )
+                .map(|()| None)?,
+            };
+            let mut scanned_entries = scan_tree(&temporary_root, "")?;
+            if let Some(mut tar_metadata) = tar_metadata {
+                for entry in &mut scanned_entries {
+                    if let Some(metadata) = tar_metadata.entries.remove(&entry.archive_path) {
+                        entry.modified_unix_millis = metadata.modified_unix_millis;
+                        entry.created_unix_millis = metadata.created_unix_millis;
+                        entry.accessed_unix_millis = metadata.accessed_unix_millis;
+                        entry.archive_metadata = Some(metadata);
+                    }
+                }
+                warnings.extend(tar_metadata.warnings);
             }
-            let scanned_entries = scan_tree(&temporary_root, "")?;
             progress.check_cancelled()?;
             entries.extend(scanned_entries);
             temporary_roots.push(temporary_root);
@@ -158,6 +197,7 @@ pub(super) fn scan_input_paths_in_folder(
     }
     Ok(ScannedInputs {
         entries,
+        warnings,
         _temporary_dirs: temporary_dirs,
     })
 }
@@ -680,24 +720,57 @@ pub(super) fn extract_tar<R: Read>(
     source: R,
     destination: &Path,
     progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<TarImportMetadata, Box<dyn std::error::Error>> {
     let mut archive = tar::Archive::new(source);
     let mut symbolic_links = Vec::new();
     let mut hard_links = Vec::new();
     let mut created_directories = HashSet::new();
+    let mut global_pax = HashMap::new();
+    let mut metadata = HashMap::new();
+    let mut unsupported_pax_fields = HashSet::new();
     for result in archive.entries()? {
         progress.check_cancelled()?;
         let mut entry = result?;
         let entry_type = entry.header().entry_type();
+        let records = read_pax_records(&mut entry)?;
         if entry_type.is_pax_global_extensions() {
+            apply_pax_records(&mut global_pax, records);
+            if global_pax.contains_key("size") {
+                return Err("global PAX size overrides are not supported safely".into());
+            }
             continue;
         }
 
-        let entry_name = entry
-            .path()?
-            .to_str()
-            .ok_or("TAR entry path is not valid UTF-8")?
-            .to_owned();
+        let local_path_removed = records
+            .iter()
+            .any(|(key, value)| key == "path" && value.is_empty());
+        let local_linkpath_removed = records
+            .iter()
+            .any(|(key, value)| key == "linkpath" && value.is_empty());
+        let mut effective_pax = global_pax.clone();
+        apply_pax_records(&mut effective_pax, records);
+        for key in effective_pax.keys() {
+            if !is_supported_pax_field(key) {
+                unsupported_pax_fields.insert(key.clone());
+            }
+        }
+
+        let entry_name = if let Some(path) = pax_path(&effective_pax, "path")? {
+            path.to_owned()
+        } else {
+            let path = entry.path()?;
+            let path = if local_path_removed && path.as_os_str().is_empty() {
+                entry.header().path()?
+            } else {
+                path
+            };
+            path.to_str()
+                .ok_or("TAR entry path is not valid UTF-8")?
+                .to_owned()
+        };
+        if entry_name.is_empty() {
+            return Err("TAR entry path is empty".into());
+        }
         let is_directory = entry_type.is_dir();
         let is_file = entry_type.is_file() || entry_type.is_contiguous();
         let archive_path = tar_archive_path(&entry_name, is_directory)?;
@@ -709,42 +782,48 @@ pub(super) fn extract_tar<R: Read>(
         let Some(archive_path) = archive_path else {
             continue;
         };
+        let entry_metadata = tar_entry_metadata(
+            &entry,
+            &archive_path,
+            &effective_pax,
+            &mut unsupported_pax_fields,
+        )?;
         let destination_path = destination.join(archive_path.as_str());
 
         if entry_type.is_symlink() {
-            let target = entry
-                .link_name()?
-                .ok_or("TAR symbolic link has no target")?;
-            let target = target
-                .to_str()
-                .ok_or("TAR symbolic-link target is not valid UTF-8")?
-                .to_owned();
+            let target = match pax_path(&effective_pax, "linkpath")? {
+                Some(target) => target.to_owned(),
+                None => tar_link_name(&entry, local_linkpath_removed, "symbolic")?,
+            };
             if target.is_empty() || target.as_bytes().contains(&0) {
                 return Err("TAR symbolic-link target is empty or contains NUL".into());
             }
             symbolic_links.push((destination_path, target, entry_name));
+            metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
         }
         if entry_type.is_hard_link() {
-            let target = entry.link_name()?.ok_or("TAR hard link has no target")?;
-            let target = target
-                .to_str()
-                .ok_or("TAR hard-link target is not valid UTF-8")?;
+            let target = match pax_path(&effective_pax, "linkpath")? {
+                Some(target) => target.to_owned(),
+                None => tar_link_name(&entry, local_linkpath_removed, "hard")?,
+            };
             if target.as_bytes().contains(&0) {
                 return Err("TAR hard-link target contains NUL".into());
             }
             let target_path =
-                tar_archive_path(target, false)?.ok_or("TAR hard link has an empty target")?;
+                tar_archive_path(&target, false)?.ok_or("TAR hard link has an empty target")?;
             hard_links.push((
                 destination_path,
                 destination.join(target_path.as_str()),
                 entry_name,
             ));
+            metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
         }
 
         if is_directory {
             ensure_cached_directory(&destination_path, &mut created_directories)?;
+            metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
         }
 
@@ -769,6 +848,7 @@ pub(super) fn extract_tar<R: Read>(
             )
             .into());
         }
+        metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
     }
 
     while !hard_links.is_empty() {
@@ -818,21 +898,235 @@ pub(super) fn extract_tar<R: Read>(
             .map_err(|error| format!("cannot create TAR symbolic link {entry_name:?}: {error}"))?;
     }
 
-    Ok(())
+    let mut warnings = unsupported_pax_fields
+        .into_iter()
+        .map(|key| {
+            format!("warning: TAR PAX field {key:?} is not represented in the current ZAR format")
+        })
+        .collect::<Vec<_>>();
+    warnings.sort();
+    Ok(TarImportMetadata {
+        entries: metadata,
+        warnings,
+    })
+}
+
+fn read_pax_records<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+) -> Result<Vec<PaxRecord>, Box<dyn std::error::Error>> {
+    let Some(extensions) = entry.pax_extensions()? else {
+        return Ok(Vec::new());
+    };
+    extensions
+        .map(|extension| {
+            let extension = extension?;
+            Ok((
+                extension.key()?.to_owned(),
+                extension.value_bytes().to_vec(),
+            ))
+        })
+        .collect()
+}
+
+fn apply_pax_records(pax: &mut HashMap<String, Vec<u8>>, records: Vec<(String, Vec<u8>)>) {
+    for (key, value) in records {
+        if value.is_empty() {
+            pax.remove(&key);
+        } else {
+            pax.insert(key, value);
+        }
+    }
+}
+
+fn pax_path<'a>(
+    pax: &'a HashMap<String, Vec<u8>>,
+    key: &str,
+) -> Result<Option<&'a str>, Box<dyn std::error::Error>> {
+    pax.get(key)
+        .map(|value| std::str::from_utf8(value))
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn tar_link_name<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    local_linkpath_removed: bool,
+    link_kind: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let target = entry
+        .link_name()?
+        .ok_or_else(|| format!("TAR {link_kind} link has no target"))?;
+    let target = if local_linkpath_removed && target.as_os_str().is_empty() {
+        entry
+            .header()
+            .link_name()?
+            .ok_or_else(|| format!("TAR {link_kind} link has no target"))?
+    } else {
+        target
+    };
+    target
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("TAR {link_kind}-link target is not valid UTF-8").into())
+}
+
+fn is_supported_pax_field(key: &str) -> bool {
+    matches!(
+        key,
+        "path"
+            | "linkpath"
+            | "size"
+            | "uid"
+            | "gid"
+            | "mtime"
+            | "atime"
+            | "SCHILY.mode"
+            | "LIBARCHIVE.creationtime"
+    )
+}
+
+fn tar_entry_metadata<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    path: &ArchivePath,
+    pax: &HashMap<String, Vec<u8>>,
+    unsupported_pax_fields: &mut HashSet<String>,
+) -> Result<EntryMetadata, Box<dyn std::error::Error>> {
+    if let Some(size) = pax_u64(pax, "size")?
+        && size != entry.size()
+    {
+        return Err(format!(
+            "PAX size for {path} is {size}, but the TAR reader reports {}",
+            entry.size()
+        )
+        .into());
+    }
+
+    let uid = match pax_u64(pax, "uid")? {
+        Some(uid) => pax_u32(uid, "uid", unsupported_pax_fields),
+        None => entry
+            .header()
+            .uid()
+            .ok()
+            .and_then(|uid| pax_u32(uid, "uid", unsupported_pax_fields)),
+    };
+    let gid = match pax_u64(pax, "gid")? {
+        Some(gid) => pax_u32(gid, "gid", unsupported_pax_fields),
+        None => entry
+            .header()
+            .gid()
+            .ok()
+            .and_then(|gid| pax_u32(gid, "gid", unsupported_pax_fields)),
+    };
+    let permissions = match pax_path(pax, "SCHILY.mode")? {
+        Some(mode) => {
+            let mode = u32::from_str_radix(mode, 8)
+                .map_err(|error| format!("invalid PAX SCHILY.mode for {path}: {error}"))?;
+            Some(mode & 0o7777)
+        }
+        None => entry.header().mode().ok().map(|mode| mode & 0o7777),
+    };
+
+    let modified_unix_millis = match pax_path(pax, "mtime")? {
+        Some(mtime) => Some(parse_pax_timestamp(mtime)?),
+        None => entry
+            .header()
+            .mtime()
+            .ok()
+            .and_then(|mtime| mtime.checked_mul(1000))
+            .and_then(|mtime| i64::try_from(mtime).ok()),
+    };
+    let accessed_unix_millis = pax_path(pax, "atime")?
+        .map(parse_pax_timestamp)
+        .transpose()?;
+    let created_unix_millis = pax_path(pax, "LIBARCHIVE.creationtime")?
+        .map(parse_pax_timestamp)
+        .transpose()?;
+
+    for key in pax.keys() {
+        if !is_supported_pax_field(key) {
+            unsupported_pax_fields.insert(key.clone());
+        }
+    }
+
+    Ok(EntryMetadata {
+        path: path.clone(),
+        platform: "unix".to_owned(),
+        owner: uid,
+        group: gid,
+        permissions,
+        modified_unix_millis,
+        created_unix_millis,
+        accessed_unix_millis,
+    })
+}
+
+fn pax_u64(
+    pax: &HashMap<String, Vec<u8>>,
+    key: &str,
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    let Some(value) = pax_path(pax, key)? else {
+        return Ok(None);
+    };
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|error| format!("invalid PAX {key}: {error}").into())
+}
+
+fn pax_u32(value: u64, key: &str, unsupported_pax_fields: &mut HashSet<String>) -> Option<u32> {
+    match u32::try_from(value) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            unsupported_pax_fields.insert(format!("{key} (value exceeds ZAR's 32-bit limit)"));
+            None
+        }
+    }
+}
+
+fn parse_pax_timestamp(value: &str) -> Result<i64, Box<dyn std::error::Error>> {
+    let (negative, value) = match value.strip_prefix('-') {
+        Some(value) => (true, value),
+        None => (false, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let (seconds, fraction) = match value.split_once('.') {
+        Some((seconds, fraction)) if !fraction.is_empty() => (seconds, fraction),
+        Some(_) => return Err("invalid PAX timestamp fraction".into()),
+        None => (value, ""),
+    };
+    if seconds.is_empty()
+        || !seconds.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err("invalid PAX timestamp".into());
+    }
+    let seconds = seconds.parse::<i128>()?;
+    let mut millis = fraction
+        .bytes()
+        .take(3)
+        .fold(0_i128, |value, digit| value * 10 + i128::from(digit - b'0'));
+    for _ in fraction.len().min(3)..3 {
+        millis *= 10;
+    }
+    let timestamp = seconds
+        .checked_mul(1000)
+        .and_then(|seconds| seconds.checked_add(millis))
+        .ok_or("PAX timestamp is out of range")?;
+    let timestamp = if negative { -timestamp } else { timestamp };
+    i64::try_from(timestamp).map_err(|_| "PAX timestamp is out of range".into())
 }
 
 pub(super) fn extract_tar_gzip(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<TarImportMetadata, Box<dyn std::error::Error>> {
     #[cfg(not(target_os = "wasi"))]
     {
         let decoder = rapidgzip_core::Decoder::builder()
             .decoder_threads(super::compression_worker_count(super::CREATE_BLOCK_SIZE))
             .build()?;
         let mut reader = decoder.open(source)?;
-        extract_tar(&mut reader, destination, progress)?;
+        let metadata = extract_tar(&mut reader, destination, progress)?;
 
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
@@ -842,7 +1136,7 @@ pub(super) fn extract_tar_gzip(
             }
         }
         reader.finish()?;
-        Ok(())
+        Ok(metadata)
     }
 
     #[cfg(target_os = "wasi")]
@@ -963,6 +1257,30 @@ fn tar_archive_path(
 mod import_tests {
     use super::*;
 
+    fn append_global_pax(builder: &mut tar::Builder<Vec<u8>>, records: &[(&str, &[u8])]) {
+        let mut contents = Vec::new();
+        for (key, value) in records {
+            let mut length = key.len() + value.len() + 3;
+            loop {
+                let updated = key.len() + value.len() + length.to_string().len() + 3;
+                if updated == length {
+                    break;
+                }
+                length = updated;
+            }
+            contents.extend_from_slice(format!("{length} {key}=").as_bytes());
+            contents.extend_from_slice(value);
+            contents.push(b'\n');
+        }
+
+        let mut header = tar::Header::new_ustar();
+        header.set_path("GlobalHead.0").unwrap();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(contents.len() as u64);
+        header.set_cksum();
+        builder.append(&header, &contents[..]).unwrap();
+    }
+
     #[test]
     fn relative_gzip_import_does_not_duplicate_temporary_files_when_scanning_parent() {
         use std::io::Write;
@@ -1005,6 +1323,171 @@ mod import_tests {
                 .iter()
                 .any(|entry| entry.archive_path.contains(".zarlib-archive-import-"))
         );
+    }
+
+    #[test]
+    fn imports_local_pax_fields_and_warns_for_unrepresented_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([
+                ("path", b"renamed/file".as_slice()),
+                ("mtime", b"-0.1239".as_slice()),
+                ("atime", b"1.25".as_slice()),
+                ("uid", b"42".as_slice()),
+                ("gid", b"13".as_slice()),
+                ("SCHILY.mode", b"100640".as_slice()),
+                ("LIBARCHIVE.creationtime", b"2.5".as_slice()),
+                ("SCHILY.xattr.user.note", b"present".as_slice()),
+            ])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_uid(1);
+        header.set_gid(2);
+        header.set_mtime(9);
+        builder
+            .append_data(&mut header, "original", &b"data"[..])
+            .unwrap();
+        builder
+            .append_pax_extensions([("linkpath", b"renamed/file".as_slice())])
+            .unwrap();
+        let mut link_header = tar::Header::new_ustar();
+        link_header.set_entry_type(tar::EntryType::Symlink);
+        link_header.set_size(0);
+        link_header.set_link_name("incorrect").unwrap();
+        builder
+            .append_data(&mut link_header, "renamed/link", &[][..])
+            .unwrap();
+
+        let archive = builder.into_inner().unwrap();
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        let imported = extract_tar(&archive[..], &output, &ProgressReporter(None)).unwrap();
+
+        assert_eq!(std::fs::read(output.join("renamed/file")).unwrap(), b"data");
+        assert_eq!(
+            std::fs::read_link(output.join("renamed/link")).unwrap(),
+            PathBuf::from("renamed/file")
+        );
+        let metadata = &imported.entries["renamed/file"];
+        assert_eq!(metadata.owner, Some(42));
+        assert_eq!(metadata.group, Some(13));
+        assert_eq!(metadata.permissions, Some(0o640));
+        assert_eq!(metadata.modified_unix_millis, Some(-123));
+        assert_eq!(metadata.accessed_unix_millis, Some(1250));
+        assert_eq!(metadata.created_unix_millis, Some(2500));
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("SCHILY.xattr.user.note"))
+        );
+    }
+
+    #[test]
+    fn applies_global_pax_fields_with_local_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_global_pax(&mut builder, &[("mtime", b"1.75"), ("uid", b"23")]);
+        builder
+            .append_pax_extensions([("mtime", b"2.125".as_slice()), ("uid", b"42".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "local", &b"a"[..])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "global", &b"b"[..])
+            .unwrap();
+
+        let archive = builder.into_inner().unwrap();
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        let imported = extract_tar(&archive[..], &output, &ProgressReporter(None)).unwrap();
+        assert_eq!(imported.entries["local"].modified_unix_millis, Some(2125));
+        assert_eq!(imported.entries["local"].owner, Some(42));
+        assert_eq!(imported.entries["global"].modified_unix_millis, Some(1750));
+        assert_eq!(imported.entries["global"].owner, Some(23));
+    }
+
+    #[test]
+    fn attaches_pax_metadata_to_scanned_archive_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([
+                ("mtime", b"4.75".as_slice()),
+                ("SCHILY.xattr.user.note", b"present".as_slice()),
+            ])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, "file", &b"x"[..]).unwrap();
+        let archive = builder.into_inner().unwrap();
+        let source = directory.path().join("input.tar");
+        std::fs::write(&source, archive).unwrap();
+
+        let scanned = scan_input_paths(
+            std::slice::from_ref(&source),
+            directory.path(),
+            directory.path(),
+            None,
+        )
+        .unwrap();
+        let entry = scanned
+            .entries
+            .iter()
+            .find(|entry| entry.archive_path == "file")
+            .unwrap();
+        assert_eq!(entry.modified_unix_millis, Some(4750));
+        assert_eq!(
+            entry
+                .archive_metadata
+                .as_ref()
+                .unwrap()
+                .modified_unix_millis,
+            Some(4750)
+        );
+        assert!(
+            scanned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("SCHILY.xattr.user.note"))
+        );
+    }
+
+    #[test]
+    fn rejects_global_pax_size_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_global_pax(&mut builder, &[("size", b"0")]);
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, "file", &[][..]).unwrap();
+        let archive = builder.into_inner().unwrap();
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+
+        let error = extract_tar(&archive[..], &output, &ProgressReporter(None)).unwrap_err();
+        assert!(error.to_string().contains("global PAX size"));
+        assert!(!output.join("file").exists());
+    }
+
+    #[test]
+    fn parses_pax_timestamps_without_floating_point_rounding() {
+        assert_eq!(parse_pax_timestamp("1.2349").unwrap(), 1234);
+        assert_eq!(parse_pax_timestamp("-0.1239").unwrap(), -123);
+        assert_eq!(parse_pax_timestamp("-1.5").unwrap(), -1500);
+        assert!(parse_pax_timestamp("1e3").is_err());
     }
 
     #[cfg(not(target_os = "wasi"))]

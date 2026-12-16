@@ -4745,6 +4745,7 @@ fn input_summary_classifies_boundaries_and_detects_overflow() {
         modified_unix_millis: None,
         created_unix_millis: None,
         accessed_unix_millis: None,
+        archive_metadata: None,
     };
     let entries = vec![
         entry(TreeEntryKind::Directory, 0),

@@ -689,6 +689,12 @@ fn add_with_base(
     ProgressReporter::new(progress).check_cancelled()?;
     let scanned_inputs =
         super::archive_input::scan_input_paths_in_folder(paths, &cwd, parent, progress, folder)?;
+    if !scanned_inputs.warnings.is_empty() {
+        scan_policy.warnings = true;
+        scan_policy
+            .warning_messages
+            .extend(scanned_inputs.warnings.iter().cloned());
+    }
     ProgressReporter::new(progress).check_cancelled()?;
     let all_tree_entries = filter_tree_entries(scanned_inputs.entries, filters);
     let archives: Vec<&str> = base.into_iter().chain(std::iter::once(archive)).collect();

@@ -393,10 +393,13 @@ supported. ISO imports are limited to 100,000 entries, 16 MiB of directory
 metadata, and 64 directory levels. TAR symbolic links are preserved where the host supports
 them, hard links are imported as regular files, and TAR special entries are
 rejected. Safe TAR paths with leading `./` components are normalized, but
-parent traversal is rejected. Source archive timestamps are not retained;
-when `save_modification_time`, `save_creation_time`, or `save_access_time` is enabled, the
-import-time filesystem timestamps are
-recorded instead. 7z entries using COPY, LZMA/LZMA2,
+parent traversal is rejected. Local and global PAX path/link-path overrides
+are honored. PAX `mtime` and `atime`, `uid`/`gid`, `SCHILY.mode`, and
+`LIBARCHIVE.creationtime` are retained where representable by ZAR; timestamps
+are stored to millisecond precision. Unknown or unrepresentable PAX fields
+produce warnings, and global PAX `size` overrides are rejected because the TAR
+reader cannot safely apply them. TAR header and PAX timestamps are retained
+when their corresponding timestamp options are enabled. 7z entries using COPY, LZMA/LZMA2,
 BZip2, PPMD, DEFLATE, Brotli, LZ4, or Zstandard are supported.
 
 ### Add or replace files

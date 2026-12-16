@@ -53,9 +53,14 @@ directory metadata, and 64 directory levels.
 
 TAR symbolic links are preserved where the host supports them; hard links are
 imported as regular files. TAR paths with harmless `.` components are
-normalized; parent traversal and special entries are rejected. Source archive
-timestamps are not retained. Timestamp options record the staged files'
-import-time filesystem timestamps instead.
+normalized; parent traversal and special entries are rejected. Local and global
+PAX path and link-path overrides are honored. PAX `mtime` and `atime`,
+`uid`/`gid`, `SCHILY.mode`, and `LIBARCHIVE.creationtime` are retained where
+representable by ZAR; timestamps are stored to millisecond precision. Unknown
+or unrepresentable PAX fields produce warnings, and global PAX `size` overrides
+are rejected because they cannot be safely applied by the TAR reader. TAR
+header and PAX timestamps are retained when their corresponding timestamp
+options are enabled.
 
 Use `zarc convert FOLDER` to convert supported archive files directly inside a
 folder into separate `.zar` files. An optional fnmatch filename filter and a

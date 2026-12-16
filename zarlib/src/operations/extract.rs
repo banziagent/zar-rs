@@ -1053,23 +1053,30 @@ fn extract_external_archive(
         ImportArchiveKind::SevenZip => extract_7z(archive, &temporary_root, &progress)?,
         ImportArchiveKind::Rar => extract_rar(archive, &temporary_root, &progress)?,
         ImportArchiveKind::Iso => extract_iso(archive, &temporary_root, &progress)?,
-        ImportArchiveKind::Tar => extract_tar(File::open(archive)?, &temporary_root, &progress)?,
+        ImportArchiveKind::Tar => {
+            extract_tar(File::open(archive)?, &temporary_root, &progress).map(|_| ())?
+        }
         ImportArchiveKind::TarBzip2 => extract_tar(
             bzip2::read::MultiBzDecoder::new(File::open(archive)?),
             &temporary_root,
             &progress,
-        )?,
-        ImportArchiveKind::TarGz => extract_tar_gzip(archive, &temporary_root, &progress)?,
+        )
+        .map(|_| ())?,
+        ImportArchiveKind::TarGz => {
+            extract_tar_gzip(archive, &temporary_root, &progress).map(|_| ())?
+        }
         ImportArchiveKind::TarXz => extract_tar(
             lzma_rust2::XzReader::new(File::open(archive)?, true),
             &temporary_root,
             &progress,
-        )?,
+        )
+        .map(|_| ())?,
         ImportArchiveKind::TarZstd => extract_tar(
             zstd::stream::read::Decoder::new(File::open(archive)?)?,
             &temporary_root,
             &progress,
-        )?,
+        )
+        .map(|_| ())?,
         ImportArchiveKind::Bzip2 => extract_compressed_file(
             bzip2::read::MultiBzDecoder::new(File::open(archive)?),
             &temporary_root,

@@ -58,6 +58,7 @@ pub struct TreeEntry {
     pub modified_unix_millis: Option<i64>,
     pub created_unix_millis: Option<i64>,
     pub accessed_unix_millis: Option<i64>,
+    pub archive_metadata: Option<EntryMetadata>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +172,7 @@ pub fn scan_tree(
             modified_unix_millis: modified_unix_millis(&metadata),
             created_unix_millis: created_unix_millis(&metadata),
             accessed_unix_millis: accessed_unix_millis(&metadata),
+            archive_metadata: None,
         }]);
     }
 
@@ -190,6 +192,7 @@ pub fn scan_tree(
             modified_unix_millis: modified_unix_millis(&metadata),
             created_unix_millis: created_unix_millis(&metadata),
             accessed_unix_millis: accessed_unix_millis(&metadata),
+            archive_metadata: None,
         });
     }
 
@@ -296,6 +299,7 @@ pub fn scan_tree(
                 modified_unix_millis: modified_unix_millis(&metadata),
                 created_unix_millis: created_unix_millis(&metadata),
                 accessed_unix_millis: accessed_unix_millis(&metadata),
+                archive_metadata: None,
             });
         }
     }
@@ -349,6 +353,7 @@ pub fn scan_tree(
             modified_unix_millis: modified_unix_millis(&metadata),
             created_unix_millis: created_unix_millis(&metadata),
             accessed_unix_millis: accessed_unix_millis(&metadata),
+            archive_metadata: None,
         }]);
     }
 
@@ -362,6 +367,7 @@ pub fn scan_tree(
             modified_unix_millis: modified_unix_millis(&metadata),
             created_unix_millis: created_unix_millis(&metadata),
             accessed_unix_millis: accessed_unix_millis(&metadata),
+            archive_metadata: None,
         });
     }
     scan_wasi_directory(source, prefix, &mut entries)?;
@@ -400,6 +406,7 @@ fn scan_wasi_directory(
             modified_unix_millis: modified_unix_millis(&metadata),
             created_unix_millis: created_unix_millis(&metadata),
             accessed_unix_millis: accessed_unix_millis(&metadata),
+            archive_metadata: None,
         });
         if matches!(kind, TreeEntryKind::Directory) {
             scan_wasi_directory(&path, &relative, entries)?;
@@ -612,6 +619,34 @@ pub struct PendingHardLink {
     pub modified_unix_millis: Option<i64>,
     pub created_unix_millis: Option<i64>,
     pub accessed_unix_millis: Option<i64>,
+    pub archive_metadata: Option<EntryMetadata>,
+}
+
+fn archive_entry_metadata(
+    path: &ArchivePath,
+    modified_unix_millis: Option<i64>,
+    created_unix_millis: Option<i64>,
+    accessed_unix_millis: Option<i64>,
+    archive_metadata: Option<&EntryMetadata>,
+    source_metadata: Option<&std::fs::Metadata>,
+    save_metadata: bool,
+) -> Result<EntryMetadata, Box<dyn std::error::Error>> {
+    if save_metadata {
+        if let Some(metadata) = archive_metadata {
+            let mut metadata = metadata.clone();
+            metadata.path = path.clone();
+            return Ok(metadata);
+        }
+        let metadata = source_metadata.ok_or("source metadata is unavailable")?;
+        capture_entry_metadata(path, metadata, true)
+    } else {
+        Ok(entry_date_metadata(
+            path,
+            modified_unix_millis,
+            created_unix_millis,
+            accessed_unix_millis,
+        ))
+    }
 }
 
 pub fn process_tree_entries(
@@ -685,6 +720,7 @@ pub fn process_tree_entries(
                             modified_unix_millis: entry.modified_unix_millis,
                             created_unix_millis: entry.created_unix_millis,
                             accessed_unix_millis: entry.accessed_unix_millis,
+                            archive_metadata: entry.archive_metadata.clone(),
                         });
                         continue;
                     }
@@ -698,9 +734,13 @@ pub fn process_tree_entries(
                         path: path.clone(),
                         entry: file_entry,
                     });
-                    context.entry_metadata.push(capture_entry_metadata(
+                    context.entry_metadata.push(archive_entry_metadata(
                         &path,
-                        &metadata,
+                        entry.modified_unix_millis,
+                        entry.created_unix_millis,
+                        entry.accessed_unix_millis,
+                        entry.archive_metadata.as_ref(),
+                        Some(&metadata),
                         context.save_metadata,
                     )?);
                     continue;
@@ -715,16 +755,15 @@ pub fn process_tree_entries(
                         path: path.clone(),
                         entry: file_entry.clone(),
                     });
-                    context.entry_metadata.push(if context.save_metadata {
-                        capture_entry_metadata(&path, &metadata, true)?
-                    } else {
-                        entry_date_metadata(
-                            &path,
-                            entry.modified_unix_millis,
-                            entry.created_unix_millis,
-                            entry.accessed_unix_millis,
-                        )
-                    });
+                    context.entry_metadata.push(archive_entry_metadata(
+                        &path,
+                        entry.modified_unix_millis,
+                        entry.created_unix_millis,
+                        entry.accessed_unix_millis,
+                        entry.archive_metadata.as_ref(),
+                        Some(&metadata),
+                        context.save_metadata,
+                    )?);
                     context.progress.inc(entry.size);
                     continue;
                 }
@@ -747,23 +786,20 @@ pub fn process_tree_entries(
             path: hard_link.archive_path.clone(),
             entry: target_entry,
         });
-        let metadata = if context.save_metadata {
+        let source_metadata = if context.save_metadata {
             Some(std::fs::symlink_metadata(&hard_link.source_path)?)
         } else {
             None
         };
-        context
-            .entry_metadata
-            .push(if let Some(metadata) = metadata {
-                capture_entry_metadata(&hard_link.archive_path, &metadata, true)?
-            } else {
-                entry_date_metadata(
-                    &hard_link.archive_path,
-                    hard_link.modified_unix_millis,
-                    hard_link.created_unix_millis,
-                    hard_link.accessed_unix_millis,
-                )
-            });
+        context.entry_metadata.push(archive_entry_metadata(
+            &hard_link.archive_path,
+            hard_link.modified_unix_millis,
+            hard_link.created_unix_millis,
+            hard_link.accessed_unix_millis,
+            hard_link.archive_metadata.as_ref(),
+            source_metadata.as_ref(),
+            context.save_metadata,
+        )?);
     }
 
     Ok(())
@@ -794,18 +830,15 @@ pub fn process_directory_entry(
     } else {
         None
     };
-    context
-        .entry_metadata
-        .push(if let Some(metadata) = metadata {
-            capture_entry_metadata(&path, &metadata, true)?
-        } else {
-            entry_date_metadata(
-                &path,
-                entry.modified_unix_millis,
-                entry.created_unix_millis,
-                entry.accessed_unix_millis,
-            )
-        });
+    context.entry_metadata.push(archive_entry_metadata(
+        &path,
+        entry.modified_unix_millis,
+        entry.created_unix_millis,
+        entry.accessed_unix_millis,
+        entry.archive_metadata.as_ref(),
+        metadata.as_ref(),
+        context.save_metadata,
+    )?);
     push_unique_path(
         ArchivePath::new(entry.archive_path.clone())?,
         context.seen_paths,
@@ -838,18 +871,15 @@ pub fn process_symlink_entry(
     } else {
         None
     };
-    context
-        .entry_metadata
-        .push(if let Some(metadata) = metadata {
-            capture_entry_metadata(&path, &metadata, true)?
-        } else {
-            entry_date_metadata(
-                &path,
-                entry.modified_unix_millis,
-                entry.created_unix_millis,
-                entry.accessed_unix_millis,
-            )
-        });
+    context.entry_metadata.push(archive_entry_metadata(
+        &path,
+        entry.modified_unix_millis,
+        entry.created_unix_millis,
+        entry.accessed_unix_millis,
+        entry.archive_metadata.as_ref(),
+        metadata.as_ref(),
+        context.save_metadata,
+    )?);
     context.changes.push(TocChange::PutSymlink {
         path,
         target: target.to_owned(),
@@ -873,18 +903,15 @@ pub fn process_named_pipe_entry(
     } else {
         None
     };
-    context
-        .entry_metadata
-        .push(if let Some(metadata) = metadata {
-            capture_entry_metadata(&path, &metadata, true)?
-        } else {
-            entry_date_metadata(
-                &path,
-                entry.modified_unix_millis,
-                entry.created_unix_millis,
-                entry.accessed_unix_millis,
-            )
-        });
+    context.entry_metadata.push(archive_entry_metadata(
+        &path,
+        entry.modified_unix_millis,
+        entry.created_unix_millis,
+        entry.accessed_unix_millis,
+        entry.archive_metadata.as_ref(),
+        metadata.as_ref(),
+        context.save_metadata,
+    )?);
     context.changes.push(TocChange::PutNamedPipe { path });
     Ok(())
 }
@@ -908,18 +935,15 @@ pub fn process_device_entry(
     } else {
         None
     };
-    context
-        .entry_metadata
-        .push(if let Some(metadata) = metadata {
-            capture_entry_metadata(&path, &metadata, true)?
-        } else {
-            entry_date_metadata(
-                &path,
-                entry.modified_unix_millis,
-                entry.created_unix_millis,
-                entry.accessed_unix_millis,
-            )
-        });
+    context.entry_metadata.push(archive_entry_metadata(
+        &path,
+        entry.modified_unix_millis,
+        entry.created_unix_millis,
+        entry.accessed_unix_millis,
+        entry.archive_metadata.as_ref(),
+        metadata.as_ref(),
+        context.save_metadata,
+    )?);
     context.changes.push(TocChange::PutDevice {
         path,
         kind,
@@ -1296,7 +1320,15 @@ pub fn process_file_entries_parallel(
 
                     let metadata = if save_metadata {
                         match std::fs::symlink_metadata(&entry.source_path) {
-                            Ok(md) => match capture_entry_metadata(&path, &md, true) {
+                            Ok(md) => match archive_entry_metadata(
+                                &path,
+                                entry.modified_unix_millis,
+                                entry.created_unix_millis,
+                                entry.accessed_unix_millis,
+                                entry.archive_metadata.as_ref(),
+                                Some(&md),
+                                true,
+                            ) {
                                 Ok(m) => Some(m),
                                 Err(e) => {
                                     let _ = w_tx.send(Err(e.to_string()));
@@ -1730,7 +1762,15 @@ pub fn process_file_entries_parallel(
 
         let metadata = if context.save_metadata {
             match std::fs::symlink_metadata(&entry.source_path) {
-                Ok(metadata) => Some(capture_entry_metadata(&path, &metadata, true)?),
+                Ok(metadata) => Some(archive_entry_metadata(
+                    &path,
+                    entry.modified_unix_millis,
+                    entry.created_unix_millis,
+                    entry.accessed_unix_millis,
+                    entry.archive_metadata.as_ref(),
+                    Some(&metadata),
+                    true,
+                )?),
                 Err(error)
                     if error.kind() == io::ErrorKind::PermissionDenied
                         && !context.policy.strict =>
@@ -1750,12 +1790,15 @@ pub fn process_file_entries_parallel(
                 }
             }
         } else {
-            Some(entry_date_metadata(
+            Some(archive_entry_metadata(
                 &path,
                 entry.modified_unix_millis,
                 entry.created_unix_millis,
                 entry.accessed_unix_millis,
-            ))
+                entry.archive_metadata.as_ref(),
+                None,
+                false,
+            )?)
         };
 
         let skip_compression = should_skip_compression(&entry.source_path);
@@ -2035,16 +2078,51 @@ fn open_input_file(
 #[cfg(test)]
 mod tests {
     use super::{
-        ScanContext, ScanPolicy, SmallFilePacker, TreeEntry, TreeEntryKind, archive_prefix,
-        process_file_entries_parallel, process_tree_entries, scan_tree,
+        ScanContext, ScanPolicy, SmallFilePacker, TreeEntry, TreeEntryKind, archive_entry_metadata,
+        archive_prefix, process_file_entries_parallel, process_tree_entries, scan_tree,
         skip_permission_denied_file,
     };
     use crate::operations::{EncodingOptions, ProgressReporter};
-    use crate::{DeviceKind, TocChange};
+    use crate::{ArchivePath, DeviceKind, EntryMetadata, TocChange};
     use std::collections::{BTreeSet, HashMap};
     use std::io::Write;
     use std::path::Path;
     use std::sync::Mutex;
+
+    #[test]
+    fn archive_entry_metadata_prefers_imported_metadata() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = ArchivePath::new("renamed").unwrap();
+        let imported = EntryMetadata {
+            path: ArchivePath::new("original").unwrap(),
+            platform: "unix".to_owned(),
+            owner: Some(123),
+            group: Some(456),
+            permissions: Some(0o640),
+            modified_unix_millis: Some(789),
+            created_unix_millis: None,
+            accessed_unix_millis: Some(321),
+        };
+        let source_metadata = std::fs::metadata(file.path()).unwrap();
+
+        let metadata = archive_entry_metadata(
+            &path,
+            None,
+            None,
+            None,
+            Some(&imported),
+            Some(&source_metadata),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(metadata.path, path);
+        assert_eq!(metadata.owner, Some(123));
+        assert_eq!(metadata.group, Some(456));
+        assert_eq!(metadata.permissions, Some(0o640));
+        assert_eq!(metadata.modified_unix_millis, Some(789));
+        assert_eq!(metadata.accessed_unix_millis, Some(321));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2169,6 +2247,7 @@ mod tests {
             modified_unix_millis: Some(123),
             created_unix_millis: None,
             accessed_unix_millis: None,
+            archive_metadata: None,
         };
         let entries = vec![
             entry(
@@ -2260,6 +2339,7 @@ mod tests {
             modified_unix_millis: Some(123),
             created_unix_millis: None,
             accessed_unix_millis: None,
+            archive_metadata: None,
         });
         for save_metadata in [false, true] {
             let mut changes = Vec::new();
@@ -2366,6 +2446,7 @@ mod tests {
             modified_unix_millis: None,
             created_unix_millis: None,
             accessed_unix_millis: None,
+            archive_metadata: None,
         };
         for size in [8, 12] {
             entry.size = size;
@@ -2457,6 +2538,7 @@ mod tests {
             modified_unix_millis: None,
             created_unix_millis: None,
             accessed_unix_millis: None,
+            archive_metadata: None,
         };
         let warnings = Mutex::new(Vec::new());
         let permission_error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
