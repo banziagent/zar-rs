@@ -66,7 +66,9 @@ reference is in the [`zarc` guide](./zarlib-cli/README.md).
   [language bindings overview](./doc/bindings.md).
 - **Format implementers:** see the
   [ZAR format specification 1.0](./doc/zar-format-1.0.md) and the
-  [architecture overview](./doc/zar-file-format.md).
+  [architecture overview](./doc/zar-file-format.md), plus the
+  [file standard specification 1.0](./doc/zar-file-standard-1.0.md) for
+  naming and platform identification.
 - **Operators:** use the user guide's
   [backup and restore](./doc/user-guide.md#backup-and-restore-operations),
   [limitations](./doc/user-guide.md#limitations), and
