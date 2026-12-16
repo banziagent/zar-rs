@@ -89,7 +89,9 @@ pub fn parse_stream_entries_json(
             "path",
             "platform",
             "owner",
+            "owner_name",
             "group",
+            "group_name",
             "permissions",
             "modified_unix_millis",
             "created_unix_millis",
@@ -117,11 +119,23 @@ pub fn parse_stream_entries_json(
                     .ok_or_else(|| format!("'{key}' must be a signed 64-bit integer")),
             }
         };
+        let optional_string = |key: &str| -> Result<Option<String>, String> {
+            match value.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_str()
+                    .map(str::to_owned)
+                    .map(Some)
+                    .ok_or_else(|| format!("'{key}' must be a string")),
+            }
+        };
         metadata.push(EntryMetadata {
             path: path(value)?,
             platform: crate::required_string(value, "platform")?.to_owned(),
             owner: uint("owner")?,
+            owner_name: optional_string("owner_name")?,
             group: uint("group")?,
+            group_name: optional_string("group_name")?,
             permissions: uint("permissions")?,
             modified_unix_millis: timestamp("modified_unix_millis")?,
             created_unix_millis: timestamp("created_unix_millis")?,

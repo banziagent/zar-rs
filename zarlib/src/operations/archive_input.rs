@@ -978,6 +978,8 @@ fn is_supported_pax_field(key: &str) -> bool {
             | "size"
             | "uid"
             | "gid"
+            | "uname"
+            | "gname"
             | "mtime"
             | "atime"
             | "SCHILY.mode"
@@ -1017,6 +1019,30 @@ fn tar_entry_metadata<R: Read>(
             .ok()
             .and_then(|gid| pax_u32(gid, "gid", unsupported_pax_fields)),
     };
+    let owner_name = pax_path(pax, "uname")?
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            entry
+                .header()
+                .username()
+                .ok()
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
+    let group_name = pax_path(pax, "gname")?
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            entry
+                .header()
+                .groupname()
+                .ok()
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
     let permissions = match pax_path(pax, "SCHILY.mode")? {
         Some(mode) => {
             let mode = u32::from_str_radix(mode, 8)
@@ -1052,7 +1078,9 @@ fn tar_entry_metadata<R: Read>(
         path: path.clone(),
         platform: "unix".to_owned(),
         owner: uid,
+        owner_name,
         group: gid,
+        group_name,
         permissions,
         modified_unix_millis,
         created_unix_millis,
@@ -1336,6 +1364,8 @@ mod import_tests {
                 ("atime", b"1.25".as_slice()),
                 ("uid", b"42".as_slice()),
                 ("gid", b"13".as_slice()),
+                ("uname", b"pax-owner".as_slice()),
+                ("gname", b"pax-group".as_slice()),
                 ("SCHILY.mode", b"100640".as_slice()),
                 ("LIBARCHIVE.creationtime", b"2.5".as_slice()),
                 ("SCHILY.xattr.user.note", b"present".as_slice()),
@@ -1373,7 +1403,9 @@ mod import_tests {
         );
         let metadata = &imported.entries["renamed/file"];
         assert_eq!(metadata.owner, Some(42));
+        assert_eq!(metadata.owner_name.as_deref(), Some("pax-owner"));
         assert_eq!(metadata.group, Some(13));
+        assert_eq!(metadata.group_name.as_deref(), Some("pax-group"));
         assert_eq!(metadata.permissions, Some(0o640));
         assert_eq!(metadata.modified_unix_millis, Some(-123));
         assert_eq!(metadata.accessed_unix_millis, Some(1250));
@@ -1390,9 +1422,21 @@ mod import_tests {
     fn applies_global_pax_fields_with_local_overrides() {
         let directory = tempfile::tempdir().unwrap();
         let mut builder = tar::Builder::new(Vec::new());
-        append_global_pax(&mut builder, &[("mtime", b"1.75"), ("uid", b"23")]);
+        append_global_pax(
+            &mut builder,
+            &[
+                ("mtime", b"1.75"),
+                ("uid", b"23"),
+                ("uname", b"global-owner"),
+                ("gname", b"global-group"),
+            ],
+        );
         builder
-            .append_pax_extensions([("mtime", b"2.125".as_slice()), ("uid", b"42".as_slice())])
+            .append_pax_extensions([
+                ("mtime", b"2.125".as_slice()),
+                ("uid", b"42".as_slice()),
+                ("uname", b"local-owner".as_slice()),
+            ])
             .unwrap();
         let mut header = tar::Header::new_ustar();
         header.set_size(1);
@@ -1413,8 +1457,51 @@ mod import_tests {
         let imported = extract_tar(&archive[..], &output, &ProgressReporter(None)).unwrap();
         assert_eq!(imported.entries["local"].modified_unix_millis, Some(2125));
         assert_eq!(imported.entries["local"].owner, Some(42));
+        assert_eq!(
+            imported.entries["local"].owner_name.as_deref(),
+            Some("local-owner")
+        );
+        assert_eq!(
+            imported.entries["local"].group_name.as_deref(),
+            Some("global-group")
+        );
         assert_eq!(imported.entries["global"].modified_unix_millis, Some(1750));
         assert_eq!(imported.entries["global"].owner, Some(23));
+        assert_eq!(
+            imported.entries["global"].owner_name.as_deref(),
+            Some("global-owner")
+        );
+        assert_eq!(
+            imported.entries["global"].group_name.as_deref(),
+            Some("global-group")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_tar_header_owner_and_group_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_username("header-owner").unwrap();
+        header.set_groupname("header-group").unwrap();
+        builder
+            .append_data(&mut header, "entry", &b"x"[..])
+            .unwrap();
+
+        let archive = builder.into_inner().unwrap();
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        let imported = extract_tar(&archive[..], &output, &ProgressReporter(None)).unwrap();
+        assert_eq!(
+            imported.entries["entry"].owner_name.as_deref(),
+            Some("header-owner")
+        );
+        assert_eq!(
+            imported.entries["entry"].group_name.as_deref(),
+            Some("header-group")
+        );
     }
 
     #[test]

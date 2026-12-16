@@ -128,7 +128,9 @@ pub struct EntryMetadata {
     pub path: ArchivePath,
     pub platform: String,
     pub owner: Option<u32>,
+    pub owner_name: Option<String>,
     pub group: Option<u32>,
+    pub group_name: Option<String>,
     pub permissions: Option<u32>,
     pub modified_unix_millis: Option<i64>,
     pub created_unix_millis: Option<i64>,
@@ -208,6 +210,10 @@ impl LogicalHeader {
             .changes
             .iter()
             .any(|change| matches!(change, TocChange::PutUnixSocket { .. }))
+            || self
+                .entry_metadata
+                .iter()
+                .any(|entry| entry.owner_name.is_some() || entry.group_name.is_some())
         {
             UNIX_SOCKET_HEADER_VERSION
         } else if self.changes.iter().any(|change| matches!(change, TocChange::PutFile { entry, .. } if entry.source_commit.is_some())) {
@@ -220,7 +226,7 @@ impl LogicalHeader {
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&self.block_size.unwrap_or(0).to_le_bytes());
         write_metadata(&mut bytes, &self.metadata, limits)?;
-        write_entry_metadata(&mut bytes, &self.entry_metadata, limits)?;
+        write_entry_metadata(&mut bytes, &self.entry_metadata, version, limits)?;
         bytes.extend_from_slice(&(self.changes.len() as u32).to_le_bytes());
         if bytes.len() > limits.max_encoded_size {
             return Err(LogicalHeaderError::LimitExceeded);
@@ -331,6 +337,28 @@ impl LogicalHeader {
         if input.len() > limits.max_encoded_size {
             return Err(LogicalHeaderError::LimitExceeded);
         }
+        let has_v11_owner_group_names = input.get(..4) == Some(&HEADER_MAGIC[..])
+            && input.get(4..6).is_some_and(|bytes| {
+                u16::from_le_bytes([bytes[0], bytes[1]]) == UNIX_SOCKET_HEADER_VERSION
+            });
+        if has_v11_owner_group_names {
+            match Self::decode_with_limits_and_name_fields(input, limits, true) {
+                Ok(header) => return Ok(header),
+                Err(_) => Self::decode_with_limits_and_name_fields(input, limits, false),
+            }
+        } else {
+            Self::decode_with_limits_and_name_fields(input, limits, false)
+        }
+    }
+
+    fn decode_with_limits_and_name_fields(
+        input: &[u8],
+        limits: LogicalHeaderLimits,
+        has_v11_owner_group_names: bool,
+    ) -> Result<Self, LogicalHeaderError> {
+        if input.len() > limits.max_encoded_size {
+            return Err(LogicalHeaderError::LimitExceeded);
+        }
         let mut reader = SliceReader::new(input);
         if reader.take(4)? != HEADER_MAGIC {
             return Err(LogicalHeaderError::InvalidMagic);
@@ -348,7 +376,11 @@ impl LogicalHeader {
             size => Some(size),
         };
         let metadata = read_metadata(&mut reader, limits)?;
-        let entry_metadata = read_entry_metadata(&mut reader, limits)?;
+        let entry_metadata = read_entry_metadata(
+            &mut reader,
+            version >= UNIX_SOCKET_HEADER_VERSION && has_v11_owner_group_names,
+            limits,
+        )?;
         let record_count = reader.u32()? as usize;
         if record_count > limits.max_records {
             return Err(LogicalHeaderError::LimitExceeded);
@@ -606,6 +638,7 @@ fn validate_entry_metadata(
 fn write_entry_metadata(
     output: &mut Vec<u8>,
     entries: &[EntryMetadata],
+    version: u16,
     limits: LogicalHeaderLimits,
 ) -> Result<(), LogicalHeaderError> {
     if entries.len() > limits.max_entry_metadata || entries.len() > u32::MAX as usize {
@@ -656,6 +689,10 @@ fn write_entry_metadata(
             }
             None => output.push(0),
         }
+        if version >= UNIX_SOCKET_HEADER_VERSION {
+            write_optional_metadata_string(output, &entry.owner_name, limits)?;
+            write_optional_metadata_string(output, &entry.group_name, limits)?;
+        }
         if output.len() > limits.max_encoded_size {
             return Err(LogicalHeaderError::LimitExceeded);
         }
@@ -665,6 +702,7 @@ fn write_entry_metadata(
 
 fn read_entry_metadata(
     reader: &mut SliceReader<'_>,
+    has_owner_group_names: bool,
     limits: LogicalHeaderLimits,
 ) -> Result<Vec<EntryMetadata>, LogicalHeaderError> {
     let count = reader.u32()? as usize;
@@ -728,11 +766,21 @@ fn read_entry_metadata(
             )),
             _ => return Err(LogicalHeaderError::InvalidMetadata),
         };
+        let (owner_name, group_name) = if has_owner_group_names {
+            (
+                read_optional_metadata_string(reader, limits)?,
+                read_optional_metadata_string(reader, limits)?,
+            )
+        } else {
+            (None, None)
+        };
         entries.push(EntryMetadata {
             path,
             platform,
             owner,
+            owner_name,
             group,
+            group_name,
             permissions,
             modified_unix_millis,
             created_unix_millis,
@@ -740,6 +788,45 @@ fn read_entry_metadata(
         });
     }
     Ok(entries)
+}
+
+fn write_optional_metadata_string(
+    output: &mut Vec<u8>,
+    value: &Option<String>,
+    limits: LogicalHeaderLimits,
+) -> Result<(), LogicalHeaderError> {
+    match value {
+        Some(value) => {
+            if value.len() > limits.max_metadata_string_size || value.len() > u32::MAX as usize {
+                return Err(LogicalHeaderError::LimitExceeded);
+            }
+            output.push(1);
+            output.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            output.extend_from_slice(value.as_bytes());
+        }
+        None => output.push(0),
+    }
+    Ok(())
+}
+
+fn read_optional_metadata_string(
+    reader: &mut SliceReader<'_>,
+    limits: LogicalHeaderLimits,
+) -> Result<Option<String>, LogicalHeaderError> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => {
+            let len = reader.u32()? as usize;
+            if len > limits.max_metadata_string_size {
+                return Err(LogicalHeaderError::LimitExceeded);
+            }
+            std::str::from_utf8(reader.take(len)?)
+                .map(str::to_owned)
+                .map(Some)
+                .map_err(|_| LogicalHeaderError::InvalidUtf8Metadata)
+        }
+        _ => Err(LogicalHeaderError::InvalidMetadata),
+    }
 }
 
 fn write_link_target(
@@ -991,7 +1078,9 @@ mod tests {
                 path: path("docs"),
                 platform: "unix".to_owned(),
                 owner: Some(1000),
+                owner_name: None,
                 group: Some(100),
+                group_name: None,
                 permissions: Some(0o755),
                 modified_unix_millis: None,
                 created_unix_millis: None,
@@ -1001,7 +1090,9 @@ mod tests {
                 path: path("docs/file.txt"),
                 platform: "unix".to_owned(),
                 owner: Some(1000),
+                owner_name: None,
                 group: Some(100),
+                group_name: None,
                 permissions: Some(0o640),
                 modified_unix_millis: None,
                 created_unix_millis: None,
@@ -1012,6 +1103,39 @@ mod tests {
         let encoded = header.encode().unwrap();
         assert_eq!(&encoded[4..6], &HEADER_VERSION.to_le_bytes());
         assert_eq!(LogicalHeader::decode(&encoded).unwrap(), header);
+    }
+
+    #[test]
+    fn logical_header_round_trips_owner_and_group_names() {
+        let header = LogicalHeader::new(vec![TocChange::PutDirectory {
+            path: path("entry"),
+        }])
+        .with_entry_metadata(vec![EntryMetadata {
+            path: path("entry"),
+            platform: "unix".to_owned(),
+            owner: Some(1000),
+            owner_name: Some("archive-user".to_owned()),
+            group: Some(100),
+            group_name: Some("archive-group".to_owned()),
+            permissions: None,
+            modified_unix_millis: None,
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+        }]);
+
+        let encoded = header.encode().unwrap();
+        assert_eq!(
+            u16::from_le_bytes(encoded[4..6].try_into().unwrap()),
+            UNIX_SOCKET_HEADER_VERSION
+        );
+        assert_eq!(LogicalHeader::decode(&encoded).unwrap(), header);
+        assert_eq!(
+            header.encode_with_limits(LogicalHeaderLimits {
+                max_metadata_string_size: 5,
+                ..Default::default()
+            }),
+            Err(LogicalHeaderError::LimitExceeded)
+        );
     }
 
     #[test]
@@ -1027,7 +1151,9 @@ mod tests {
             path: path("file.txt"),
             platform: "unix".to_owned(),
             owner: None,
+            owner_name: None,
             group: None,
+            group_name: None,
             permissions: None,
             modified_unix_millis: Some(1_700_000_000_123),
             created_unix_millis: Some(1_600_000_000_456),
@@ -1045,20 +1171,29 @@ mod tests {
             path: path("file"),
             platform: "unix".to_owned(),
             owner: None,
+            owner_name: None,
             group: None,
+            group_name: None,
             permissions: None,
             modified_unix_millis: None,
             created_unix_millis: None,
             accessed_unix_millis: None,
         };
         let mut bytes = Vec::new();
-        write_entry_metadata(&mut bytes, &[entry], LogicalHeaderLimits::default()).unwrap();
+        write_entry_metadata(
+            &mut bytes,
+            &[entry],
+            CROSS_COMMIT_HEADER_VERSION,
+            LogicalHeaderLimits::default(),
+        )
+        .unwrap();
         for marker in [bytes.len() - 2, bytes.len() - 1] {
             let mut malformed = bytes.clone();
             malformed[marker] = 2;
             assert!(matches!(
                 read_entry_metadata(
                     &mut SliceReader::new(&malformed),
+                    false,
                     LogicalHeaderLimits::default()
                 ),
                 Err(LogicalHeaderError::InvalidMetadata)
@@ -1067,6 +1202,7 @@ mod tests {
             assert!(matches!(
                 read_entry_metadata(
                     &mut SliceReader::new(&malformed),
+                    false,
                     LogicalHeaderLimits::default()
                 ),
                 Err(LogicalHeaderError::Truncated)
@@ -1075,12 +1211,55 @@ mod tests {
     }
 
     #[test]
+    fn decodes_legacy_version_11_entry_metadata_without_names() {
+        let entry_path = path("entry");
+        let entry = EntryMetadata {
+            path: entry_path.clone(),
+            platform: "unix".to_owned(),
+            owner: Some(12),
+            owner_name: None,
+            group: Some(34),
+            group_name: None,
+            permissions: Some(0o640),
+            modified_unix_millis: Some(123),
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+        };
+        let limits = LogicalHeaderLimits::default();
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&HEADER_MAGIC);
+        encoded.extend_from_slice(&UNIX_SOCKET_HEADER_VERSION.to_le_bytes());
+        encoded.extend_from_slice(&0_u32.to_le_bytes());
+        write_metadata(&mut encoded, &HashMap::new(), limits).unwrap();
+        write_entry_metadata(
+            &mut encoded,
+            &[entry.clone()],
+            CROSS_COMMIT_HEADER_VERSION,
+            limits,
+        )
+        .unwrap();
+        encoded.extend_from_slice(&1_u32.to_le_bytes());
+        encoded.push(RECORD_PUT_DIRECTORY);
+        write_path(&mut encoded, &entry_path, limits).unwrap();
+        encoded.push(0);
+
+        let decoded = LogicalHeader::decode(&encoded).unwrap();
+        assert_eq!(
+            decoded.changes,
+            [TocChange::PutDirectory { path: entry_path }]
+        );
+        assert_eq!(decoded.entry_metadata, [entry]);
+    }
+
+    #[test]
     fn rejects_duplicate_entry_metadata_paths() {
         let entry = EntryMetadata {
             path: path("file"),
             platform: "unix".to_owned(),
             owner: Some(1),
+            owner_name: None,
             group: Some(1),
+            group_name: None,
             permissions: Some(0o600),
             modified_unix_millis: None,
             created_unix_millis: None,

@@ -681,7 +681,9 @@ pub fn finalize_entry_metadata(
     }
     entries.retain(|entry| {
         entry.owner.is_some()
+            || entry.owner_name.is_some()
             || entry.group.is_some()
+            || entry.group_name.is_some()
             || entry.permissions.is_some()
             || entry.modified_unix_millis.is_some()
             || entry.created_unix_millis.is_some()
@@ -720,7 +722,9 @@ pub fn entry_date_metadata(
         path: path.clone(),
         platform: platform_identifier().to_owned(),
         owner: None,
+        owner_name: None,
         group: None,
+        group_name: None,
         permissions: None,
         modified_unix_millis,
         created_unix_millis,
@@ -739,7 +743,9 @@ pub fn capture_entry_metadata(
         path: path.clone(),
         platform: platform_identifier().to_owned(),
         owner: save_metadata.then(|| metadata.uid()),
+        owner_name: None,
         group: save_metadata.then(|| metadata.gid()),
+        group_name: None,
         permissions: save_metadata.then(|| metadata.mode() & 0o7777),
         modified_unix_millis: modified_unix_millis(metadata),
         created_unix_millis: created_unix_millis(metadata),
@@ -757,7 +763,9 @@ pub fn capture_entry_metadata(
         path: path.clone(),
         platform: platform_identifier().to_owned(),
         owner: None,
+        owner_name: None,
         group: None,
+        group_name: None,
         permissions: save_metadata.then(|| u32::from(metadata.permissions().readonly())),
         modified_unix_millis: modified_unix_millis(metadata),
         created_unix_millis: created_unix_millis(metadata),

@@ -40,6 +40,10 @@ public struct ArchiveEntry: Sendable, Hashable {
     /// Archive-relative path using `/` separators.
     public let path: String
     public let kind: Kind
+    /// Saved owner name, available when the listing requested entry details.
+    public let ownerName: String?
+    /// Saved group name, available when the listing requested entry details.
+    public let groupName: String?
 
     /// The file size, or `nil` for entries that are not regular files.
     public var size: UInt64? {
@@ -52,6 +56,8 @@ public struct ArchiveEntry: Sendable, Hashable {
 
     init(json: JSONReader) throws {
         path = try json["path"].string()
+        ownerName = try json["details"]["owner_name"].optionalString()
+        groupName = try json["details"]["group_name"].optionalString()
         switch try json["type"].string() {
         case "file":
             kind = .file(

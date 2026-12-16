@@ -226,10 +226,16 @@ public struct ZARArchive: Sendable, Hashable, CustomStringConvertible {
 
     /// Lists the entries of the selected state. Commits whose encrypted
     /// headers cannot be unlocked are skipped, so the result can be partial.
-    public func list(_ selection: CommitSelection = .all, passwords: PasswordSet = .none) throws -> [ArchiveEntry] {
+    /// Set `includeDetails` to include saved metadata such as owner and group names.
+    public func list(
+        _ selection: CommitSelection = .all,
+        passwords: PasswordSet = .none,
+        includeDetails: Bool = false
+    ) throws -> [ArchiveEntry] {
         var request = request()
         selection.apply(to: &request)
         passwords.apply(to: &request)
+        request.set("details", includeDetails)
         return try ZARLibrary.execute("list_archive", request).array().map(ArchiveEntry.init(json:))
     }
 

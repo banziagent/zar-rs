@@ -7639,6 +7639,9 @@ fn details_time_columns_and_values_follow_type() {
         compressed_size: Some(50),
         compression_ratio: Some(0.5),
         owner: Some(42),
+        owner_name: Some("alice".to_owned()),
+        group: Some(7),
+        group_name: Some("staff".to_owned()),
         permissions: Some(0o644),
         metadata_platform: Some("unix".to_owned()),
         modified_unix_millis: Some(0),
@@ -7664,7 +7667,7 @@ fn details_time_columns_and_values_follow_type() {
                 let mut values = vec!["50 B".to_owned(), "100 B".to_owned(), "50.0%".to_owned()];
                 if has_owner {
                     expected.push(("Owner", None));
-                    values.push("42".to_owned());
+                    values.push("alice:staff".to_owned());
                 }
                 if has_permissions {
                     expected.push(("Permissions", None));

@@ -104,7 +104,18 @@ References do not chain through another reference. After the TOC records, a
 one-byte marker indicates whether a version 9 block index follows (`0` absent,
 `1` present). Other marker values are invalid. Writers use version 10 only
 when a commit contains a cross-commit reference; older readers cannot read
-those commits. Readers continue to support versions 8 and 9.
+those commits.
+
+Logical-header version 11 adds TOC record type `8` for a Unix-domain socket
+filesystem entry, retains version 10's source-commit and optional-index
+markers, and appends optional owner-name and group-name strings to each entry
+metadata record after the access-time field. Each name uses a one-byte marker
+(`0` absent, `1` present); a present value is followed by a little-endian `u32`
+byte length and UTF-8 bytes. Versions 8 through 10 decode both names as absent.
+Readers should also accept legacy version-11 metadata records without the name
+fields. The names are descriptive metadata; extraction continues to use
+numeric IDs for ownership restoration. Readers supporting the current format
+accept logical-header versions 8 through 11.
 
 ## Data block frame
 

@@ -561,7 +561,9 @@ pub(crate) fn create_archive_from_streams(
                 "path",
                 "platform",
                 "owner",
+                "owner_name",
                 "group",
+                "group_name",
                 "permissions",
                 "modified_unix_millis",
                 "created_unix_millis",
@@ -579,6 +581,13 @@ pub(crate) fn create_archive_from_streams(
                 "accessed_unix_millis",
             ],
         )?;
+        let optional_string = |key: &str| -> PyResult<Option<String>> {
+            match entry.get_item(key)? {
+                None => Ok(None),
+                Some(value) if value.is_none() => Ok(None),
+                Some(value) => value.extract().map(Some),
+            }
+        };
         metadata.push(EntryMetadata {
             path: path(&entry)?,
             platform: required(&entry, "platform")?,
@@ -587,11 +596,13 @@ pub(crate) fn create_archive_from_streams(
                 .map(|v| v.extract())
                 .transpose()?
                 .flatten(),
+            owner_name: optional_string("owner_name")?,
             group: entry
                 .get_item("group")?
                 .map(|v| v.extract())
                 .transpose()?
                 .flatten(),
+            group_name: optional_string("group_name")?,
             permissions: entry
                 .get_item("permissions")?
                 .map(|v| v.extract())

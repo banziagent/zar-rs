@@ -859,8 +859,8 @@ pub fn summarize_commit_header_only(
     stats.header_changes = summarize_header_changes(header);
     for entry in &header.entry_metadata {
         let counts = &mut stats.entry_metadata;
-        counts.owner += u64::from(entry.owner.is_some());
-        counts.group += u64::from(entry.group.is_some());
+        counts.owner += u64::from(entry.owner.is_some() || entry.owner_name.is_some());
+        counts.group += u64::from(entry.group.is_some() || entry.group_name.is_some());
         counts.permissions += u64::from(entry.permissions.is_some());
         counts.modification_times += u64::from(entry.modified_unix_millis.is_some());
         counts.creation_times += u64::from(entry.created_unix_millis.is_some());

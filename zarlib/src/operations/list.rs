@@ -14,7 +14,9 @@ pub struct ArchiveEntryDetails {
     /// Compressed-to-uncompressed ratio, before rounding the estimated byte count.
     pub compression_ratio: Option<f64>,
     pub owner: Option<u32>,
+    pub owner_name: Option<String>,
     pub group: Option<u32>,
+    pub group_name: Option<String>,
     pub permissions: Option<u32>,
     pub metadata_platform: Option<String>,
     pub modified_unix_millis: Option<i64>,
@@ -351,7 +353,9 @@ fn entry_details(
         compressed_size,
         compression_ratio,
         owner: entry_metadata.and_then(|entry| entry.owner),
+        owner_name: entry_metadata.and_then(|entry| entry.owner_name.clone()),
         group: entry_metadata.and_then(|entry| entry.group),
+        group_name: entry_metadata.and_then(|entry| entry.group_name.clone()),
         permissions: entry_metadata.and_then(|entry| entry.permissions),
         metadata_platform: entry_metadata.map(|entry| entry.platform.clone()),
         modified_unix_millis: entry_metadata.and_then(|entry| entry.modified_unix_millis),
@@ -565,7 +569,9 @@ mod tests {
             path: file_path.clone(),
             platform: "unix".into(),
             owner: Some(10),
+            owner_name: Some("owner".into()),
             group: Some(20),
+            group_name: Some("group".into()),
             permissions: Some(0o644),
             modified_unix_millis: Some(30),
             created_unix_millis: Some(40),
@@ -581,7 +587,9 @@ mod tests {
         assert_eq!(file.compressed_size, Some(65));
         assert_eq!(file.compression_ratio, Some(0.65));
         assert_eq!(file.owner, Some(10));
+        assert_eq!(file.owner_name.as_deref(), Some("owner"));
         assert_eq!(file.group, Some(20));
+        assert_eq!(file.group_name.as_deref(), Some("group"));
         assert_eq!(file.permissions, Some(0o644));
         assert_eq!(file.metadata_platform.as_deref(), Some("unix"));
         assert_eq!(file.modified_unix_millis, Some(30));

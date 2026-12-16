@@ -2139,7 +2139,9 @@ mod tests {
             path: ArchivePath::new("original").unwrap(),
             platform: "unix".to_owned(),
             owner: Some(123),
+            owner_name: Some("source-user".to_owned()),
             group: Some(456),
+            group_name: Some("source-group".to_owned()),
             permissions: Some(0o640),
             modified_unix_millis: Some(789),
             created_unix_millis: None,
@@ -2160,7 +2162,9 @@ mod tests {
 
         assert_eq!(metadata.path, path);
         assert_eq!(metadata.owner, Some(123));
+        assert_eq!(metadata.owner_name.as_deref(), Some("source-user"));
         assert_eq!(metadata.group, Some(456));
+        assert_eq!(metadata.group_name.as_deref(), Some("source-group"));
         assert_eq!(metadata.permissions, Some(0o640));
         assert_eq!(metadata.modified_unix_millis, Some(789));
         assert_eq!(metadata.accessed_unix_millis, Some(321));

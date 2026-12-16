@@ -2767,7 +2767,9 @@ fn toc_dicts<'py>(
                 entry.set_item("compressed_size", detail.compressed_size)?;
                 entry.set_item("compression_ratio", detail.compression_ratio)?;
                 entry.set_item("owner", detail.owner)?;
+                entry.set_item("owner_name", detail.owner_name.as_deref())?;
                 entry.set_item("group", detail.group)?;
+                entry.set_item("group_name", detail.group_name.as_deref())?;
                 entry.set_item("permissions", detail.permissions)?;
                 entry.set_item("metadata_platform", &detail.metadata_platform)?;
                 entry.set_item("modified_unix_millis", detail.modified_unix_millis)?;

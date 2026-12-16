@@ -384,6 +384,11 @@ created_unix_millis        (presence u8; if 1, i64)
 accessed_unix_millis       (presence u8; if 1, i64)
 ```
 
+For logical-header version 11, each record appends `owner_name` and
+`group_name` after `accessed_unix_millis`. Each is encoded as a presence byte;
+when present, it is followed by a little-endian `u32` byte length and UTF-8
+bytes. These fields are absent from versions 8 through 10.
+
 `platform` MUST be 1–64 bytes. Timestamps are signed milliseconds since the
 Unix epoch. The path MUST identify exactly one entry created by a put record
 in the same commit. A path MUST appear at most once in the entry metadata
@@ -463,7 +468,16 @@ Readers conforming to this specification MUST support versions 8 through 11.
 | `8` | File records end after `offset_in_block`; no block index follows the TOC records. Block frame offsets must be found by scanning the data section. |
 | `9` | A block index is mandatory after the TOC records. |
 | `10` | Every file record includes the `source_commit_present` marker. After all TOC records, a one-byte block-index marker follows (`0` absent, `1` present); if present, the version-9 block index follows. |
-| `11` | Uses the version-10 file and block-index encodings and adds TOC record type `8` for a Unix-domain socket entry. |
+| `11` | Uses the version-10 file and block-index encodings, adds TOC record type `8` for a Unix-domain socket entry, and appends optional owner-name and group-name strings to each entry-metadata record. |
+
+In version 11, each optional name is encoded as a one-byte marker (`0` absent,
+`1` present). A present name is followed by a little-endian `u32` byte length
+and that many UTF-8 bytes. Other marker values are invalid. Versions 8 through
+10 do not contain these fields and MUST decode both names as absent. For
+compatibility with archives written before this version-11 extension, readers
+SHOULD also accept version-11 entry metadata records without the appended name
+fields. Names are descriptive metadata; ownership restoration continues to use
+the numeric owner and group IDs when available.
 
 For versions 9 and 10, a block index is encoded as:
 
@@ -492,11 +506,11 @@ In version 11, record type `8` represents a socket filesystem node, not a live
 socket connection. Writers MUST use version 11 when encoding this record.
 Readers MUST reject record type `8` in earlier logical-header versions.
 
-The current writer emits version 11 when a Unix-domain socket entry is present,
-version 10 when a file uses a cross-commit reference, version 9 when a block
-index is present, and version 8 otherwise. Version 8 is retained for legacy
-compatibility. Version 11 retains the source-commit marker and optional block
-index marker from version 10.
+The current writer emits version 11 when an owner or group name or a Unix-domain
+socket entry is present, version 10 when a file uses a cross-commit reference,
+version 9 when a block index is present, and version 8 otherwise. Version 8 is
+retained for legacy compatibility. Version 11 retains the source-commit marker
+and optional block-index marker from version 10.
 
 ## 7. Commit interpretation and data recovery
 

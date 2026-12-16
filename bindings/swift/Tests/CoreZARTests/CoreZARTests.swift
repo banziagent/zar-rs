@@ -71,6 +71,14 @@ final class CoreZARTests: XCTestCase {
         XCTAssertTrue(report.logicalStateReadable)
     }
 
+    func testListCanIncludeSavedEntryDetails() throws {
+        let archive = try makeArchive()
+        let entries = try archive.list(includeDetails: true)
+        XCTAssertEqual(entries.map(\.path).sorted(), ["data", "data/a.txt", "data/sub", "data/sub/b.txt"])
+        XCTAssertNil(entries.first { $0.path == "data/a.txt" }?.ownerName)
+        XCTAssertNil(entries.first { $0.path == "data/a.txt" }?.groupName)
+    }
+
     func testAddDiffRemoveJoinAndUndo() throws {
         let archive = try makeArchive()
         try write("data/a.txt", "alpha changed\n")

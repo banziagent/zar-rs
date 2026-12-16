@@ -9982,10 +9982,23 @@ fn format_accessed(details: Option<&ArchiveEntryDetails>) -> String {
 
 fn format_owner(details: Option<&ArchiveEntryDetails>) -> String {
     details
-        .and_then(|details| match (details.owner, details.group) {
-            (Some(owner), Some(group)) => Some(format!("{owner}:{group}")),
-            (Some(owner), None) => Some(owner.to_string()),
-            _ => None,
+        .and_then(|details| {
+            let owner = details
+                .owner_name
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| details.owner.map(|id| id.to_string()));
+            let group = details
+                .group_name
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| details.group.map(|id| id.to_string()));
+            match (owner, group) {
+                (Some(owner), Some(group)) => Some(format!("{owner}:{group}")),
+                (Some(owner), None) => Some(owner),
+                (None, Some(group)) => Some(group),
+                (None, None) => None,
+            }
         })
         .unwrap_or_else(|| "—".to_owned())
 }
