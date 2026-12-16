@@ -1142,6 +1142,50 @@ fn context_created_archive_shows_files_only_on_its_first_tab() {
 }
 
 #[test]
+fn new_archive_masks_a_distinct_password_for_each_zip_or_7z_input() {
+    let mut app = ZargApp {
+        operation: form(OperationKind::NewArchive, ""),
+        ..Default::default()
+    };
+    let zip = PathBuf::from("/tmp/source.zip");
+    let seven_zip = PathBuf::from("/tmp/secret.7z");
+    app.operation.input_paths = vec![zip.clone(), seven_zip.clone()];
+    app.operation
+        .input_archive_passwords
+        .insert(zip, "zip-secret".to_owned());
+    app.operation
+        .input_archive_passwords
+        .insert(seven_zip, "7z-secret".to_owned());
+
+    let context = egui::Context::default();
+    let output = context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 500.0),
+            )),
+            ..Default::default()
+        },
+        |ui| app.render_new_archive_tab_contents(ui),
+    );
+    let mut texts = Vec::new();
+    for shape in &output.shapes {
+        collect_text(&shape.shape, &mut texts);
+    }
+    output.drop_without_applying_deltas();
+
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Encrypted ZIP / 7z source passwords")
+    );
+    assert!(texts.iter().any(|text| text == "source.zip"));
+    assert!(texts.iter().any(|text| text == "secret.7z"));
+    assert!(!texts.iter().any(|text| text.contains("zip-secret")));
+    assert!(!texts.iter().any(|text| text.contains("7z-secret")));
+}
+
+#[test]
 fn new_archive_metadata_limits_paste_and_validates_name() {
     let context = egui::Context::default();
     let mut app = ZargApp {

@@ -39,7 +39,9 @@ The public application API sits in `zarlib::operations`:
 
 ### 4. Input Format Importers
 `zarlib` automatically inspects and imports external formats as native ZAR archives:
-- ZIP (`zip`), 7z (`sevenz-rust2`), RAR (`rars`), ISO 9660 (`libmkiso`), and TAR /
+- ZIP (`zip`) and 7z (`sevenz-rust2`) imports support encrypted inputs, symbolic links,
+  and Windows reparse points; source passwords are supplied per input path. RAR (`rars`),
+  ISO 9660 (`libmkiso`), and TAR /
   TAR.GZ / TGZ / TAR.BZ2 / TBZ2 / TAR.XZ / TXZ / TAR.ZST / TZST, plus standalone
   GZ / BZ2 / XZ / ZST files (`tar`, `flate2`, `bzip2`, `lzma-rust2`, `zstd`).
 

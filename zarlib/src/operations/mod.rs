@@ -32,7 +32,7 @@ mod worker_priority;
 mod coverage_tests;
 
 pub use add::*;
-pub use archive_input::is_supported_import_archive;
+pub use archive_input::{InputArchivePasswords, is_supported_import_archive};
 pub use check::*;
 pub use commit_details::{
     COMMIT_DESCRIPTION_MAX_CHARS, COMMIT_DESCRIPTION_MAX_LINE_CHARS, COMMIT_DESCRIPTION_MAX_LINES,

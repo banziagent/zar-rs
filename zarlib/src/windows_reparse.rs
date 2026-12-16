@@ -107,6 +107,60 @@ pub(crate) fn validate(tag: u32, data: &[u8]) -> Result<(), &'static str> {
     link_targets(tag, data).map(|_| ())
 }
 
+pub(crate) fn payload_from_target(tag: u32, target: &str) -> Result<Vec<u8>, &'static str> {
+    if target.is_empty() || target.contains('\0') {
+        return Err("empty or NUL-containing Windows reparse target");
+    }
+    let relative = !target.starts_with(['\\', '/'])
+        && !(target.as_bytes().get(1) == Some(&b':')
+            && target
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic));
+    if tag == MOUNT_POINT_TAG && relative {
+        return Err("Windows mount-point targets must be absolute");
+    }
+    let substitute = if target.starts_with(r"\\") {
+        format!(r"\??\UNC\{}", target.trim_start_matches('\\'))
+    } else if target.as_bytes().get(1) == Some(&b':') {
+        format!(r"\??\{target}")
+    } else {
+        target.to_owned()
+    };
+    let substitute = substitute.encode_utf16().collect::<Vec<_>>();
+    let print = target.encode_utf16().collect::<Vec<_>>();
+    let substitute_length = substitute
+        .len()
+        .checked_mul(2)
+        .and_then(|length| u16::try_from(length).ok())
+        .ok_or("Windows reparse target is too long")?;
+    let print_length = print
+        .len()
+        .checked_mul(2)
+        .and_then(|length| u16::try_from(length).ok())
+        .ok_or("Windows reparse target is too long")?;
+    let path_buffer_offset = match tag {
+        SYMLINK_TAG => 12,
+        MOUNT_POINT_TAG => 8,
+        _ => return Err("unsupported Windows reparse tag"),
+    };
+    let mut data = vec![0_u8; path_buffer_offset];
+    data[2..4].copy_from_slice(&substitute_length.to_le_bytes());
+    data[4..6].copy_from_slice(&substitute_length.to_le_bytes());
+    data[6..8].copy_from_slice(&print_length.to_le_bytes());
+    if tag == SYMLINK_TAG {
+        data[8..12].copy_from_slice(&(u32::from(relative)).to_le_bytes());
+    }
+    data.extend(
+        substitute
+            .into_iter()
+            .chain(print)
+            .flat_map(u16::to_le_bytes),
+    );
+    validate(tag, &data)?;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +199,17 @@ mod tests {
         let junction = payload(MOUNT_POINT_TAG, r"\??\C:\target", r"C:\target");
         assert_eq!(
             link_targets(MOUNT_POINT_TAG, &junction).unwrap(),
+            [r"\\?\C:\target", r"C:\target"]
+        );
+
+        let imported = payload_from_target(SYMLINK_TAG, r"..\target.txt").unwrap();
+        assert_eq!(
+            link_targets(SYMLINK_TAG, &imported).unwrap(),
+            [r"..\target.txt"]
+        );
+        let imported_junction = payload_from_target(MOUNT_POINT_TAG, r"C:\target").unwrap();
+        assert_eq!(
+            link_targets(MOUNT_POINT_TAG, &imported_junction).unwrap(),
             [r"\\?\C:\target", r"C:\target"]
         );
     }

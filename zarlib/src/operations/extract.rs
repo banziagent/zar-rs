@@ -1,6 +1,6 @@
 use super::archive_input::{
-    ImportArchiveKind, extract_7z, extract_compressed_file, extract_iso, extract_rar, extract_tar,
-    extract_tar_gzip, extract_zip_parallel, import_archive_kind,
+    ImportArchiveKind, extract_7z_with_password, extract_compressed_file, extract_iso, extract_rar,
+    extract_tar, extract_tar_gzip, extract_zip_parallel_with_password, import_archive_kind,
 };
 use super::common::*;
 use super::filters::FilterSet;
@@ -1094,7 +1094,7 @@ fn extract_external_archive(
     archive: &Path,
     destination: &Path,
     options: ExtractionOptions<'_>,
-    _passwords: &PasswordSet,
+    passwords: &PasswordSet,
     callback: Option<&dyn Progress>,
     filters: &FilterSet,
     kind: ImportArchiveKind,
@@ -1125,13 +1125,24 @@ fn extract_external_archive(
     };
     let temporary_root = temporary.path().canonicalize()?;
     progress.set_message("Unpacking archive");
+    let mut special_entries = Vec::new();
     let tar_metadata = match kind {
         ImportArchiveKind::Zip => {
-            extract_zip_parallel(archive, &temporary_root, &progress)?;
+            special_entries = extract_zip_parallel_with_password(
+                archive,
+                &temporary_root,
+                &progress,
+                passwords.default_password(),
+            )?;
             None
         }
         ImportArchiveKind::SevenZip => {
-            extract_7z(archive, &temporary_root, &progress)?;
+            special_entries = extract_7z_with_password(
+                archive,
+                &temporary_root,
+                &progress,
+                passwords.default_password(),
+            )?;
             None
         }
         ImportArchiveKind::Rar => {
@@ -1207,6 +1218,7 @@ fn extract_external_archive(
 
     progress.check_cancelled()?;
     let mut entries = scan_tree(&temporary_root, "")?;
+    entries.extend(special_entries);
     if let Some(tar_metadata) = tar_metadata {
         tar_metadata.apply_to_tree_entries(&mut entries);
     }

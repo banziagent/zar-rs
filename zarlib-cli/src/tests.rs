@@ -625,6 +625,25 @@ fn clap_parser_accepts_cli_options_and_rejects_invalid_usage() {
             && block_size.as_deref() == Some("64K")
             && compression_level.as_deref() == Some("7")
     ));
+    let cli = Cli::try_parse_from([
+        "zarc",
+        "create",
+        "archive.zar",
+        "first.zip",
+        "second.7z",
+        "--import-password-for",
+        "first.zip",
+        "--import-password-for",
+        "second.7z",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Create {
+            ref import_password_for,
+            ..
+        } if import_password_for == &[PathBuf::from("first.zip"), PathBuf::from("second.7z")]
+    ));
 
     assert_eq!(
         Cli::try_parse_from(["zarc", "create", "archive.zar"])
@@ -1008,6 +1027,7 @@ fn convert_parser_accepts_filter_output_and_overwrite_options() {
             overwrite: true,
             ref block_size,
             ref compression_level,
+            ..
         } if inputs == &[PathBuf::from("downloads"), PathBuf::from("backup.zip")]
             && output_folder.as_ref() == Some(&PathBuf::from("converted"))
             && filter == "*.tar.gz"

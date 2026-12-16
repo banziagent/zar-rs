@@ -5,17 +5,14 @@ mod config;
 mod grep_shell;
 use args::{Cli, Command};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::path::PathBuf;
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(test)]
-use std::{
-    collections::HashMap,
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, fs::File, path::Path};
 use zarlib::operations::*;
 #[cfg(test)]
 use zarlib::*;
@@ -1166,8 +1163,55 @@ fn conversion_destination(
     Ok(output_folder.join(filename))
 }
 
+fn input_archive_passwords(
+    requested_paths: &[PathBuf],
+    input_paths: &[PathBuf],
+    canonicalize: bool,
+) -> Result<InputArchivePasswords, Box<dyn std::error::Error>> {
+    let mut passwords = InputArchivePasswords::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for requested in requested_paths {
+        let path = if canonicalize {
+            requested.canonicalize()?
+        } else {
+            requested.clone()
+        };
+        if !input_paths.contains(&path) {
+            return Err(format!(
+                "--import-password-for path is not a selected input archive: {}",
+                requested.display()
+            )
+            .into());
+        }
+        let is_zip_or_7z = path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("7z")
+        });
+        if !is_zip_or_7z {
+            return Err(format!(
+                "--import-password-for only applies to ZIP and 7z inputs: {}",
+                requested.display()
+            )
+            .into());
+        }
+        if !seen.insert(path.clone()) {
+            return Err(format!(
+                "import password was specified more than once for {}",
+                requested.display()
+            )
+            .into());
+        }
+        let password = prompt_password(&format!(
+            "Password for source archive {}: ",
+            requested.display()
+        ))?;
+        passwords.insert(path, password.as_bytes());
+    }
+    Ok(passwords)
+}
+
 fn convert_archive_inputs(
     input_paths: &[std::path::PathBuf],
+    import_password_for: &[std::path::PathBuf],
     output_folder: Option<&std::path::Path>,
     filter: &str,
     overwrite: bool,
@@ -1193,6 +1237,11 @@ fn convert_archive_inputs(
         );
         return Ok(1);
     }
+    let source_paths = sources
+        .iter()
+        .map(|(source, _)| source.clone())
+        .collect::<Vec<_>>();
+    let import_passwords = input_archive_passwords(import_password_for, &source_paths, true)?;
 
     let output_folder = match output_folder {
         Some(path) => {
@@ -1249,17 +1298,22 @@ fn convert_archive_inputs(
         let progress_callback =
             CliProgress::new_labelled(&format!("[{step}/{total}] {source_name}"));
         let paths = [source.clone()];
-        match create_archive_with_password_progress_and_special_files(
+        match create_archive_with_commit_details_and_input_passwords(
             archive,
             &paths,
             false,
             options,
             None,
             Some(&progress_callback as &dyn Progress),
-            CreateInputOptions {
-                overwrite_existing: overwrite,
-                ..CreateInputOptions::default()
+            CreateFilterOptions {
+                input: CreateInputOptions {
+                    overwrite_existing: overwrite,
+                    ..CreateInputOptions::default()
+                },
+                filters: &FilterSet::default(),
             },
+            CommitDetails::default(),
+            &import_passwords,
         ) {
             Ok(report) => {
                 converted += 1;
@@ -1341,6 +1395,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             no_progress,
             password: encrypt,
             password_stdin,
+            import_password_for,
             aead,
             encryption_scope,
             block_size,
@@ -1363,9 +1418,10 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     .then(|| prompt_password("Archive password: "))
                     .transpose()?
             };
+            let input_passwords = input_archive_passwords(&import_password_for, &paths, false)?;
             let aead = parse_content_aead(&aead)?;
             let encryption_scope = parse_encryption_scope(&encryption_scope)?;
-            let report = create_archive_with_commit_details(
+            let report = create_archive_with_commit_details_and_input_passwords(
                 &archive,
                 &paths,
                 strict,
@@ -1391,6 +1447,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     name: commit_name.as_deref(),
                     description: commit_description.as_deref(),
                 },
+                &input_passwords,
             )?;
             let has_warnings = !report.warnings.is_empty();
             for warning in report.warnings {
@@ -1432,6 +1489,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             commit_description,
             special_files,
             password: encrypt,
+            import_password_for,
             aead,
             encryption_scope,
             password_for,
@@ -1483,7 +1541,8 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                 } else {
                     None
                 };
-            add_archive_with_commit_details(
+            let input_passwords = input_archive_passwords(&import_password_for, &paths, false)?;
+            add_archive_with_commit_details_and_input_passwords(
                 &archive,
                 &paths,
                 cli_encoding_options(block_size.as_deref(), compression_level.as_deref())?,
@@ -1505,6 +1564,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     name: commit_name.as_deref(),
                     description: commit_description.as_deref(),
                 },
+                &input_passwords,
             )?;
             let elapsed = start.elapsed();
             let total_bytes = progress_callback.total_bytes();
@@ -1527,6 +1587,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
         }
         Command::Convert {
             inputs,
+            import_password_for,
             output_folder,
             filter,
             overwrite,
@@ -1534,6 +1595,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             compression_level,
         } => convert_archive_inputs(
             &inputs,
+            &import_password_for,
             output_folder.as_deref(),
             &filter,
             overwrite,

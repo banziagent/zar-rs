@@ -1528,6 +1528,9 @@ impl ZargApp {
                 self.operation
                     .input_paths
                     .retain(|path| !self.operation.selected_input_paths.contains(path));
+                self.operation
+                    .input_archive_passwords
+                    .retain(|path, _| self.operation.input_paths.contains(path));
                 self.operation.selected_input_paths.clear();
                 self.operation.input_selection_anchor = None;
             }
@@ -1540,6 +1543,7 @@ impl ZargApp {
             );
             if clear.clicked() {
                 self.operation.input_paths.clear();
+                self.operation.input_archive_passwords.clear();
                 self.operation.selected_input_paths.clear();
                 self.operation.input_selection_anchor = None;
             }
@@ -1564,6 +1568,7 @@ impl ZargApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         self.render_operation_input_items(ui, true);
+                        self.render_input_archive_passwords(ui);
                     })
                     .inner_rect
             })
@@ -1602,6 +1607,51 @@ impl ZargApp {
             });
         }
     }
+
+    fn render_input_archive_passwords(&mut self, ui: &mut egui::Ui) {
+        let paths = self
+            .operation
+            .input_paths
+            .iter()
+            .filter(|path| {
+                path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("7z")
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if paths.is_empty() {
+            return;
+        }
+
+        ui.separator();
+        ui.label("Encrypted ZIP / 7z source passwords");
+        ui.weak(
+            "Enter a password only for protected source archives. These passwords are separate from ZAR encryption.",
+        );
+        ui.checkbox(&mut self.operation.show_password, "Show passwords");
+        for path in paths {
+            let label = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into(),
+            );
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(
+                    egui::TextEdit::singleline(
+                        self.operation
+                            .input_archive_passwords
+                            .entry(path)
+                            .or_default(),
+                    )
+                    .password(!self.operation.show_password)
+                    .hint_text("Source password")
+                    .desired_width(ui.available_width()),
+                );
+            });
+        }
+    }
+
     fn render_new_archive_tabs(&mut self, ui: &mut egui::Ui) -> Vec<egui::Response> {
         let tabs = NewArchiveTab::tabs(self.operation.show_context_files_tab);
         ui.horizontal_wrapped(|ui| {
@@ -1644,6 +1694,7 @@ impl ZargApp {
                 {
                     self.render_operation_input_items(ui, true);
                 }
+                self.render_input_archive_passwords(ui);
                 self.render_compression_options(ui);
             }
             NewArchiveTab::Metadata => self.render_commit_metadata(ui),

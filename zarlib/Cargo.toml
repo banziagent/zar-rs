@@ -34,6 +34,7 @@ zstd = "0.14.3"
 tempfile = "3"
 tar = { version = "0.4", default-features = false }
 sevenz-rust2 = { version = "0.27", default-features = false, features = [
+    "aes256",
     "bzip2",
     "ppmd",
     "brotli",
@@ -43,7 +44,7 @@ sevenz-rust2 = { version = "0.27", default-features = false, features = [
 ] }
 rars = { version = "0.13.0", default-features = false }
 libmkiso = { version = "0.1.5", default-features = false }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate"] }
 
 [dev-dependencies]
 clap.workspace = true

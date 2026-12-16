@@ -1024,6 +1024,10 @@ impl PasswordSet {
         self.by_commit.insert(commit_id, Zeroizing::new(password));
     }
 
+    pub fn default_password(&self) -> Option<&[u8]> {
+        self.default.as_ref().map(|password| password.as_slice())
+    }
+
     pub fn password_for(&self, commit_id: &[u8; 4]) -> Option<&[u8]> {
         self.by_commit
             .get(commit_id)

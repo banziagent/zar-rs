@@ -5,11 +5,45 @@ use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use sevenz_rust2::{ArchiveReader, Password};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 use zip::ZipArchive;
+
+const MAX_IMPORTED_LINK_DATA: u64 = 16 * 1024;
+
+/// Passwords for encrypted ZIP and 7z source archives, keyed by their input paths.
+///
+/// The keys must match paths in the corresponding create or add operation's input list.
+/// ZIP passwords are passed as bytes; 7z passwords must contain valid UTF-8 text.
+#[derive(Default)]
+pub struct InputArchivePasswords {
+    entries: HashMap<PathBuf, Zeroizing<Vec<u8>>>,
+}
+
+impl InputArchivePasswords {
+    /// Associates a source archive path with its password.
+    pub fn insert(&mut self, path: impl Into<PathBuf>, password: impl AsRef<[u8]>) {
+        self.entries
+            .insert(path.into(), Zeroizing::new(password.as_ref().to_vec()));
+    }
+
+    fn get(&self, path: &Path) -> Option<&[u8]> {
+        self.entries.get(path).map(|password| password.as_slice())
+    }
+}
+
+impl fmt::Debug for InputArchivePasswords {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InputArchivePasswords")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
 
 pub(super) struct ScannedInputs {
     pub entries: Vec<TreeEntry>,
@@ -63,21 +97,46 @@ pub fn is_supported_import_archive(path: &Path) -> bool {
     import_archive_kind(path).is_some()
 }
 
+#[cfg(test)]
 pub(super) fn scan_input_paths(
     paths: &[PathBuf],
     cwd: &Path,
     temporary_parent: &Path,
     progress: Option<&dyn Progress>,
 ) -> Result<ScannedInputs, Box<dyn std::error::Error>> {
-    scan_input_paths_in_folder(paths, cwd, temporary_parent, progress, None)
+    scan_input_paths_with_passwords(
+        paths,
+        cwd,
+        temporary_parent,
+        progress,
+        &InputArchivePasswords::default(),
+    )
 }
 
-pub(super) fn scan_input_paths_in_folder(
+pub(super) fn scan_input_paths_with_passwords(
+    paths: &[PathBuf],
+    cwd: &Path,
+    temporary_parent: &Path,
+    progress: Option<&dyn Progress>,
+    input_passwords: &InputArchivePasswords,
+) -> Result<ScannedInputs, Box<dyn std::error::Error>> {
+    scan_input_paths_in_folder_with_passwords(
+        paths,
+        cwd,
+        temporary_parent,
+        progress,
+        None,
+        input_passwords,
+    )
+}
+
+pub(super) fn scan_input_paths_in_folder_with_passwords(
     paths: &[PathBuf],
     cwd: &Path,
     temporary_parent: &Path,
     progress: Option<&dyn Progress>,
     folder: Option<&ArchivePath>,
+    input_passwords: &InputArchivePasswords,
 ) -> Result<ScannedInputs, Box<dyn std::error::Error>> {
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
@@ -97,13 +156,25 @@ pub(super) fn scan_input_paths_in_folder(
                 .prefix(".zarlib-archive-import-")
                 .tempdir_in(temporary_parent)?;
             let temporary_root = temporary_dir.path().canonicalize()?;
+            let mut special_entries = Vec::new();
+            let input_password = input_passwords.get(input);
             let tar_metadata = match kind {
                 ImportArchiveKind::Zip => {
-                    extract_zip_parallel(&source, &temporary_root, &progress)?;
+                    special_entries = extract_zip_parallel_with_password(
+                        &source,
+                        &temporary_root,
+                        &progress,
+                        input_password,
+                    )?;
                     None
                 }
                 ImportArchiveKind::SevenZip => {
-                    extract_7z(&source, &temporary_root, &progress)?;
+                    special_entries = extract_7z_with_password(
+                        &source,
+                        &temporary_root,
+                        &progress,
+                        input_password,
+                    )?;
                     None
                 }
                 ImportArchiveKind::Rar => {
@@ -171,6 +242,7 @@ pub(super) fn scan_input_paths_in_folder(
                 .map(|()| None)?,
             };
             let mut scanned_entries = scan_tree(&temporary_root, "")?;
+            scanned_entries.extend(special_entries);
             if let Some(tar_metadata) = tar_metadata {
                 warnings.extend(tar_metadata.apply_to_tree_entries(&mut scanned_entries));
             }
@@ -500,89 +572,236 @@ pub(super) fn extract_compressed_file<R: Read>(
     Ok(())
 }
 
+fn imported_tree_entry(path: ArchivePath, kind: TreeEntryKind, size: u64) -> TreeEntry {
+    TreeEntry {
+        archive_path: path.as_str().to_owned(),
+        source_path: PathBuf::new(),
+        kind,
+        size,
+        modified_unix_millis: None,
+        created_unix_millis: None,
+        accessed_unix_millis: None,
+        archive_metadata: None,
+    }
+}
+
+fn decode_link_target(bytes: &[u8]) -> Result<String, io::Error> {
+    let target = match std::str::from_utf8(bytes) {
+        Ok(target) => target.to_owned(),
+        Err(_) if bytes.len() % 2 == 0 => {
+            let words = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&words)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        }
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    let target = target.trim_end_matches('\0');
+    if target.is_empty() || target.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty or NUL-containing imported link target",
+        ));
+    }
+    Ok(target.to_owned())
+}
+
+fn read_imported_link_data(
+    reader: &mut (impl Read + ?Sized),
+    expected_size: u64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if expected_size > MAX_IMPORTED_LINK_DATA {
+        return Err("imported link data exceeds the supported size limit".into());
+    }
+    let mut data = Vec::with_capacity(expected_size as usize);
+    reader
+        .take(MAX_IMPORTED_LINK_DATA + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 != expected_size {
+        return Err(format!(
+            "imported link contained {} bytes, expected {expected_size}",
+            data.len()
+        )
+        .into());
+    }
+    Ok(data)
+}
+
+fn imported_reparse_point(
+    path: ArchivePath,
+    payload: &[u8],
+    is_directory: bool,
+) -> Result<TreeEntry, Box<dyn std::error::Error>> {
+    let (tag, data) = if payload.len() >= 8 {
+        let tag = u32::from_le_bytes(payload[..4].try_into().expect("fixed slice"));
+        let data_length = u16::from_le_bytes(payload[4..6].try_into().expect("fixed slice"));
+        if payload.len() == 8 + data_length as usize {
+            let data = &payload[8..];
+            crate::windows_reparse::validate(tag, data)?;
+            (tag, data.to_vec())
+        } else {
+            let target = decode_link_target(payload)?;
+            let tag = if is_directory {
+                crate::windows_reparse::MOUNT_POINT_TAG
+            } else {
+                crate::windows_reparse::SYMLINK_TAG
+            };
+            (
+                tag,
+                crate::windows_reparse::payload_from_target(tag, &target)?,
+            )
+        }
+    } else {
+        let target = decode_link_target(payload)?;
+        let tag = if is_directory {
+            crate::windows_reparse::MOUNT_POINT_TAG
+        } else {
+            crate::windows_reparse::SYMLINK_TAG
+        };
+        (
+            tag,
+            crate::windows_reparse::payload_from_target(tag, &target)?,
+        )
+    };
+    let is_directory = tag == crate::windows_reparse::MOUNT_POINT_TAG || is_directory;
+    Ok(imported_tree_entry(
+        path,
+        TreeEntryKind::WindowsReparsePoint {
+            tag,
+            data,
+            is_directory,
+        },
+        payload.len() as u64,
+    ))
+}
+
+fn imported_symlink(
+    path: ArchivePath,
+    payload: &[u8],
+) -> Result<TreeEntry, Box<dyn std::error::Error>> {
+    let target = decode_link_target(payload)?;
+    Ok(imported_tree_entry(
+        path,
+        TreeEntryKind::Symlink { target },
+        payload.len() as u64,
+    ))
+}
+
+#[cfg(test)]
 pub(super) fn extract_zip(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    extract_zip_with_password(source, destination, progress, None, 1)
+}
+
+fn extract_zip_with_password(
+    source: &Path,
+    destination: &Path,
+    progress: &ProgressReporter<'_>,
+    password: Option<&[u8]>,
+    workers: usize,
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "wasi"))]
+    if workers > 1 {
+        return extract_zip_parallel_workers(source, destination, progress, password, workers);
+    }
     let mut archive = ZipArchive::new(File::open(source)?)?;
     let mut created_directories = HashSet::new();
+    let mut special_entries = Vec::new();
     for index in 0..archive.len() {
-        extract_zip_entry(
+        if let Some(entry) = extract_zip_entry(
             &mut archive,
             index,
             destination,
             progress,
             &mut created_directories,
-        )?;
+            password,
+        )? {
+            special_entries.push(entry);
+        }
     }
-    Ok(())
+    Ok(special_entries)
 }
 
-#[cfg(not(target_os = "wasi"))]
-pub(super) fn extract_zip_parallel(
+pub(super) fn extract_zip_parallel_with_password(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    extract_zip_with_workers(
+    password: Option<&[u8]>,
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    extract_zip_with_password(
         source,
         destination,
         progress,
+        password,
         super::compression_worker_count(super::CREATE_BLOCK_SIZE),
     )
 }
 
+#[cfg(test)]
 #[cfg(not(target_os = "wasi"))]
 fn extract_zip_with_workers(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
     workers: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    extract_zip_with_password(source, destination, progress, None, workers)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn extract_zip_parallel_workers(
+    source: &Path,
+    destination: &Path,
+    progress: &ProgressReporter<'_>,
+    password: Option<&[u8]>,
+    workers: usize,
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
     use rayon::prelude::*;
 
     progress.check_cancelled()?;
     let count = ZipArchive::new(File::open(source)?)?.len();
     let workers = workers.min(count);
     if workers <= 1 {
-        return extract_zip(source, destination, progress);
+        return extract_zip_with_password(source, destination, progress, password, 1);
     }
     let pool = super::worker_priority::worker_pool(
         workers,
         "zarlib-zip",
         super::worker_priority::worker_priority(),
     )?;
-    pool.install(|| {
-        (0..workers).into_par_iter().try_for_each(|worker| {
-            let result = || -> Result<(), Box<dyn std::error::Error>> {
-                progress.check_cancelled()?;
-                let mut archive = ZipArchive::new(File::open(source)?)?;
-                let mut created_directories = HashSet::new();
-                for index in (worker..count).step_by(workers) {
-                    extract_zip_entry(
-                        &mut archive,
-                        index,
-                        destination,
-                        progress,
-                        &mut created_directories,
-                    )?;
-                }
-                Ok(())
-            };
-            result().map_err(|error| error.to_string())
-        })
-    })
-    .map_err(Into::into)
-}
-
-#[cfg(target_os = "wasi")]
-pub(super) fn extract_zip_parallel(
-    source: &Path,
-    destination: &Path,
-    progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    extract_zip(source, destination, progress)
+    let results = pool.install(|| {
+        (0..workers)
+            .into_par_iter()
+            .map(|worker| {
+                let result = || -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+                    progress.check_cancelled()?;
+                    let mut archive = ZipArchive::new(File::open(source)?)?;
+                    let mut created_directories = HashSet::new();
+                    let mut special_entries = Vec::new();
+                    for index in (worker..count).step_by(workers) {
+                        if let Some(entry) = extract_zip_entry(
+                            &mut archive,
+                            index,
+                            destination,
+                            progress,
+                            &mut created_directories,
+                            password,
+                        )? {
+                            special_entries.push(entry);
+                        }
+                    }
+                    Ok(special_entries)
+                };
+                result().map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok(results.into_iter().flatten().collect())
 }
 
 fn ensure_cached_directory(
@@ -605,29 +824,49 @@ fn extract_zip_entry(
     destination: &Path,
     progress: &ProgressReporter<'_>,
     created_directories: &mut HashSet<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    password: Option<&[u8]>,
+) -> Result<Option<TreeEntry>, Box<dyn std::error::Error>> {
     progress.check_cancelled()?;
-    let mut entry = archive.by_index(index)?;
+    let encrypted = archive.by_index_data(index)?.encrypted();
+    let mut entry = if encrypted {
+        let password = password.ok_or("encrypted ZIP source requires an input password")?;
+        archive.by_index_decrypt(index, password)?
+    } else {
+        archive.by_index(index)?
+    };
     let entry_name = entry.name()?.into_owned();
-    let path = if entry.is_dir() {
+    let entry_size = entry.size();
+    let unix_mode = entry.unix_mode().unwrap_or_default();
+    let windows_attributes = entry.external_attributes() & 0xffff;
+    let is_symlink = unix_mode & 0o170000 == 0o120000;
+    let is_reparse_point = windows_attributes & 0x400 != 0;
+    let entry_is_directory = entry.is_dir();
+    let path = if entry_is_directory {
         entry_name.strip_suffix('/').unwrap_or(&entry_name)
     } else {
         &entry_name
     };
     let archive_path = ArchivePath::new(path.to_owned())
         .map_err(|error| format!("invalid ZIP entry path {entry_name:?}: {error}"))?;
-    let destination_path = destination.join(archive_path.as_str());
 
-    if entry
-        .unix_mode()
-        .is_some_and(|mode| mode & 0o170000 == 0o120000)
-    {
-        return Err(format!("ZIP symbolic links are not supported: {entry_name:?}").into());
+    if is_symlink || is_reparse_point {
+        let payload = read_imported_link_data(&mut entry, entry_size)?;
+        let special = if is_symlink {
+            imported_symlink(archive_path, &payload)?
+        } else {
+            imported_reparse_point(
+                archive_path,
+                &payload,
+                windows_attributes & 0x10 != 0 || entry_is_directory,
+            )?
+        };
+        return Ok(Some(special));
     }
 
-    if entry.is_dir() {
+    let destination_path = destination.join(archive_path.as_str());
+    if entry_is_directory {
         ensure_cached_directory(&destination_path, created_directories)?;
-        return Ok(());
+        return Ok(None);
     }
 
     let parent = destination_path
@@ -644,22 +883,42 @@ fn extract_zip_entry(
             )
         })?;
     let copied = copy_interruptibly(&mut entry, &mut output, progress)?;
-    if copied != entry.size() {
+    if copied != entry_size {
         return Err(format!(
             "ZIP entry {entry_name:?} contained {copied} bytes, expected {}",
-            entry.size()
+            entry_size
         )
         .into());
     }
-    Ok(())
+    Ok(None)
 }
 
+#[cfg(test)]
 pub(super) fn extract_7z(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut archive = ArchiveReader::new(File::open(source)?, Password::empty())?;
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    extract_7z_with_password(source, destination, progress, None)
+}
+
+pub(super) fn extract_7z_with_password(
+    source: &Path,
+    destination: &Path,
+    progress: &ProgressReporter<'_>,
+    password: Option<&[u8]>,
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    let password = password
+        .map(|password| {
+            std::str::from_utf8(password)
+                .map(Password::new)
+                .map_err(|error| format!("7z passwords must be valid UTF-8: {error}"))
+        })
+        .transpose()?
+        .unwrap_or_else(Password::empty);
+    let mut archive = ArchiveReader::new(File::open(source)?, password)
+        .map_err(|error| format!("cannot read 7z source {}: {error}", source.display()))?;
+    let mut special_entries = Vec::new();
     archive.for_each_entries(|entry, reader| {
         progress.check_cancelled()?;
         if entry.is_anti_item() {
@@ -670,17 +929,11 @@ pub(super) fn extract_7z(
             .into());
         }
 
-        if entry.has_windows_attributes
-            && (entry.windows_attributes() & 0x400 != 0
-                || entry.windows_attributes() & 0o170000 == 0o120000)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("7z symbolic links are not supported: {:?}", entry.name),
-            )
-            .into());
-        }
-
+        let windows_attributes = entry.windows_attributes();
+        let unix_mode = windows_attributes >> 16;
+        let is_symlink = entry.has_windows_attributes && unix_mode & 0o170000 == 0o120000;
+        let is_reparse_point =
+            entry.has_windows_attributes && windows_attributes & 0x400 != 0 && !is_symlink;
         let entry_name = &entry.name;
         let path = if entry.is_directory() {
             entry_name.strip_suffix('/').unwrap_or(entry_name)
@@ -693,6 +946,26 @@ pub(super) fn extract_7z(
                 format!("invalid 7z entry path {entry_name:?}: {error}"),
             )
         })?;
+        if is_symlink || is_reparse_point {
+            let payload = read_imported_link_data(reader, entry.size()).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            let special = if is_symlink {
+                imported_symlink(archive_path, &payload)
+            } else {
+                imported_reparse_point(
+                    archive_path,
+                    &payload,
+                    windows_attributes & 0x10 != 0 || entry.is_directory(),
+                )
+            }
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            special_entries.push(special);
+            return Ok(true);
+        }
+
         let destination_path = destination.join(archive_path.as_str());
 
         if entry.is_directory() {
@@ -721,7 +994,7 @@ pub(super) fn extract_7z(
         }
         Ok(true)
     })?;
-    Ok(())
+    Ok(special_entries)
 }
 
 pub(super) fn extract_tar<R: Read>(
@@ -1726,7 +1999,7 @@ mod import_tests {
     }
 
     #[test]
-    fn seven_zip_import_handles_directories_and_rejects_reparse_points() {
+    fn seven_zip_import_handles_directories_and_reparse_points() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("input.7z");
         let output = directory.path().join("output");
@@ -1750,12 +2023,15 @@ mod import_tests {
             .push_archive_entry(entry, Some(&b"target"[..]))
             .unwrap();
         writer.finish().unwrap();
-        let error = extract_7z(&source, &output, &ProgressReporter(None)).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("symbolic links are not supported")
-        );
+        let links = extract_7z(&source, &output, &ProgressReporter(None)).unwrap();
+        assert!(matches!(
+            &links[0].kind,
+            TreeEntryKind::WindowsReparsePoint {
+                tag: crate::windows_reparse::SYMLINK_TAG,
+                is_directory: false,
+                ..
+            }
+        ));
         assert!(!output.join("link").exists());
 
         let mut writer = sevenz_rust2::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
@@ -1770,7 +2046,7 @@ mod import_tests {
     }
 
     #[test]
-    fn zip_import_rejects_symbolic_links_and_duplicate_entries() {
+    fn zip_imports_symbolic_links_and_rejects_duplicate_entries() {
         use std::io::Write;
 
         let directory = tempfile::tempdir().unwrap();
@@ -1782,13 +2058,36 @@ mod import_tests {
             .add_symlink("link", "target", zip::write::SimpleFileOptions::default())
             .unwrap();
         writer.finish().unwrap();
-        let error = extract_zip(&source, &output, &ProgressReporter(None)).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("symbolic links are not supported")
-        );
+        let links = extract_zip(&source, &output, &ProgressReporter(None)).unwrap();
+        assert!(matches!(
+            &links[0].kind,
+            TreeEntryKind::Symlink { target } if target == "target"
+        ));
         assert!(!output.join("link").exists());
+
+        let mut writer = zip::ZipWriter::new(File::create(&source).unwrap());
+        writer
+            .start_file(
+                "junction",
+                zip::write::SimpleFileOptions::default().external_attributes(0x410),
+            )
+            .unwrap();
+        writer.write_all(br"C:\target").unwrap();
+        writer.finish().unwrap();
+        let imported = extract_zip(&source, &output, &ProgressReporter(None)).unwrap();
+        assert!(matches!(
+            &imported[0].kind,
+            TreeEntryKind::WindowsReparsePoint {
+                tag: crate::windows_reparse::MOUNT_POINT_TAG,
+                is_directory: true,
+                data,
+            } if crate::windows_reparse::link_targets(
+                crate::windows_reparse::MOUNT_POINT_TAG,
+                data
+            )
+            .unwrap()
+            .contains(&r"C:\target".to_owned())
+        ));
 
         let mut writer = zip::ZipWriter::new(File::create(&source).unwrap());
         writer
@@ -1802,6 +2101,83 @@ mod import_tests {
         assert_eq!(
             std::fs::read(output.join("file")).unwrap(),
             b"existing contents"
+        );
+    }
+
+    #[test]
+    fn imports_encrypted_zip_and_7z_with_per_input_passwords() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let zip_path = directory.path().join("secret.zip");
+        let mut zip_writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        zip_writer
+            .start_file(
+                "zip-secret.txt",
+                zip::write::SimpleFileOptions::default()
+                    .with_aes_encryption(zip::AesMode::Aes256, "zip-password"),
+            )
+            .unwrap();
+        zip_writer.write_all(b"zip contents").unwrap();
+        zip_writer.finish().unwrap();
+
+        let sevenz_path = directory.path().join("secret.7z");
+        let mut sevenz_writer =
+            sevenz_rust2::ArchiveWriter::new(File::create(&sevenz_path).unwrap()).unwrap();
+        sevenz_writer.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(
+                "7z-password",
+            ))
+            .into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+        sevenz_writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("7z-secret.txt"),
+                Some(&b"7z contents"[..]),
+            )
+            .unwrap();
+        sevenz_writer.finish().unwrap();
+
+        let inputs = [zip_path.clone(), sevenz_path.clone()];
+        let mut passwords = InputArchivePasswords::default();
+        passwords.insert(&zip_path, b"zip-password");
+        passwords.insert(&sevenz_path, b"7z-password");
+        let scanned = scan_input_paths_with_passwords(
+            &inputs,
+            directory.path(),
+            directory.path(),
+            None,
+            &passwords,
+        )
+        .unwrap();
+        let entries = scanned
+            .entries
+            .iter()
+            .map(|entry| (entry.archive_path.as_str(), entry))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            std::fs::read(&entries["zip-secret.txt"].source_path).unwrap(),
+            b"zip contents"
+        );
+        assert_eq!(
+            std::fs::read(&entries["7z-secret.txt"].source_path).unwrap(),
+            b"7z contents"
+        );
+
+        let wrong_passwords = InputArchivePasswords::default();
+        assert!(
+            scan_input_paths_with_passwords(
+                &inputs,
+                directory.path(),
+                directory.path(),
+                None,
+                &wrong_passwords,
+            )
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("password")
         );
     }
 
@@ -1888,12 +2264,11 @@ mod import_tests {
             .add_symlink("link", "target", zip::write::SimpleFileOptions::default())
             .unwrap();
         writer.finish().unwrap();
-        assert!(
-            extract_zip_with_workers(&source, &output, &ProgressReporter(None), 3)
-                .unwrap_err()
-                .to_string()
-                .contains("symbolic links are not supported")
-        );
+        let links = extract_zip_with_workers(&source, &output, &ProgressReporter(None), 3).unwrap();
+        assert!(matches!(
+            &links[0].kind,
+            TreeEntryKind::Symlink { target } if target == "target"
+        ));
         assert!(!output.join("link").exists());
     }
 

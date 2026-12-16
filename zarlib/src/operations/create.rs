@@ -181,11 +181,37 @@ pub fn create_archive_with_commit_details(
     archive: &str,
     paths: &[PathBuf],
     strict: bool,
+    options: EncodingOptions,
+    encryption: Option<(&[u8], ContentAead, EncryptionScope)>,
+    progress: Option<&dyn Progress>,
+    filter_options: CreateFilterOptions<'_>,
+    details: super::CommitDetails<'_>,
+) -> Result<CreateReport, Box<dyn std::error::Error>> {
+    create_archive_with_commit_details_and_input_passwords(
+        archive,
+        paths,
+        strict,
+        options,
+        encryption,
+        progress,
+        filter_options,
+        details,
+        &super::InputArchivePasswords::default(),
+    )
+}
+
+/// Creates an archive while supplying passwords for encrypted ZIP and 7z inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn create_archive_with_commit_details_and_input_passwords(
+    archive: &str,
+    paths: &[PathBuf],
+    strict: bool,
     mut options: EncodingOptions,
     encryption: Option<(&[u8], ContentAead, EncryptionScope)>,
     progress: Option<&dyn Progress>,
     filter_options: CreateFilterOptions<'_>,
     details: super::CommitDetails<'_>,
+    input_passwords: &super::InputArchivePasswords,
 ) -> Result<CreateReport, Box<dyn std::error::Error>> {
     let mut details_metadata = std::collections::HashMap::new();
     details.apply(&mut details_metadata)?;
@@ -299,7 +325,13 @@ pub fn create_archive_with_commit_details(
         encryption,
         historical_duplicates: None,
     };
-    let scanned_inputs = super::archive_input::scan_input_paths(paths, &cwd, parent, progress)?;
+    let scanned_inputs = super::archive_input::scan_input_paths_with_passwords(
+        paths,
+        &cwd,
+        parent,
+        progress,
+        input_passwords,
+    )?;
     if !scanned_inputs.warnings.is_empty() {
         scan_context.policy.warnings = true;
         scan_context

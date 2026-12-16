@@ -97,11 +97,12 @@ pub(crate) enum Command {
             blocks using Zstandard, and optionally encrypts block payloads and headers using AEAD \
             (AES-256-GCM or ChaCha20-Poly1305) with an Argon2id-derived key.\n\n\
             ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ input paths are imported using their internal entry paths (standalone GZ files use their basename without `.gz`), not stored as a single source archive. \
-            ISO imports support ISO 9660, Joliet, and Rock Ridge; ISO links and special entries are rejected. Encrypted ZIP/7z/RAR sources, ZIP/7z/RAR links, multi-volume RAR archives, and RAR special entries are not supported. TAR symbolic links are preserved where the host supports them; hard links are imported as regular files. TAR special entries are not supported.\n\n\
+            ISO imports support ISO 9660, Joliet, and Rock Ridge; ISO links and special entries are rejected. ZIP and 7z symbolic links and Windows reparse points are imported; protected ZIP/7z inputs can be unlocked with --import-password-for PATH. RAR links, multi-volume RAR archives, and RAR special entries are not supported. TAR symbolic links are preserved where the host supports them; hard links are imported as regular files. TAR special entries are not supported.\n\n\
             USAGE EXAMPLES:\n  \
               zarc create archive.zar docs/ src/ file.txt\n  \
               zarc create converted.zar downloaded.zip\n  \
               zarc create converted.zar downloaded.7z\n  \
+              zarc create --import-password-for downloaded.7z converted.zar downloaded.7z\n  \
               zarc create converted.zar downloaded.rar\n  \
               zarc create converted.zar disc.iso\n  \
               zarc create converted.zar downloaded.tar\n  \
@@ -195,6 +196,8 @@ pub(crate) enum Command {
             help = "Prompt for a default password without echoing input to encrypt the new archive"
         )]
         password: bool,
+        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z input; repeat for each protected input")]
+        import_password_for: Vec<PathBuf>,
         #[arg(
             long,
             conflicts_with = "password",
@@ -238,7 +241,7 @@ pub(crate) enum Command {
             supported archive files are selected. Output filenames use the source name with its \
             archive extension replaced by `.zar`. Without --output-folder, each output is placed \
             alongside its source file.\n\n\
-            The command reports the current source, step count, and byte progress while converting.\n\n\
+            Use --import-password-for PATH for each protected ZIP or 7z source. The command reports the current source, step count, and byte progress while converting.\n\n\
             USAGE EXAMPLES:\n  \
               zarc convert downloads/\n  \
               zarc convert downloads/ --filter '*.zip'\n  \
@@ -254,6 +257,8 @@ pub(crate) enum Command {
             help = "Archive files or folders containing source archives"
         )]
         inputs: Vec<PathBuf>,
+        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z source; repeat for each protected source")]
+        import_password_for: Vec<PathBuf>,
         #[arg(
             long = "output-folder",
             value_name = "FOLDER",
@@ -296,7 +301,7 @@ pub(crate) enum Command {
             repeatedly to unlock earlier commits that use different passwords. Existing files with matching \
             archive paths will be updated in the new commit's table of contents (TOC), while \
             untouched files from earlier commits remain preserved. ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ input paths are imported \
-            using their internal entry paths. ISO imports support ISO 9660, Joliet, and Rock Ridge; ISO links and special entries are rejected. Encrypted ZIP/7z/RAR sources, ZIP/7z/RAR links, multi-volume RAR archives, and RAR special entries are not supported. TAR symbolic links are preserved where the host supports them; hard links are imported as regular files. TAR special entries are not supported.\n\n\
+            using their internal entry paths. ISO imports support ISO 9660, Joliet, and Rock Ridge; ISO links and special entries are rejected. ZIP and 7z symbolic links and Windows reparse points are imported; protected ZIP/7z inputs can be unlocked with --import-password-for PATH. RAR links, multi-volume RAR archives, and RAR special entries are not supported. TAR symbolic links are preserved where the host supports them; hard links are imported as regular files. TAR special entries are not supported.\n\n\
             USAGE EXAMPLES:\n  \
               zarc add archive.zar newfile.txt extra_docs/\n  \
               zarc add archive.zar downloaded.zip\n  \
@@ -373,6 +378,8 @@ pub(crate) enum Command {
             help = "Prompt for the new commit encryption password"
         )]
         password: bool,
+        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z input; repeat for each protected input")]
+        import_password_for: Vec<PathBuf>,
         #[arg(
             long,
             value_name = "ALGORITHM",

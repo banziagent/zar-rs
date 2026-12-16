@@ -633,6 +633,7 @@ pub(super) struct OperationForm {
     archive: String,
     archive_backend: Option<(String, String)>,
     input_paths: Vec<PathBuf>,
+    input_archive_passwords: BTreeMap<PathBuf, String>,
     show_context_files_tab: bool,
     input_archive_folder: Option<ArchivePath>,
     selected_input_paths: BTreeSet<PathBuf>,
@@ -723,6 +724,16 @@ impl OperationForm {
             &lines(&self.exclude_folders),
             &self.filelists,
         )
+    }
+
+    fn archive_import_passwords(&self) -> operations::InputArchivePasswords {
+        let mut passwords = operations::InputArchivePasswords::default();
+        for (path, password) in &self.input_archive_passwords {
+            if self.input_paths.contains(path) && !password.is_empty() {
+                passwords.insert(path.clone(), password.as_bytes());
+            }
+        }
+        passwords
     }
 
     fn encoding(&self) -> Result<EncodingOptions, Box<dyn std::error::Error>> {
@@ -2220,6 +2231,7 @@ impl ZargApp {
                     let mut form = app
                         .new_operation_form(OperationKind::NewArchive, &archive.to_string_lossy());
                     form.input_paths = paths;
+                    form.input_archive_passwords.clear();
                     app.start_operation(form);
                 } else {
                     let archive = if action == ContextAction::Create {
@@ -2231,6 +2243,7 @@ impl ZargApp {
                     };
                     app.operation = app.new_operation_form(OperationKind::NewArchive, &archive);
                     app.operation.input_paths = paths;
+                    app.operation.input_archive_passwords.clear();
                     if action == ContextAction::Create {
                         app.operation.show_context_files_tab = true;
                         app.operation.new_archive_tab = dialogs::operation::NewArchiveTab::Files;
@@ -5614,6 +5627,7 @@ impl ZargApp {
                                 self.show_operation(OperationKind::AddToArchive);
                                 if self.operation.kind == Some(OperationKind::AddToArchive) {
                                     self.operation.input_paths = paths;
+                                    self.operation.input_archive_passwords.clear();
                                 }
                             }
                             if switch_after_save
@@ -9214,6 +9228,7 @@ fn build_job(
         OperationKind::NewArchive => {
             let options = form.encoding()?;
             let filters = form.filters()?;
+            let input_passwords = form.archive_import_passwords();
             let paths = form.input_paths;
             let commit_name = form.commit_name;
             let commit_description = form.commit_description;
@@ -9236,7 +9251,7 @@ fn build_job(
             ][form.encryption_scope.min(2)];
             Box::new(move || {
                 let encryption = password.as_deref().map(|password| (password, aead, scope));
-                operations::create_archive_with_commit_details(
+                operations::create_archive_with_commit_details_and_input_passwords(
                     &archive,
                     &paths,
                     strict,
@@ -9252,6 +9267,7 @@ fn build_job(
                         description: (!commit_description.is_empty())
                             .then_some(commit_description.as_str()),
                     },
+                    &input_passwords,
                 )
                 .map(|report| {
                     if report.warnings.is_empty() {
@@ -9270,6 +9286,7 @@ fn build_job(
             let options = form.encoding()?;
             let filters = form.filters()?;
             let passwords = form.unlock_passwords()?;
+            let input_passwords = form.archive_import_passwords();
             let paths = form.input_paths;
             let folder = form.input_archive_folder;
             let commit_name = form.commit_name;
@@ -9301,7 +9318,7 @@ fn build_job(
                         .then_some(commit_description.as_str()),
                 };
                 let result = if let Some(folder) = &folder {
-                    operations::add_archive_in_folder_with_commit_details(
+                    operations::add_archive_in_folder_with_commit_details_and_input_passwords(
                         &archive,
                         &paths,
                         folder,
@@ -9312,9 +9329,10 @@ fn build_job(
                         encryption,
                         &passwords,
                         details,
+                        &input_passwords,
                     )
                 } else {
-                    operations::add_archive_with_commit_details(
+                    operations::add_archive_with_commit_details_and_input_passwords(
                         &archive,
                         &paths,
                         options,
@@ -9324,6 +9342,7 @@ fn build_job(
                         encryption,
                         &passwords,
                         details,
+                        &input_passwords,
                     )
                 };
                 result

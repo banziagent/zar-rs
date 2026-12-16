@@ -1,3 +1,4 @@
+use super::archive_input::InputArchivePasswords;
 use super::common::*;
 use super::filters::FilterSet;
 use super::info::group_size_metadata;
@@ -443,6 +444,36 @@ pub fn add_archive_with_commit_details(
     )
 }
 
+/// Adds a commit while supplying passwords for encrypted ZIP and 7z inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn add_archive_with_commit_details_and_input_passwords(
+    archive: &str,
+    paths: &[PathBuf],
+    options: EncodingOptions,
+    progress: Option<&dyn Progress>,
+    input_options: AddInputOptions,
+    filters: &FilterSet,
+    encryption: Option<(&[u8], ContentAead, EncryptionScope)>,
+    passwords: &PasswordSet,
+    details: super::CommitDetails<'_>,
+    input_passwords: &InputArchivePasswords,
+) -> Result<(), Box<dyn std::error::Error>> {
+    add_with_base_and_input_passwords(
+        archive,
+        paths,
+        options,
+        progress,
+        input_options,
+        filters,
+        encryption,
+        passwords,
+        None,
+        None,
+        details,
+        input_passwords,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn add_archive_in_folder_with_encoding_progress_and_filters_and_encryption(
     archive: &str,
@@ -496,6 +527,37 @@ pub fn add_archive_in_folder_with_commit_details(
         None,
         Some(folder),
         details,
+    )
+}
+
+/// Adds a commit under a folder while supplying passwords for encrypted ZIP and 7z inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn add_archive_in_folder_with_commit_details_and_input_passwords(
+    archive: &str,
+    paths: &[PathBuf],
+    folder: &ArchivePath,
+    options: EncodingOptions,
+    progress: Option<&dyn Progress>,
+    input_options: AddInputOptions,
+    filters: &FilterSet,
+    encryption: Option<(&[u8], ContentAead, EncryptionScope)>,
+    passwords: &PasswordSet,
+    details: super::CommitDetails<'_>,
+    input_passwords: &InputArchivePasswords,
+) -> Result<(), Box<dyn std::error::Error>> {
+    add_with_base_and_input_passwords(
+        archive,
+        paths,
+        options,
+        progress,
+        input_options,
+        filters,
+        encryption,
+        passwords,
+        None,
+        Some(folder),
+        details,
+        input_passwords,
     )
 }
 
@@ -589,6 +651,36 @@ pub fn add_overlay_in_folder_with_encoding_progress_and_filters_and_encryption(
 fn add_with_base(
     archive: &str,
     paths: &[PathBuf],
+    options: EncodingOptions,
+    progress: Option<&dyn Progress>,
+    input_options: AddInputOptions,
+    filters: &FilterSet,
+    encryption: Option<(&[u8], ContentAead, EncryptionScope)>,
+    passwords: &PasswordSet,
+    base: Option<&str>,
+    folder: Option<&ArchivePath>,
+    details: super::CommitDetails<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    add_with_base_and_input_passwords(
+        archive,
+        paths,
+        options,
+        progress,
+        input_options,
+        filters,
+        encryption,
+        passwords,
+        base,
+        folder,
+        details,
+        &InputArchivePasswords::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_with_base_and_input_passwords(
+    archive: &str,
+    paths: &[PathBuf],
     mut options: EncodingOptions,
     progress: Option<&dyn Progress>,
     input_options: AddInputOptions,
@@ -598,6 +690,7 @@ fn add_with_base(
     base: Option<&str>,
     folder: Option<&ArchivePath>,
     details: super::CommitDetails<'_>,
+    input_passwords: &InputArchivePasswords,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut details_metadata = std::collections::HashMap::new();
     details.apply(&mut details_metadata)?;
@@ -687,8 +780,14 @@ fn add_with_base(
     let new_commit_password = encryption.map(|(password, _, _)| password);
     let mut block_index = Vec::new();
     ProgressReporter::new(progress).check_cancelled()?;
-    let scanned_inputs =
-        super::archive_input::scan_input_paths_in_folder(paths, &cwd, parent, progress, folder)?;
+    let scanned_inputs = super::archive_input::scan_input_paths_in_folder_with_passwords(
+        paths,
+        &cwd,
+        parent,
+        progress,
+        folder,
+        input_passwords,
+    )?;
     if !scanned_inputs.warnings.is_empty() {
         scan_policy.warnings = true;
         scan_policy
