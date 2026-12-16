@@ -423,6 +423,7 @@ Record types and additional fields are:
 | `7` | Put device | `u8` kind (`1` character, `2` block), `u32` major, `u32` minor |
 | `8` | Put Unix-domain socket | None |
 | `9` | Put hard link | Length-prefixed archive path of an existing regular-file target |
+| `10` | Put Windows reparse point | `u32` Windows reparse tag, `u8` directory marker (`0` or `1`), `u32` reparse-data length, and that many reparse-data bytes |
 
 A file entry is:
 
@@ -476,7 +477,7 @@ Readers conforming to this specification MUST support versions 8 through 11.
 | `8` | File records end after `offset_in_block`; no block index follows the TOC records. Block frame offsets must be found by scanning the data section. |
 | `9` | A block index is mandatory after the TOC records. |
 | `10` | Every file record includes the `source_commit_present` marker. After all TOC records, a one-byte block-index marker follows (`0` absent, `1` present); if present, the version-9 block index follows. |
-| `11` | Uses the version-10 file and block-index encodings, adds TOC record types `8` (Unix-domain socket) and `9` (hard link), and appends optional owner-name and group-name strings to each entry-metadata record. |
+| `11` | Uses the version-10 file and block-index encodings, adds TOC record types `8` (Unix-domain socket), `9` (hard link), and `10` (Windows reparse point), and appends optional owner-name and group-name strings to each entry-metadata record. |
 
 In version 11, each optional name is encoded as a one-byte marker (`0` absent,
 `1` present). A present name is followed by a little-endian `u32` byte length
@@ -519,11 +520,40 @@ path. It represents a regular-file hard link to a target that must already
 exist when the record is applied. Writers MUST use version 11 for this record;
 readers MUST reject it in earlier logical-header versions.
 
+In version 11, record type `10` stores a Windows reparse point. Its
+`reparse_data` is the payload of the Windows `REPARSE_DATA_BUFFER` after the
+common 8-byte tag/data-length/reserved prefix; it MUST NOT include that prefix.
+The only supported tags are `IO_REPARSE_TAG_SYMLINK` (`0xA000000C`) and
+`IO_REPARSE_TAG_MOUNT_POINT` (`0xA0000003`). For either tag, the payload MUST
+start with four little-endian `u16` values: substitute-name offset and length,
+then print-name offset and length. Offsets are relative to the beginning of
+the UTF-16LE path buffer that follows the fixed fields. A symbolic-link payload
+then has a little-endian `u32` flags field (`0` or `1`, where bit zero marks a
+relative link) before its path buffer; a mount-point payload has no flags
+field. The substitute name MUST be non-empty; the print name MAY be empty.
+Offsets and lengths MUST be even, and each name range MUST be contained in the
+path buffer. Decoded names MUST NOT be empty when used as targets or contain
+NUL. The complete payload MUST NOT exceed 16,376 bytes. Unknown tags,
+unsupported symbolic-link flags, malformed names, and invalid directory
+markers MUST be rejected. The directory marker MUST be `1` for mount points;
+for symbolic links it records the source filesystem's directory attribute.
+
+Writers MUST use version 11 for this record, and readers MUST reject it in
+earlier logical-header versions. An implementation that does not support
+Windows reparse points MUST reject record type `10`, not reinterpret it as a
+regular symlink or file. Reparse payload bytes are preserved as stored.
+
+When extracting links and reparse points, implementations SHOULD reject
+absolute targets and targets that escape the extraction root by default.
+They MAY provide an explicit unsafe opt-in, which permits restoring those
+targets as recorded. This extraction policy does not alter the stored record.
+
 The current writer emits version 11 when an owner or group name, Unix-domain
-socket entry, or hard-link entry is present, version 10 when a file uses a
-cross-commit reference, version 9 when a block index is present, and version 8
-otherwise. Version 8 is retained for legacy compatibility. Version 11 retains
-the source-commit marker and optional block-index marker from version 10.
+socket entry, hard-link entry, or Windows reparse-point entry is present,
+version 10 when a file uses a cross-commit reference, version 9 when a block
+index is present, and version 8 otherwise. Version 8 is retained for legacy
+compatibility. Version 11 retains the source-commit marker and optional
+block-index marker from version 10.
 
 ## 7. Commit interpretation and data recovery
 

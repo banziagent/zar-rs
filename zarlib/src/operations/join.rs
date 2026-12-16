@@ -914,6 +914,7 @@ fn join_archive_to_writer(
                 TocChange::PutFile { path, .. }
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
+                | TocChange::PutWindowsReparsePoint { path, .. }
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
                 | TocChange::PutHardLink { path, .. }
@@ -1046,6 +1047,21 @@ fn join_archive_to_writer(
                         },
                     );
                 }
+                TocChange::PutWindowsReparsePoint {
+                    path,
+                    tag,
+                    data,
+                    is_directory,
+                } => {
+                    joined_special.insert(
+                        path.clone(),
+                        TocEntry::WindowsReparsePoint {
+                            tag: *tag,
+                            data: data.clone(),
+                            is_directory: *is_directory,
+                        },
+                    );
+                }
                 TocChange::PutNamedPipe { path } => {
                     joined_special.insert(path.clone(), TocEntry::NamedPipe);
                 }
@@ -1084,6 +1100,7 @@ fn join_archive_to_writer(
             (TocEntry::Directory, Some(TocEntry::Directory))
             | (TocEntry::File(_), Some(TocEntry::File(_)))
             | (TocEntry::Symlink { .. }, Some(TocEntry::Symlink { .. }))
+            | (TocEntry::WindowsReparsePoint { .. }, Some(TocEntry::WindowsReparsePoint { .. }))
             | (TocEntry::NamedPipe, Some(TocEntry::NamedPipe))
             | (TocEntry::UnixSocket, Some(TocEntry::UnixSocket))
             | (TocEntry::Device { .. }, Some(TocEntry::Device { .. })) => {}
@@ -1093,6 +1110,7 @@ fn join_archive_to_writer(
             (
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
+                | TocEntry::WindowsReparsePoint { .. }
                 | TocEntry::NamedPipe
                 | TocEntry::UnixSocket
                 | TocEntry::Device { .. },
@@ -1122,6 +1140,16 @@ fn join_archive_to_writer(
                     TocEntry::Symlink { target } => changes.push(TocChange::PutSymlink {
                         path: path.clone(),
                         target: target.clone(),
+                    }),
+                    TocEntry::WindowsReparsePoint {
+                        tag,
+                        data,
+                        is_directory,
+                    } => changes.push(TocChange::PutWindowsReparsePoint {
+                        path: path.clone(),
+                        tag: *tag,
+                        data: data.clone(),
+                        is_directory: *is_directory,
                     }),
                     TocEntry::NamedPipe => {
                         changes.push(TocChange::PutNamedPipe { path: path.clone() })
@@ -1319,6 +1347,7 @@ fn join_archive_to_writer(
             TocChange::PutFile { path, .. }
             | TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
+            | TocChange::PutWindowsReparsePoint { path, .. }
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
             | TocChange::PutHardLink { path, .. }

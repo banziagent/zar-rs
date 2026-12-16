@@ -42,6 +42,12 @@ pub struct ExtractedBlock {
 pub enum ExtractedKind {
     File,
     Symlink(String),
+    WindowsReparsePoint {
+        tag: u32,
+        data: Vec<u8>,
+        is_directory: bool,
+        allow_external_targets: bool,
+    },
     NamedPipe,
     UnixSocket,
     Device {
@@ -67,6 +73,27 @@ impl ExtractedSource {
             blocks: Vec::new(),
             metadata,
             kind: ExtractedKind::Symlink(target),
+            hard_link_group: None,
+        }
+    }
+
+    pub fn windows_reparse_point(
+        tag: u32,
+        data: Vec<u8>,
+        is_directory: bool,
+        allow_external_targets: bool,
+        metadata: Option<EntryMetadata>,
+    ) -> Self {
+        Self {
+            entry: FileEntry::new(0, Vec::new()).expect("empty file metadata is valid"),
+            blocks: Vec::new(),
+            metadata,
+            kind: ExtractedKind::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+                allow_external_targets,
+            },
             hard_link_group: None,
         }
     }
@@ -437,6 +464,36 @@ fn validate_link_target(target: &str, destination: &Path, output_path: &Path) ->
     Ok(())
 }
 
+fn validate_windows_link_targets(
+    tag: u32,
+    data: &[u8],
+    destination: &Path,
+    output_path: &Path,
+    allow_external_targets: bool,
+) -> io::Result<()> {
+    let targets = crate::windows_reparse::link_targets(tag, data)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    for target in targets {
+        let windows_absolute = target.starts_with('\\')
+            || target.starts_with('/')
+            || target
+                .as_bytes()
+                .get(1)
+                .is_some_and(|&separator| separator == b':')
+                && target.as_bytes()[0].is_ascii_alphabetic();
+        if !allow_external_targets && windows_absolute {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute Windows reparse targets are not allowed",
+            ));
+        }
+        if !allow_external_targets {
+            validate_link_target(&target.replace('\\', "/"), destination, output_path)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct ExtractionOptions<'a> {
     pub dry_run: bool,
@@ -445,7 +502,10 @@ pub struct ExtractionOptions<'a> {
     pub existing_policy: ExistingPolicy,
     /// Restore recorded timestamps and supported platform-specific metadata.
     pub restore_metadata: bool,
+    /// Restore symbolic links and supported Windows reparse points.
     pub restore_symlinks: bool,
+    /// Permit absolute or extraction-root-escaping link targets.
+    pub allow_external_link_targets: bool,
     pub restore_devices: bool,
     /// Drops the first path component of every archive path.
     pub strip_top_level: bool,
@@ -466,6 +526,7 @@ pub fn extract_archive(
             existing_policy: ExistingPolicy::Error,
             restore_metadata: false,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },
@@ -965,6 +1026,7 @@ pub fn extract_archive_with_options(
             existing_policy,
             restore_metadata: false,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },
@@ -1199,6 +1261,28 @@ fn extract_external_archive(
                     target: link_target.clone(),
                 });
                 specials.push((target.clone(), ExtractedSource::symlink(link_target, None)));
+            }
+            TreeEntryKind::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } if options.restore_symlinks => {
+                toc_changes.push(crate::TocChange::PutWindowsReparsePoint {
+                    path: path.clone(),
+                    tag,
+                    data: data.clone(),
+                    is_directory,
+                });
+                specials.push((
+                    target.clone(),
+                    ExtractedSource::windows_reparse_point(
+                        tag,
+                        data,
+                        is_directory,
+                        options.allow_external_link_targets,
+                        None,
+                    ),
+                ));
             }
             TreeEntryKind::NamedPipe if options.restore_devices => {
                 toc_changes.push(crate::TocChange::PutNamedPipe { path: path.clone() });
@@ -1597,6 +1681,7 @@ fn extract_archive_impl(
         existing_policy,
         restore_metadata,
         restore_symlinks,
+        allow_external_link_targets: _,
         restore_devices,
         strip_top_level,
     } = options;
@@ -1760,6 +1845,24 @@ fn extract_archive_impl(
                         target,
                         ExtractedSource::symlink(
                             link_target.clone(),
+                            entry_metadata.get(path).cloned(),
+                        ),
+                    ));
+                }
+            }
+            TocEntry::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => {
+                if restore_symlinks {
+                    planned_files.push((
+                        target,
+                        ExtractedSource::windows_reparse_point(
+                            *tag,
+                            data.clone(),
+                            *is_directory,
+                            options.allow_external_link_targets,
                             entry_metadata.get(path).cloned(),
                         ),
                     ));
@@ -2072,10 +2175,13 @@ fn summarize_toc(
                 }
             }
             TocEntry::Symlink { .. } if restore_symlinks => summary.symlinks += 1,
+            TocEntry::WindowsReparsePoint { .. } if restore_symlinks => summary.symlinks += 1,
             TocEntry::NamedPipe => summary.named_pipes += 1,
             TocEntry::UnixSocket => summary.other_special += 1,
             TocEntry::Device { .. } if restore_devices => summary.devices += 1,
-            TocEntry::Symlink { .. } | TocEntry::Device { .. } => {}
+            TocEntry::Symlink { .. }
+            | TocEntry::WindowsReparsePoint { .. }
+            | TocEntry::Device { .. } => {}
         }
     }
     Ok(summary)
@@ -2648,6 +2754,7 @@ pub fn apply_selected_view_to_archive_from_reader_with_limits(
                 TocChange::PutFile { path, .. }
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
+                | TocChange::PutWindowsReparsePoint { path, .. }
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
@@ -3862,6 +3969,7 @@ fn load_extraction_state_from_reader(
                 TocChange::PutFile { path, .. }
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
+                | TocChange::PutWindowsReparsePoint { path, .. }
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
                 | TocChange::PutDevice { path, .. }
@@ -3958,6 +4066,23 @@ fn load_extraction_state_from_reader(
                         path.clone(),
                         ExtractedSource::symlink(
                             target.clone(),
+                            archived_metadata.get(path).cloned(),
+                        ),
+                    );
+                }
+                TocChange::PutWindowsReparsePoint {
+                    path,
+                    tag,
+                    data,
+                    is_directory,
+                } => {
+                    archived_special_entries.insert(
+                        path.clone(),
+                        ExtractedSource::windows_reparse_point(
+                            *tag,
+                            data.clone(),
+                            *is_directory,
+                            false,
                             archived_metadata.get(path).cloned(),
                         ),
                     );
@@ -4634,6 +4759,9 @@ fn create_special_entry(
                 return Err(io::Error::last_os_error().into());
             }
         }
+        ExtractedKind::WindowsReparsePoint { .. } => {
+            return Err("Windows reparse-point extraction is unsupported on this platform".into());
+        }
         ExtractedKind::NamedPipe => {
             #[cfg(not(target_os = "android"))]
             let result = unsafe { libc::mkfifoat(parent.as_raw_fd(), name.as_ptr(), 0o666) };
@@ -4673,7 +4801,73 @@ fn create_special_entry(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn create_special_entry(
+    _destination: &Path,
+    target: &Path,
+    kind: &ExtractedKind,
+    policy: ExistingPolicy,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    match kind {
+        ExtractedKind::WindowsReparsePoint {
+            tag,
+            data,
+            is_directory,
+            ..
+        } => {
+            let link_target = crate::windows_reparse::link_targets(*tag, data)?
+                .into_iter()
+                .next()
+                .ok_or("Windows reparse point has no target")?;
+            match std::fs::symlink_metadata(target) {
+                Ok(_) if matches!(policy, ExistingPolicy::Error | ExistingPolicy::Skip) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "reparse-point output already exists",
+                    )
+                    .into());
+                }
+                Ok(_) => {
+                    if *is_directory {
+                        std::fs::remove_dir(target)?;
+                    } else {
+                        std::fs::remove_file(target)?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match *tag {
+                crate::windows_reparse::SYMLINK_TAG => {
+                    if *is_directory {
+                        symlink_dir(link_target, target)?;
+                    } else {
+                        symlink_file(link_target, target)?;
+                    }
+                }
+                crate::windows_reparse::MOUNT_POINT_TAG => {
+                    crate::windows_reparse::create_mount_point(target, data)?;
+                }
+                _ => return Err("unsupported Windows reparse tag".into()),
+            }
+            Ok(())
+        }
+        ExtractedKind::Symlink(_) => {
+            Err("symbolic-link extraction requires a Windows reparse-point record".into())
+        }
+        ExtractedKind::NamedPipe | ExtractedKind::UnixSocket | ExtractedKind::Device { .. } => {
+            Err("special-file extraction is unsupported on this platform".into())
+        }
+        ExtractedKind::File => unreachable!(),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn create_special_entry(
     _destination: &Path,
     _target: &Path,
@@ -4681,6 +4875,9 @@ fn create_special_entry(
     _policy: ExistingPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match kind {
+        ExtractedKind::WindowsReparsePoint { .. } => {
+            Err("Windows reparse-point extraction is unsupported on this platform".into())
+        }
         ExtractedKind::Symlink(_) => {
             Err("symbolic-link extraction is unsupported on this platform".into())
         }
@@ -4705,6 +4902,14 @@ fn validate_special_target(
     match kind {
         ExtractedKind::Symlink(link_target) => {
             validate_link_target(link_target, destination, target)?
+        }
+        ExtractedKind::WindowsReparsePoint {
+            tag,
+            data,
+            allow_external_targets,
+            ..
+        } => {
+            validate_windows_link_targets(*tag, data, destination, target, *allow_external_targets)?
         }
         ExtractedKind::File
         | ExtractedKind::NamedPipe
@@ -4906,6 +5111,9 @@ fn validate_destination_paths(
             let compatible = match source.kind {
                 ExtractedKind::File => file_type.is_file(),
                 ExtractedKind::Symlink(_) => file_type.is_symlink(),
+                ExtractedKind::WindowsReparsePoint { is_directory, .. } => {
+                    file_type.is_symlink() || (is_directory && file_type.is_dir())
+                }
                 ExtractedKind::NamedPipe => {
                     #[cfg(unix)]
                     {
@@ -5314,6 +5522,7 @@ mod tests {
             existing_policy: ExistingPolicy::Error,
             restore_metadata: false,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         };
@@ -5428,6 +5637,49 @@ mod tests {
             ExtractedSource::device(DeviceKind::Character, 1, 2, None),
         ] {
             validate_special_target(&target, &destination, &source.kind).unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_reparse_targets_require_explicit_external_target_opt_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination");
+        let target_path = destination.join("link");
+        let encode_target = |target: &str| {
+            let words = target.encode_utf16().collect::<Vec<_>>();
+            let length = (words.len() * 2) as u16;
+            let mut data = Vec::new();
+            data.extend_from_slice(&0_u16.to_le_bytes());
+            data.extend_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&1_u32.to_le_bytes());
+            for word in words.iter().copied().chain(words.iter().copied()) {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            data
+        };
+        for unsafe_target in [r"..\..\escape", r"\??\C:\outside"] {
+            let data = encode_target(unsafe_target);
+            let source = ExtractedSource::windows_reparse_point(
+                crate::windows_reparse::SYMLINK_TAG,
+                data.clone(),
+                false,
+                false,
+                None,
+            );
+            assert!(
+                validate_special_target(&target_path, &destination, &source.kind).is_err(),
+                "expected {unsafe_target} to be rejected by default"
+            );
+            let allowed = ExtractedSource::windows_reparse_point(
+                crate::windows_reparse::SYMLINK_TAG,
+                data,
+                false,
+                true,
+                None,
+            );
+            validate_special_target(&target_path, &destination, &allowed.kind).unwrap();
         }
     }
 
@@ -5779,6 +6031,7 @@ mod tests {
                     existing_policy: ExistingPolicy::Error,
                     restore_metadata: false,
                     restore_symlinks: false,
+                    allow_external_link_targets: false,
                     restore_devices: false,
                     strip_top_level: false,
                 };
@@ -5939,6 +6192,7 @@ mod tests {
                 existing_policy: ExistingPolicy::Error,
                 restore_metadata: false,
                 restore_symlinks: false,
+                allow_external_link_targets: false,
                 restore_devices: false,
                 strip_top_level: false,
             },

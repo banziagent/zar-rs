@@ -192,6 +192,7 @@ fn list_diagnostics_selected(
                         }
                         TocChange::PutDirectory { path }
                         | TocChange::PutSymlink { path, .. }
+                        | TocChange::PutWindowsReparsePoint { path, .. }
                         | TocChange::PutNamedPipe { path }
                         | TocChange::PutUnixSocket { path }
                         | TocChange::PutDevice { path, .. }
@@ -911,6 +912,9 @@ fn format_extraction_plan(plan: &ExtractionPlan) -> Vec<String> {
             zarlib::TocEntry::Directory => lines.push(format!("  {path}/")),
             zarlib::TocEntry::File(file) => lines.push(format!("  {path}\t{} bytes", file.size)),
             zarlib::TocEntry::Symlink { target } => lines.push(format!("  {path} -> {target}")),
+            zarlib::TocEntry::WindowsReparsePoint { tag, .. } => {
+                lines.push(format!("  {path} [Windows reparse point {tag:#010x}]"));
+            }
             zarlib::TocEntry::NamedPipe => lines.push(format!("  {path} [named pipe]")),
             zarlib::TocEntry::UnixSocket => lines.push(format!("  {path} [unix socket]")),
             zarlib::TocEntry::Device { kind, major, minor } => {
@@ -928,6 +932,10 @@ fn format_extraction_plan(plan: &ExtractionPlan) -> Vec<String> {
         ExtractedKind::Symlink(target) => {
             format!("create symlink {} -> {target}", path.display())
         }
+        ExtractedKind::WindowsReparsePoint { tag, .. } => format!(
+            "create Windows reparse point {} ({tag:#010x})",
+            path.display()
+        ),
         ExtractedKind::NamedPipe => format!("create named pipe {}", path.display()),
         ExtractedKind::UnixSocket => format!("create unix socket {}", path.display()),
         ExtractedKind::Device { kind, major, minor } => format!(
@@ -1998,6 +2006,9 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     zarlib::TocEntry::Symlink { target } => {
                         println!("{} -> {}", archive_path, target)
                     }
+                    zarlib::TocEntry::WindowsReparsePoint { tag, .. } => {
+                        println!("{} [Windows reparse point {tag:#010x}]", archive_path)
+                    }
                     zarlib::TocEntry::NamedPipe => println!("{} [named pipe]", archive_path),
                     zarlib::TocEntry::UnixSocket => {
                         println!("{} [unix socket]", archive_path)
@@ -2040,6 +2051,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             no_progress,
             recheck_block_checksums: checksum_recheck,
             symlinks,
+            allow_external_link_targets,
             devices,
             strip_top_level,
             include_files,
@@ -2075,6 +2087,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                 existing_policy: existing,
                 restore_metadata: metadata,
                 restore_symlinks: symlinks,
+                allow_external_link_targets,
                 restore_devices: devices,
                 strip_top_level,
             };

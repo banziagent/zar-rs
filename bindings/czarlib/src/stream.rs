@@ -43,6 +43,7 @@ pub fn parse_stream_entries_json(
         let allowed: &[&str] = match kind {
             "directory" | "named_pipe" | "unix_socket" => &["path", "type"],
             "symlink" => &["path", "type", "target"],
+            "windows_reparse_point" => &["path", "type", "tag", "data", "is_directory"],
             "character_device" | "block_device" => &["path", "type", "major", "minor"],
             _ => return Err(format!("unknown stream entry type: {kind}")),
         };
@@ -55,6 +56,38 @@ pub fn parse_stream_entries_json(
                 path,
                 target: crate::required_string(value, "target")?.to_owned(),
             },
+            "windows_reparse_point" => {
+                let tag = value
+                    .get("tag")
+                    .and_then(Value::as_u64)
+                    .and_then(|tag| u32::try_from(tag).ok())
+                    .ok_or("'tag' must be an unsigned 32-bit integer")?;
+                let bytes = value
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .ok_or("'data' must be an array of bytes")?;
+                if bytes.len() > 16 * 1024 - 8 {
+                    return Err("Windows reparse data exceeds the system limit".into());
+                }
+                let data = bytes
+                    .iter()
+                    .map(|byte| {
+                        byte.as_u64()
+                            .and_then(|byte| u8::try_from(byte).ok())
+                            .ok_or("'data' values must be unsigned bytes")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let is_directory = value
+                    .get("is_directory")
+                    .and_then(Value::as_bool)
+                    .ok_or("'is_directory' must be a boolean")?;
+                TocChange::PutWindowsReparsePoint {
+                    path,
+                    tag,
+                    data,
+                    is_directory,
+                }
+            }
             "named_pipe" => TocChange::PutNamedPipe { path },
             "unix_socket" => TocChange::PutUnixSocket { path },
             "character_device" | "block_device" => {
@@ -1797,6 +1830,21 @@ mod tests {
         );
         assert!(take_error(error).contains("duplicate"));
         assert!(empty.get_ref().is_empty());
+    }
+
+    #[test]
+    fn stream_entry_parser_accepts_supported_windows_reparse_points() {
+        let json = r#"{"entries":[{"type":"windows_reparse_point","path":"link","tag":2684354572,"data":[0,0,2,0,2,0,2,0,1,0,0,0,120,0,120,0],"is_directory":false}]}"#;
+        let (entries, _) = parse_stream_entries_json(json).unwrap();
+        assert!(matches!(
+            &entries[0],
+            TocChange::PutWindowsReparsePoint {
+                path,
+                tag: 0xa000000c,
+                data,
+                is_directory: false,
+            } if path.as_str() == "link" && data.len() == 16
+        ));
     }
 
     #[test]

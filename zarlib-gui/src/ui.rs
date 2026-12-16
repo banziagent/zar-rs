@@ -683,6 +683,7 @@ pub(super) struct OperationForm {
     verbose: bool,
     dry_run: bool,
     restore_symlinks: bool,
+    allow_external_link_targets: bool,
     restore_devices: bool,
     strip_top_level: bool,
     skip_unselected_frame_validation: bool,
@@ -1428,6 +1429,7 @@ fn prepare_drag_with_known_special_entries(
         existing_policy: ExistingPolicy::Error,
         restore_metadata: false,
         restore_symlinks: false,
+        allow_external_link_targets: false,
         restore_devices: false,
         strip_top_level: false,
     };
@@ -2044,6 +2046,7 @@ enum EntryData {
     Directory,
     File(u64),
     Symlink(String),
+    WindowsReparsePoint { tag: u32 },
     NamedPipe,
     UnixSocket,
     Device(String),
@@ -4796,6 +4799,7 @@ impl ZargApp {
                     matches!(
                         entry,
                         EntryData::Symlink(_)
+                            | EntryData::WindowsReparsePoint { .. }
                             | EntryData::NamedPipe
                             | EntryData::UnixSocket
                             | EntryData::Device(_)
@@ -5703,6 +5707,9 @@ impl ZargApp {
                     TocEntry::Directory => EntryData::Directory,
                     TocEntry::File(file) => EntryData::File(file.size),
                     TocEntry::Symlink { target } => EntryData::Symlink(target.clone()),
+                    TocEntry::WindowsReparsePoint { tag, .. } => {
+                        EntryData::WindowsReparsePoint { tag: *tag }
+                    }
                     TocEntry::NamedPipe => EntryData::NamedPipe,
                     TocEntry::UnixSocket => EntryData::UnixSocket,
                     TocEntry::Device { kind, major, minor } => {
@@ -7368,7 +7375,9 @@ impl ZargApp {
                         let icon = match &data {
                             EntryData::Directory => UiIcon::Folder,
                             EntryData::File(_) => file_icon(&path),
-                            EntryData::Symlink(_) => UiIcon::Symlink,
+                            EntryData::Symlink(_) | EntryData::WindowsReparsePoint { .. } => {
+                                UiIcon::Symlink
+                            }
                             EntryData::NamedPipe | EntryData::UnixSocket | EntryData::Device(_) => {
                                 UiIcon::SpecialData
                             }
@@ -7417,6 +7426,9 @@ impl ZargApp {
                         );
                         let response = response.on_hover_text(match &data {
                             EntryData::Symlink(target) => format!("{path} → {target}"),
+                            EntryData::WindowsReparsePoint { tag } => {
+                                format!("{path} [Windows reparse point {tag:#010x}]")
+                            }
                             _ => path.clone(),
                         });
                         if response.is_pointer_button_down_on() || response.clicked() {
@@ -7525,7 +7537,9 @@ impl ZargApp {
                     let icon = match data {
                         EntryData::Directory => UiIcon::Folder,
                         EntryData::File(_) => file_icon(path),
-                        EntryData::Symlink(_) => UiIcon::Symlink,
+                        EntryData::Symlink(_) | EntryData::WindowsReparsePoint { .. } => {
+                            UiIcon::Symlink
+                        }
                         EntryData::NamedPipe | EntryData::UnixSocket | EntryData::Device(_) => {
                             UiIcon::SpecialData
                         }
@@ -7559,6 +7573,9 @@ impl ZargApp {
 
                     let hover_text = match data {
                         EntryData::Symlink(target) => format!("{path} → {target}"),
+                        EntryData::WindowsReparsePoint { tag } => {
+                            format!("{path} [Windows reparse point {tag:#010x}]")
+                        }
                         _ => path.clone(),
                     };
                     let response = response.on_hover_text(hover_text);
@@ -7760,7 +7777,9 @@ impl ZargApp {
                 let icon = match row.data {
                     EntryData::Directory => UiIcon::Folder,
                     EntryData::File(_) => file_icon(&row.path),
-                    EntryData::Symlink(_) => UiIcon::Symlink,
+                    EntryData::Symlink(_) | EntryData::WindowsReparsePoint { .. } => {
+                        UiIcon::Symlink
+                    }
                     EntryData::NamedPipe | EntryData::UnixSocket | EntryData::Device(_) => {
                         UiIcon::SpecialData
                     }
@@ -8832,6 +8851,7 @@ impl eframe::App for ZargApp {
                                     EntryData::Directory => UiIcon::Folder,
                                     EntryData::File(_) => file_icon(path),
                                     EntryData::Symlink(_) => UiIcon::Symlink,
+                                    EntryData::WindowsReparsePoint { .. } => UiIcon::Symlink,
                                     EntryData::NamedPipe
                                     | EntryData::UnixSocket
                                     | EntryData::Device(_) => UiIcon::SpecialData,
@@ -8839,6 +8859,9 @@ impl eframe::App for ZargApp {
                                 let hover_text = match data {
                                     EntryData::Symlink(target) => {
                                         format!("{path} → {target}")
+                                    }
+                                    EntryData::WindowsReparsePoint { tag } => {
+                                        format!("{path} [Windows reparse point {tag:#010x}]")
                                     }
                                     _ => path.clone(),
                                 };
@@ -9028,6 +9051,12 @@ fn details_row_values(
             "—".to_owned(),
             "—".to_owned(),
             "Symbolic link",
+        ),
+        EntryData::WindowsReparsePoint { .. } => (
+            "—".to_owned(),
+            "—".to_owned(),
+            "—".to_owned(),
+            "Windows reparse point",
         ),
         EntryData::NamedPipe => ("—".to_owned(), "—".to_owned(), "—".to_owned(), "Named pipe"),
         EntryData::UnixSocket => (
@@ -9668,6 +9697,7 @@ fn build_job(
             let existing = existing_policy(form.existing);
             let restore_metadata = form.metadata;
             let restore_symlinks = form.restore_symlinks;
+            let allow_external_link_targets = form.allow_external_link_targets;
             let restore_devices = form.restore_devices;
             let strip_top_level = form.strip_top_level;
             let skip_unselected_frame_validation = form.skip_unselected_frame_validation;
@@ -9690,6 +9720,7 @@ fn build_job(
                     existing_policy: existing,
                     restore_metadata,
                     restore_symlinks,
+                    allow_external_link_targets,
                     restore_devices,
                     strip_top_level,
                 };
@@ -9826,6 +9857,7 @@ fn extract_and_open(
                 existing_policy: ExistingPolicy::Error,
                 restore_metadata: false,
                 restore_symlinks: false,
+                allow_external_link_targets: false,
                 restore_devices: false,
                 strip_top_level: false,
             },
@@ -10115,6 +10147,7 @@ fn entry_type_key(path: &str, data: &EntryData) -> String {
                 .to_lowercase()
         ),
         EntryData::Symlink(_) => "2-link".to_owned(),
+        EntryData::WindowsReparsePoint { .. } => "2-link".to_owned(),
         EntryData::NamedPipe => "3-pipe".to_owned(),
         EntryData::UnixSocket => "4-socket".to_owned(),
         EntryData::Device(_) => "5-device".to_owned(),

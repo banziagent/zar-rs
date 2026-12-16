@@ -238,6 +238,16 @@ impl ArchiveFs {
                 TocEntry::Symlink { target } if !target.contains('\0') => {
                     (FileType::Symlink, target.len() as u64, Some(target.clone()))
                 }
+                TocEntry::WindowsReparsePoint { .. } => {
+                    let target = entry
+                        .symbolic_link_target()
+                        .map_err(|message| format!("invalid link target for {path}: {message}"))?
+                        .ok_or_else(|| format!("missing link target for {path}"))?;
+                    if target.contains('\0') {
+                        return Err(format!("invalid link target for {path}").into());
+                    }
+                    (FileType::Symlink, target.len() as u64, Some(target))
+                }
                 TocEntry::Symlink { .. } => {
                     return Err(format!("invalid link target for {path}").into());
                 }

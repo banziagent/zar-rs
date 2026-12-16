@@ -727,6 +727,7 @@ fn list_entries(
             TocEntry::File(_) => "file",
             TocEntry::Directory => "directory",
             TocEntry::Symlink { .. } => "symlink",
+            TocEntry::WindowsReparsePoint { .. } => "windows-reparse-point",
             TocEntry::NamedPipe => "named-pipe",
             TocEntry::UnixSocket => "unix-socket",
             TocEntry::Device { .. } => "device",
@@ -2107,6 +2108,16 @@ fn validate_upload(
             TocEntry::Symlink { target } => entries.push(zarlib::TocChange::PutSymlink {
                 path: path.clone(),
                 target: target.clone(),
+            }),
+            TocEntry::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => entries.push(zarlib::TocChange::PutWindowsReparsePoint {
+                path: path.clone(),
+                tag: *tag,
+                data: data.clone(),
+                is_directory: *is_directory,
             }),
             TocEntry::NamedPipe => {
                 entries.push(zarlib::TocChange::PutNamedPipe { path: path.clone() })

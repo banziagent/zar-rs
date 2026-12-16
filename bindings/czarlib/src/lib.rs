@@ -1426,6 +1426,17 @@ fn toc_json(
                     "type": "symlink",
                     "target": target,
                 }),
+                zarlib::TocEntry::WindowsReparsePoint {
+                    tag,
+                    data,
+                    is_directory,
+                } => json!({
+                    "path": path.as_str(),
+                    "type": "windows_reparse_point",
+                    "tag": tag,
+                    "data": data,
+                    "is_directory": is_directory,
+                }),
                 zarlib::TocEntry::NamedPipe => json!({
                     "path": path.as_str(),
                     "type": "named_pipe",
@@ -1583,6 +1594,7 @@ fn extract(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, St
         existing_policy: existing_policy(request)?,
         restore_metadata: bool_option(request, "restore_metadata", false)?,
         restore_symlinks: bool_option(request, "restore_symlinks", false)?,
+        allow_external_link_targets: bool_option(request, "allow_external_link_targets", false)?,
         restore_devices: bool_option(request, "restore_devices", false)?,
         strip_top_level: bool_option(request, "strip_top_level", false)?,
     };
@@ -1628,6 +1640,13 @@ fn extract(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, St
                 operations::ExtractedKind::Symlink(target) => {
                     item.insert("type".to_owned(), json!("symlink"));
                     item.insert("target".to_owned(), json!(target));
+                }
+                operations::ExtractedKind::WindowsReparsePoint {
+                    tag, is_directory, ..
+                } => {
+                    item.insert("type".to_owned(), json!("windows_reparse_point"));
+                    item.insert("tag".to_owned(), json!(tag));
+                    item.insert("is_directory".to_owned(), json!(is_directory));
                 }
                 operations::ExtractedKind::NamedPipe => {
                     item.insert("type".to_owned(), json!("named_pipe"));

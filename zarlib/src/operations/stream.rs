@@ -392,6 +392,7 @@ pub fn create_archive_from_readers_with_entries(
         let path = match entry {
             TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
+            | TocChange::PutWindowsReparsePoint { path, .. }
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
             | TocChange::PutDevice { path, .. } => path,

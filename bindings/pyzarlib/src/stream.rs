@@ -513,6 +513,7 @@ pub(crate) fn create_archive_from_streams(
         let allowed: &[&str] = match kind.as_str() {
             "directory" | "named_pipe" | "unix_socket" => &["path", "type"],
             "symlink" => &["path", "type", "target"],
+            "windows_reparse_point" => &["path", "type", "tag", "data", "is_directory"],
             "character_device" | "block_device" => &["path", "type", "major", "minor"],
             _ => {
                 return Err(PyValueError::new_err(format!(
@@ -521,13 +522,40 @@ pub(crate) fn create_archive_from_streams(
             }
         };
         check_fields(&entry, allowed)?;
-        check_numeric_fields(&entry, &["major", "minor"])?;
+        check_numeric_fields(&entry, &["major", "minor", "tag"])?;
         changes.push(match kind.as_str() {
             "directory" => TocChange::PutDirectory { path },
             "symlink" => TocChange::PutSymlink {
                 path,
                 target: required(&entry, "target")?,
             },
+            "windows_reparse_point" => {
+                let tag = entry
+                    .get_item("tag")?
+                    .ok_or_else(|| PyValueError::new_err("'tag' is required"))?
+                    .extract::<u32>()?;
+                let data = entry
+                    .get_item("data")?
+                    .ok_or_else(|| PyValueError::new_err("'data' is required"))?;
+                if data.len()? > 16 * 1024 - 8 {
+                    return Err(PyValueError::new_err(
+                        "Windows reparse data exceeds the system limit",
+                    ));
+                }
+                let data = data.extract::<Vec<u8>>()?;
+                let is_directory = entry
+                    .get_item("is_directory")?
+                    .ok_or_else(|| PyValueError::new_err("'is_directory' is required"))?;
+                if !is_directory.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err("'is_directory' must be a boolean"));
+                }
+                TocChange::PutWindowsReparsePoint {
+                    path,
+                    tag,
+                    data,
+                    is_directory: is_directory.extract()?,
+                }
+            }
             "named_pipe" => TocChange::PutNamedPipe { path },
             "unix_socket" => TocChange::PutUnixSocket { path },
             "character_device" | "block_device" => TocChange::PutDevice {

@@ -69,6 +69,11 @@ pub enum TreeEntryKind {
     Symlink {
         target: String,
     },
+    WindowsReparsePoint {
+        tag: u32,
+        data: Vec<u8>,
+        is_directory: bool,
+    },
     NamedPipe,
     UnixSocket,
     Device {
@@ -135,6 +140,7 @@ pub fn summarize_tree_entries(
                 }
             }
             TreeEntryKind::Symlink { .. } => summary.symlinks += 1,
+            TreeEntryKind::WindowsReparsePoint { .. } => summary.symlinks += 1,
             TreeEntryKind::NamedPipe => summary.named_pipes += 1,
             TreeEntryKind::Device { .. } => summary.devices += 1,
             TreeEntryKind::UnixSocket => summary.other_special += 1,
@@ -241,59 +247,13 @@ pub fn scan_tree(
                 format!("{prefix}/{relative}")
             };
 
-            let kind = if ext.is_symlink {
-                let target = std::fs::read_link(&source_path)
-                    .map_err(|e| format!("cannot read symlink {}: {e}", source_path.display()))?;
-                let target = target
-                    .to_str()
-                    .ok_or("symbolic-link target is not valid UTF-8")?
-                    .to_owned();
-                if target.is_empty() || target.as_bytes().contains(&0) {
-                    return Err("symbolic-link target is empty or contains NUL".into());
-                }
-                TreeEntryKind::Symlink { target }
-            } else if ext.is_dir {
-                TreeEntryKind::Directory
-            } else if ext.is_file {
-                TreeEntryKind::File
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileTypeExt;
-                    let file_type = metadata.file_type();
-                    if file_type.is_socket() {
-                        TreeEntryKind::UnixSocket
-                    } else if file_type.is_fifo() {
-                        TreeEntryKind::NamedPipe
-                    } else if file_type.is_char_device() || file_type.is_block_device() {
-                        use std::os::unix::fs::MetadataExt;
-                        let device_kind = if file_type.is_char_device() {
-                            DeviceKind::Character
-                        } else {
-                            DeviceKind::Block
-                        };
-                        TreeEntryKind::Device {
-                            kind: device_kind,
-                            major: {
-                                #[allow(clippy::useless_conversion)]
-                                let rdev = metadata.rdev().try_into().unwrap();
-                                libc::major(rdev) as u32
-                            },
-                            minor: {
-                                #[allow(clippy::useless_conversion)]
-                                let rdev = metadata.rdev().try_into().unwrap();
-                                libc::minor(rdev) as u32
-                            },
-                        }
-                    } else {
-                        TreeEntryKind::Unsupported
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    TreeEntryKind::Unsupported
-                }
-            };
+            let kind = classify_scanned_entry(
+                &source_path,
+                &metadata,
+                ext.is_symlink,
+                ext.is_dir,
+                ext.is_file,
+            )?;
 
             entries.push(TreeEntry {
                 archive_path,
@@ -424,7 +384,39 @@ fn classify_entry(
     metadata: &std::fs::Metadata,
 ) -> Result<TreeEntryKind, Box<dyn std::error::Error>> {
     let file_type = metadata.file_type();
-    if file_type.is_symlink() {
+    classify_scanned_entry(
+        source,
+        metadata,
+        file_type.is_symlink(),
+        file_type.is_dir(),
+        file_type.is_file(),
+    )
+}
+
+fn classify_scanned_entry(
+    source: &Path,
+    metadata: &std::fs::Metadata,
+    is_symlink: bool,
+    is_directory: bool,
+    is_file: bool,
+) -> Result<TreeEntryKind, Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let attributes = metadata.file_attributes();
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let (tag, data) = crate::windows_reparse::read(source)?;
+            return Ok(TreeEntryKind::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            });
+        }
+    }
+
+    if is_symlink {
         let target = std::fs::read_link(source)
             .map_err(|e| format!("cannot read symlink {}: {e}", source.display()))?;
         let target = target
@@ -435,14 +427,15 @@ fn classify_entry(
             return Err("symbolic-link target is empty or contains NUL".into());
         }
         Ok(TreeEntryKind::Symlink { target })
-    } else if file_type.is_dir() {
+    } else if is_directory {
         Ok(TreeEntryKind::Directory)
-    } else if file_type.is_file() {
+    } else if is_file {
         Ok(TreeEntryKind::File)
     } else {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
+            let file_type = metadata.file_type();
             if file_type.is_socket() {
                 Ok(TreeEntryKind::UnixSocket)
             } else if file_type.is_fifo() {
@@ -687,6 +680,13 @@ pub fn process_tree_entries(
             TreeEntryKind::Symlink { target } => {
                 process_symlink_entry(entry, target, context)?;
             }
+            TreeEntryKind::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => {
+                process_windows_reparse_entry(entry, *tag, data, *is_directory, context)?;
+            }
             TreeEntryKind::NamedPipe => {
                 if context.policy.include_special_files {
                     process_named_pipe_entry(entry, context)?;
@@ -895,6 +895,41 @@ pub fn process_symlink_entry(
     context.changes.push(TocChange::PutSymlink {
         path,
         target: target.to_owned(),
+    });
+    Ok(())
+}
+
+fn process_windows_reparse_entry(
+    entry: &TreeEntry,
+    tag: u32,
+    data: &[u8],
+    is_directory: bool,
+    context: &mut ScanContext<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if context.policy.strict {
+        return Err(Box::new(StrictModeWarning));
+    }
+    let path = ArchivePath::new(entry.archive_path.clone())?;
+    push_unique_path(path.clone(), context.seen_paths)?;
+    let metadata = if context.save_metadata {
+        Some(std::fs::symlink_metadata(&entry.source_path)?)
+    } else {
+        None
+    };
+    context.entry_metadata.push(archive_entry_metadata(
+        &path,
+        entry.modified_unix_millis,
+        entry.created_unix_millis,
+        entry.accessed_unix_millis,
+        entry.archive_metadata.as_ref(),
+        metadata.as_ref(),
+        context.save_metadata,
+    )?);
+    context.changes.push(TocChange::PutWindowsReparsePoint {
+        path,
+        tag,
+        data: data.to_vec(),
+        is_directory,
     });
     Ok(())
 }

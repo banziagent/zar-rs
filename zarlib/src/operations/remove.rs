@@ -232,6 +232,16 @@ fn build_rename_changes(
                 path: destination.clone(),
                 target,
             },
+            TocEntry::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => TocChange::PutWindowsReparsePoint {
+                path: destination.clone(),
+                tag,
+                data,
+                is_directory,
+            },
             TocEntry::NamedPipe => TocChange::PutNamedPipe {
                 path: destination.clone(),
             },
@@ -299,6 +309,7 @@ fn read_rename_state_from_reader(
                 TocChange::PutFile { path, .. }
                 | TocChange::PutDirectory { path }
                 | TocChange::PutSymlink { path, .. }
+                | TocChange::PutWindowsReparsePoint { path, .. }
                 | TocChange::PutNamedPipe { path }
                 | TocChange::PutUnixSocket { path }
                 | TocChange::PutHardLink { path, .. }
@@ -813,6 +824,7 @@ fn remove_archive_entries_with_initial_toc(
             }
             Some(
                 TocEntry::Symlink { .. }
+                | TocEntry::WindowsReparsePoint { .. }
                 | TocEntry::NamedPipe
                 | TocEntry::UnixSocket
                 | TocEntry::Device { .. },

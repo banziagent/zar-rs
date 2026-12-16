@@ -105,6 +105,7 @@ pub(in crate::ui) fn run_benchmark(
         existing_policy: ExistingPolicy::Overwrite,
         restore_metadata,
         restore_symlinks: settings.special_files,
+        allow_external_link_targets: false,
         restore_devices: false,
         strip_top_level: false,
     };

@@ -16,6 +16,7 @@ const RECORD_PUT_NAMED_PIPE: u8 = 6;
 const RECORD_PUT_DEVICE: u8 = 7;
 const RECORD_PUT_UNIX_SOCKET: u8 = 8;
 const RECORD_PUT_HARD_LINK: u8 = 9;
+const RECORD_PUT_WINDOWS_REPARSE_POINT: u8 = 10;
 const DEVICE_CHARACTER: u8 = 1;
 const DEVICE_BLOCK: u8 = 2;
 const HEADER_PREFIX_SIZE: usize = 22;
@@ -213,7 +214,9 @@ impl LogicalHeader {
             .any(|change| {
                 matches!(
                     change,
-                    TocChange::PutUnixSocket { .. } | TocChange::PutHardLink { .. }
+                    TocChange::PutUnixSocket { .. }
+                        | TocChange::PutHardLink { .. }
+                        | TocChange::PutWindowsReparsePoint { .. }
                 )
             })
             || self
@@ -249,6 +252,9 @@ impl LogicalHeader {
                 TocChange::PutDevice { path, .. } => (RECORD_PUT_DEVICE, path),
                 TocChange::PutUnixSocket { path } => (RECORD_PUT_UNIX_SOCKET, path),
                 TocChange::PutHardLink { path, .. } => (RECORD_PUT_HARD_LINK, path),
+                TocChange::PutWindowsReparsePoint { path, .. } => {
+                    (RECORD_PUT_WINDOWS_REPARSE_POINT, path)
+                }
             };
             bytes.push(tag);
             write_path(&mut bytes, path, limits)?;
@@ -268,6 +274,29 @@ impl LogicalHeader {
                 }
                 TocChange::PutHardLink { target, .. } => {
                     write_path(&mut bytes, target, limits)?;
+                }
+                TocChange::PutWindowsReparsePoint {
+                    tag,
+                    data,
+                    is_directory,
+                    ..
+                } => {
+                    if crate::windows_reparse::validate(*tag, data).is_err()
+                        || data.len() > crate::windows_reparse::MAX_REPARSE_DATA_SIZE
+                        || (*tag == crate::windows_reparse::MOUNT_POINT_TAG && !is_directory)
+                    {
+                        return Err(LogicalHeaderError::InvalidRecord(
+                            RECORD_PUT_WINDOWS_REPARSE_POINT,
+                        ));
+                    }
+                    bytes.extend_from_slice(&tag.to_le_bytes());
+                    bytes.push(u8::from(*is_directory));
+                    bytes.extend_from_slice(
+                        &u32::try_from(data.len())
+                            .map_err(|_| LogicalHeaderError::LimitExceeded)?
+                            .to_le_bytes(),
+                    );
+                    bytes.extend_from_slice(data);
                 }
                 _ => {}
             }
@@ -480,6 +509,36 @@ impl LogicalHeader {
                         .map_err(LogicalHeaderError::InvalidPath)?;
                     TocChange::PutHardLink { path, target }
                 }
+                RECORD_PUT_WINDOWS_REPARSE_POINT if version >= UNIX_SOCKET_HEADER_VERSION => {
+                    let reparse_tag = reader.u32()?;
+                    let is_directory = match reader.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => {
+                            return Err(LogicalHeaderError::InvalidRecord(
+                                RECORD_PUT_WINDOWS_REPARSE_POINT,
+                            ));
+                        }
+                    };
+                    let data_len = reader.u32()? as usize;
+                    if data_len > crate::windows_reparse::MAX_REPARSE_DATA_SIZE {
+                        return Err(LogicalHeaderError::LimitExceeded);
+                    }
+                    let data = reader.take(data_len)?.to_vec();
+                    if crate::windows_reparse::validate(reparse_tag, &data).is_err()
+                        || (reparse_tag == crate::windows_reparse::MOUNT_POINT_TAG && !is_directory)
+                    {
+                        return Err(LogicalHeaderError::InvalidRecord(
+                            RECORD_PUT_WINDOWS_REPARSE_POINT,
+                        ));
+                    }
+                    TocChange::PutWindowsReparsePoint {
+                        path,
+                        tag: reparse_tag,
+                        data,
+                        is_directory,
+                    }
+                }
                 RECORD_PUT_DEVICE => {
                     let kind = match reader.u8()? {
                         DEVICE_CHARACTER => crate::DeviceKind::Character,
@@ -641,7 +700,8 @@ fn validate_entry_metadata(
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
             | TocChange::PutHardLink { path, .. }
-            | TocChange::PutDevice { path, .. } => Some(path),
+            | TocChange::PutDevice { path, .. }
+            | TocChange::PutWindowsReparsePoint { path, .. } => Some(path),
             TocChange::RemoveFile { .. } | TocChange::RemoveDirectory { .. } => None,
         })
         .collect::<std::collections::HashSet<_>>();
@@ -1184,6 +1244,31 @@ mod tests {
             LogicalHeader::decode(&unsupported_version),
             Err(LogicalHeaderError::InvalidRecord(RECORD_PUT_HARD_LINK))
         );
+    }
+
+    #[test]
+    fn logical_header_round_trips_windows_reparse_records_in_version_11() {
+        let target = r"..\target.txt".encode_utf16().collect::<Vec<_>>();
+        let length = (target.len() * 2) as u16;
+        let mut data = Vec::new();
+        data.extend_from_slice(&0_u16.to_le_bytes());
+        data.extend_from_slice(&length.to_le_bytes());
+        data.extend_from_slice(&length.to_le_bytes());
+        data.extend_from_slice(&length.to_le_bytes());
+        data.extend_from_slice(&1_u32.to_le_bytes());
+        for word in target.iter().copied().chain(target.iter().copied()) {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        let change = TocChange::PutWindowsReparsePoint {
+            path: path("link"),
+            tag: crate::windows_reparse::SYMLINK_TAG,
+            data,
+            is_directory: false,
+        };
+        let header = LogicalHeader::new(vec![change]);
+        let encoded = header.encode().unwrap();
+        assert_eq!(&encoded[4..6], &UNIX_SOCKET_HEADER_VERSION.to_le_bytes());
+        assert_eq!(LogicalHeader::decode(&encoded).unwrap(), header);
     }
 
     #[test]

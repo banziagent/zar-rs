@@ -2161,6 +2161,7 @@ mod import_tests {
                     existing_policy: crate::operations::extract::ExistingPolicy::Error,
                     restore_metadata: false,
                     restore_symlinks: false,
+                    allow_external_link_targets: false,
                     restore_devices: false,
                     strip_top_level: false,
                 },

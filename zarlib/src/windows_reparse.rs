@@ -1,0 +1,283 @@
+#[cfg(windows)]
+use std::io;
+
+pub(crate) const SYMLINK_TAG: u32 = 0xa000_000c;
+pub(crate) const MOUNT_POINT_TAG: u32 = 0xa000_0003;
+pub(crate) const MAX_REPARSE_DATA_SIZE: usize = 16 * 1024 - 8;
+
+fn name_ranges(tag: u32, data: &[u8]) -> Result<(usize, usize, usize), &'static str> {
+    if data.len() > MAX_REPARSE_DATA_SIZE {
+        return Err("Windows reparse data exceeds the system limit");
+    }
+    let path_buffer_offset = match tag {
+        SYMLINK_TAG => 12,
+        MOUNT_POINT_TAG => 8,
+        _ => return Err("unsupported Windows reparse tag"),
+    };
+    if data.len() < path_buffer_offset {
+        return Err("truncated Windows reparse data");
+    }
+    let substitute_offset = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let substitute_length = u16::from_le_bytes([data[2], data[3]]) as usize;
+    let print_offset = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let print_length = u16::from_le_bytes([data[6], data[7]]) as usize;
+    let path_buffer_length = data.len() - path_buffer_offset;
+    if path_buffer_length % 2 != 0 {
+        return Err("invalid Windows reparse path buffer length");
+    }
+    for (offset, length) in [
+        (substitute_offset, substitute_length),
+        (print_offset, print_length),
+    ] {
+        if offset % 2 != 0
+            || length % 2 != 0
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > path_buffer_length)
+        {
+            return Err("invalid Windows reparse path offsets");
+        }
+    }
+    Ok((path_buffer_offset, substitute_length, print_length))
+}
+
+fn read_name(
+    data: &[u8],
+    path_buffer_offset: usize,
+    offset_field: usize,
+    length_field: usize,
+) -> Result<String, &'static str> {
+    let offset = u16::from_le_bytes([data[offset_field], data[offset_field + 1]]) as usize;
+    let length = u16::from_le_bytes([data[length_field], data[length_field + 1]]) as usize;
+    let start = path_buffer_offset + offset;
+    let end = start + length;
+    let words = data[start..end]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    let value = String::from_utf16(&words).map_err(|_| "invalid UTF-16 in Windows reparse data")?;
+    if value.is_empty() || value.contains('\0') {
+        return Err("empty or NUL-containing Windows reparse target");
+    }
+    Ok(value)
+}
+
+fn normalize_target(value: &str) -> String {
+    if let Some(unc) = value.strip_prefix(r"\??\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(path) = value.strip_prefix(r"\??\") {
+        format!(r"\\?\{path}")
+    } else {
+        value.to_owned()
+    }
+}
+
+pub(crate) fn link_targets(tag: u32, data: &[u8]) -> Result<Vec<String>, &'static str> {
+    let (path_buffer_offset, substitute_length, print_length) = name_ranges(tag, data)?;
+    if tag == SYMLINK_TAG {
+        let flags = u32::from_le_bytes(data[8..12].try_into().expect("fixed slice"));
+        if flags & !1 != 0 {
+            return Err("unsupported Windows symbolic-link flags");
+        }
+    }
+    let substitute = normalize_target(&read_name(data, path_buffer_offset, 0, 2)?);
+    let print = if print_length == 0 {
+        None
+    } else {
+        Some(normalize_target(&read_name(
+            data,
+            path_buffer_offset,
+            4,
+            6,
+        )?))
+    };
+    let mut targets = vec![substitute];
+    if let Some(print) = print
+        && !targets.contains(&print)
+    {
+        targets.push(print);
+    }
+    if substitute_length == 0 {
+        return Err("empty Windows reparse substitute name");
+    }
+    Ok(targets)
+}
+
+pub(crate) fn validate(tag: u32, data: &[u8]) -> Result<(), &'static str> {
+    link_targets(tag, data).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(tag: u32, substitute: &str, print: &str) -> Vec<u8> {
+        let path_buffer_offset = if tag == SYMLINK_TAG { 12 } else { 8 };
+        let substitute = substitute.encode_utf16().collect::<Vec<_>>();
+        let print = print.encode_utf16().collect::<Vec<_>>();
+        let substitute_length = (substitute.len() * 2) as u16;
+        let print_offset = substitute_length;
+        let mut data = vec![0; path_buffer_offset];
+        data[0..2].copy_from_slice(&0_u16.to_le_bytes());
+        data[2..4].copy_from_slice(&substitute_length.to_le_bytes());
+        data[4..6].copy_from_slice(&print_offset.to_le_bytes());
+        data[6..8].copy_from_slice(&((print.len() * 2) as u16).to_le_bytes());
+        if tag == SYMLINK_TAG {
+            data[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        }
+        data.extend(
+            substitute
+                .into_iter()
+                .chain(print)
+                .flat_map(u16::to_le_bytes),
+        );
+        data
+    }
+
+    #[test]
+    fn parses_relative_symlink_and_junction_targets() {
+        let symlink = payload(SYMLINK_TAG, r"..\target.txt", r"..\target.txt");
+        assert_eq!(
+            link_targets(SYMLINK_TAG, &symlink).unwrap(),
+            [r"..\target.txt"]
+        );
+
+        let junction = payload(MOUNT_POINT_TAG, r"\??\C:\target", r"C:\target");
+        assert_eq!(
+            link_targets(MOUNT_POINT_TAG, &junction).unwrap(),
+            [r"\\?\C:\target", r"C:\target"]
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_tags_and_invalid_name_ranges() {
+        let valid = payload(SYMLINK_TAG, "target", "target");
+        assert_eq!(
+            validate(0x1234, &valid),
+            Err("unsupported Windows reparse tag")
+        );
+
+        let mut invalid = valid;
+        invalid[0..2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            validate(SYMLINK_TAG, &invalid),
+            Err("invalid Windows reparse path offsets")
+        );
+
+        let mut unsupported_flags = payload(SYMLINK_TAG, "target", "target");
+        unsupported_flags[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            validate(SYMLINK_TAG, &unsupported_flags),
+            Err("unsupported Windows symbolic-link flags")
+        );
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn read(path: &std::path::Path) -> io::Result<(u32, Vec<u8>)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut buffer = vec![0_u8; MAX_REPARSE_DATA_SIZE + 8];
+    let mut returned = 0_u32;
+    let result = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if returned < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated Windows reparse buffer",
+        ));
+    }
+    let tag = u32::from_le_bytes(buffer[..4].try_into().expect("fixed slice"));
+    let data_length = u16::from_le_bytes(buffer[4..6].try_into().expect("fixed slice")) as usize;
+    let end = 8_usize
+        .checked_add(data_length)
+        .filter(|&end| end <= returned as usize)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Windows reparse buffer length",
+            )
+        })?;
+    let data = buffer[8..end].to_vec();
+    validate(tag, &data).map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    Ok((tag, data))
+}
+
+#[cfg(windows)]
+pub(crate) fn create_mount_point(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+
+    if data.len() > MAX_REPARSE_DATA_SIZE || data.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows reparse data exceeds the system limit",
+        ));
+    }
+    std::fs::create_dir(path)?;
+    let result = (|| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut buffer = Vec::with_capacity(data.len() + 8);
+        buffer.extend_from_slice(&MOUNT_POINT_TAG.to_le_bytes());
+        buffer.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(data);
+        let mut returned = 0_u32;
+        let result = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as _,
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        return match std::fs::remove_dir(path) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(io::Error::new(
+                error.kind(),
+                format!("{error}; failed to remove incomplete junction: {cleanup_error}"),
+            )),
+        };
+    }
+    Ok(())
+}

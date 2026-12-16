@@ -2851,6 +2851,7 @@ fn commit_selection_applies_only_selected_changes_and_keeps_referenced_blocks() 
                 existing_policy: ExistingPolicy::Error,
                 restore_metadata: false,
                 restore_symlinks: false,
+                allow_external_link_targets: false,
                 restore_devices: false,
                 strip_top_level: false,
             },

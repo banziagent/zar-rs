@@ -970,6 +970,7 @@ fn record_header_change(stats: &mut HeaderChangeStats, change: &TocChange) {
         TocChange::PutHardLink { .. } => stats.files_added_or_updated += 1,
         TocChange::PutDirectory { .. } => stats.directories_added_or_updated += 1,
         TocChange::PutSymlink { .. } => stats.symlinks_added_or_updated += 1,
+        TocChange::PutWindowsReparsePoint { .. } => stats.symlinks_added_or_updated += 1,
         TocChange::PutNamedPipe { .. } => stats.named_pipes_added_or_updated += 1,
         TocChange::PutUnixSocket { .. } => stats.unix_sockets_added_or_updated += 1,
         TocChange::PutDevice { .. } => stats.devices_added_or_updated += 1,

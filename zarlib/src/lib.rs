@@ -21,6 +21,7 @@ pub mod operations;
 #[cfg(not(target_os = "wasi"))]
 pub mod tls;
 mod toc;
+mod windows_reparse;
 
 pub use archive_path::{ArchivePath, ArchivePathError};
 pub use commit::{CommitValidationLimits, ValidatedCommit, ValidatedHeader};

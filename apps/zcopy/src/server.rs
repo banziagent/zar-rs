@@ -468,6 +468,7 @@ fn extract_batch(
             existing_policy: ExistingPolicy::Overwrite,
             restore_metadata: metadata,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },

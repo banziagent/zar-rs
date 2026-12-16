@@ -308,6 +308,19 @@ pub(crate) fn publish_view(
                 target.clone(),
                 selected_target(path.as_str(), target)?,
             )),
+            zarlib::TocEntry::WindowsReparsePoint { .. } => {
+                let target = entry
+                    .symbolic_link_target()
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing link target")
+                    })?;
+                links.push((
+                    path.as_str().to_owned(),
+                    target.clone(),
+                    selected_target(path.as_str(), &target)?,
+                ));
+            }
             zarlib::TocEntry::NamedPipe
             | zarlib::TocEntry::UnixSocket
             | zarlib::TocEntry::Device { .. } => {

@@ -799,6 +799,35 @@ fn clap_parser_accepts_cli_options_and_rejects_invalid_usage() {
 }
 
 #[test]
+fn external_link_targets_requires_link_restoration() {
+    let parsed = Cli::try_parse_from([
+        "zarc",
+        "extract",
+        "archive.zar",
+        "--symlinks",
+        "--allow-external-link-targets",
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::Extract {
+            symlinks: true,
+            allow_external_link_targets: true,
+            ..
+        }
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "zarc",
+            "extract",
+            "archive.zar",
+            "--allow-external-link-targets"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
 fn info_limits_cross_commit_references_unless_verbose_is_repeated() {
     let references = (0..12u32)
         .map(|index| CrossCommitReference {
@@ -1509,6 +1538,7 @@ fn extract_progress_reports_summary_before_nonzero_work_and_counts_bytes() {
                 existing_policy: ExistingPolicy::Error,
                 restore_metadata: false,
                 restore_symlinks: false,
+                allow_external_link_targets: false,
                 restore_devices: false,
                 strip_top_level: false,
             },
@@ -1591,6 +1621,7 @@ fn extract_summary_precedes_data_frame_validation() {
                 existing_policy: ExistingPolicy::Error,
                 restore_metadata: false,
                 restore_symlinks: false,
+                allow_external_link_targets: false,
                 restore_devices: false,
                 strip_top_level: false,
             },
@@ -3091,6 +3122,7 @@ fn metadata_option_saves_and_restores_file_and_directory_metadata() {
             existing_policy: ExistingPolicy::Error,
             restore_metadata: true,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },
@@ -3214,6 +3246,7 @@ fn create_and_extract_symlink_named_pipe_and_device_records() {
             existing_policy: ExistingPolicy::Error,
             restore_metadata: false,
             restore_symlinks: true,
+            allow_external_link_targets: false,
             restore_devices: true,
             strip_top_level: false,
         },
@@ -3244,6 +3277,7 @@ fn create_and_extract_symlink_named_pipe_and_device_records() {
                 existing_policy: ExistingPolicy::Error,
                 restore_metadata: false,
                 restore_symlinks: true,
+                allow_external_link_targets: false,
                 restore_devices: false,
                 strip_top_level: false,
             },
@@ -3399,6 +3433,7 @@ fn create_and_extract_apply_file_and_folder_filters() {
             existing_policy: ExistingPolicy::Error,
             restore_metadata: false,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },
@@ -3428,6 +3463,7 @@ fn create_and_extract_apply_file_and_folder_filters() {
             existing_policy: ExistingPolicy::Error,
             restore_metadata: false,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },
@@ -4633,6 +4669,7 @@ fn explicit_error_collision_policy_respects_filesystem_case_sensitivity() {
             existing_policy: ExistingPolicy::Error,
             restore_metadata: false,
             restore_symlinks: false,
+            allow_external_link_targets: false,
             restore_devices: false,
             strip_top_level: false,
         },

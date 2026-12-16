@@ -354,7 +354,8 @@ fn extract_tabs_render_requested_fields_without_nested_sections() {
             &[
                 "Dry run",
                 "Restore metadata",
-                "Restore symbolic links",
+                "Restore symbolic links and Windows reparse points",
+                "Allow absolute or escaping link targets",
                 "Restore device nodes",
                 "Skip top-level folder (extract its contents directly)",
                 "Skip validation of unselected frames",
@@ -391,6 +392,46 @@ fn extract_tabs_render_requested_fields_without_nested_sections() {
             assert!(texts.iter().any(|text| text == label), "{tab:?}: {label}");
         }
     }
+}
+
+#[test]
+fn external_link_target_option_requires_link_restoration() {
+    let context = egui::Context::default();
+    let mut app = ZargApp {
+        operation: form(OperationKind::ExtractArchive, "archive.zar"),
+        ..Default::default()
+    };
+    app.operation.allow_external_link_targets = true;
+    let mut enabled = true;
+    context
+        .run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| enabled = app.render_extract_advanced(ui)[3].enabled(),
+        )
+        .drop_without_applying_deltas();
+    assert!(!enabled);
+    assert!(!app.operation.allow_external_link_targets);
+
+    app.operation.restore_symlinks = true;
+    context
+        .run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| enabled = app.render_extract_advanced(ui)[3].enabled(),
+        )
+        .drop_without_applying_deltas();
+    assert!(enabled);
 }
 
 #[test]
@@ -690,7 +731,7 @@ fn extract_tabs_preserve_options_and_password() {
     assert_eq!(tabs.len(), 4);
     click(&context, &mut app, screen, tabs[1].center());
     assert_eq!(app.operation.extract_tab, ExtractTab::Advanced);
-    for index in 0..6 {
+    for index in [0, 1, 2, 4, 5, 6] {
         let (_, options, _) = frame(&context, &mut app, screen, vec![]);
         click(&context, &mut app, screen, options[index].center());
     }

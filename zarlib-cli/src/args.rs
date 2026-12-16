@@ -1032,9 +1032,15 @@ pub(crate) enum Command {
         metadata: bool,
         #[arg(
             long,
-            help = "Create archived symbolic links (only targets within the extraction root)"
+            help = "Create archived symbolic links and supported Windows reparse points (only targets within the extraction root)"
         )]
         symlinks: bool,
+        #[arg(
+            long = "allow-external-link-targets",
+            requires = "symlinks",
+            help = "Allow absolute or extraction-root-escaping symbolic-link and reparse targets"
+        )]
+        allow_external_link_targets: bool,
         #[arg(
             long,
             help = "Create archived Unix character and block devices (requires sufficient privileges)"

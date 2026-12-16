@@ -2285,6 +2285,7 @@ fn grep_archive<'py>(
     existing = "error",
     restore_metadata = false,
     restore_symlinks = false,
+    allow_external_link_targets = false,
     restore_devices = false,
     strip_top_level = false,
     include_files = None,
@@ -2312,6 +2313,7 @@ fn extract_archive<'py>(
     existing: &str,
     restore_metadata: bool,
     restore_symlinks: bool,
+    allow_external_link_targets: bool,
     restore_devices: bool,
     strip_top_level: bool,
     include_files: Option<Vec<String>>,
@@ -2346,6 +2348,7 @@ fn extract_archive<'py>(
                 existing_policy,
                 restore_metadata,
                 restore_symlinks,
+                allow_external_link_targets,
                 restore_devices,
                 strip_top_level,
             };
@@ -2401,6 +2404,13 @@ fn extract_archive<'py>(
             ExtractedKind::Symlink(target) => {
                 file.set_item("type", "symlink")?;
                 file.set_item("target", target)?;
+            }
+            ExtractedKind::WindowsReparsePoint {
+                tag, is_directory, ..
+            } => {
+                file.set_item("type", "windows_reparse_point")?;
+                file.set_item("tag", tag)?;
+                file.set_item("is_directory", is_directory)?;
             }
             ExtractedKind::NamedPipe => file.set_item("type", "named_pipe")?,
             ExtractedKind::UnixSocket => file.set_item("type", "unix_socket")?,
@@ -2745,6 +2755,16 @@ fn toc_dicts<'py>(
             TocEntry::Symlink { target } => {
                 record.set_item("type", "symlink")?;
                 record.set_item("target", target)?;
+            }
+            TocEntry::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => {
+                record.set_item("type", "windows_reparse_point")?;
+                record.set_item("tag", tag)?;
+                record.set_item("data", data)?;
+                record.set_item("is_directory", is_directory)?;
             }
             TocEntry::NamedPipe => record.set_item("type", "named_pipe")?,
             TocEntry::UnixSocket => record.set_item("type", "unix_socket")?,

@@ -268,6 +268,7 @@ pub fn copy_selected_commits_from_bytes_with_limits(
                     }
                     TocChange::PutFile { path, .. }
                     | TocChange::PutSymlink { path, .. }
+                    | TocChange::PutWindowsReparsePoint { path, .. }
                     | TocChange::PutNamedPipe { path }
                     | TocChange::PutUnixSocket { path }
                     | TocChange::PutHardLink { path, .. }

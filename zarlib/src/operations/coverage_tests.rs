@@ -3375,6 +3375,7 @@ fn options(
         existing_policy,
         restore_metadata: true,
         restore_symlinks: false,
+        allow_external_link_targets: false,
         restore_devices: false,
         strip_top_level: false,
     }

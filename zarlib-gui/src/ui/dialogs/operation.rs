@@ -1397,14 +1397,30 @@ impl ZargApp {
         })
     }
 
-    fn render_extract_advanced(&mut self, ui: &mut egui::Ui) -> [egui::Response; 6] {
+    fn render_extract_advanced(&mut self, ui: &mut egui::Ui) -> [egui::Response; 7] {
+        let restore_links = ui.checkbox(
+            &mut self.operation.restore_symlinks,
+            "Restore symbolic links and Windows reparse points",
+        );
+        if !self.operation.restore_symlinks {
+            self.operation.allow_external_link_targets = false;
+        }
+        let allow_external = ui
+            .add_enabled(
+                self.operation.restore_symlinks,
+                egui::Checkbox::new(
+                    &mut self.operation.allow_external_link_targets,
+                    "Allow absolute or escaping link targets",
+                ),
+            )
+            .on_hover_text(
+                "By default, links that are absolute or escape the extraction folder are rejected.",
+            );
         [
             ui.checkbox(&mut self.operation.dry_run, "Dry run"),
             ui.checkbox(&mut self.operation.metadata, "Restore metadata"),
-            ui.checkbox(
-                &mut self.operation.restore_symlinks,
-                "Restore symbolic links",
-            ),
+            restore_links,
+            allow_external,
             ui.checkbox(&mut self.operation.restore_devices, "Restore device nodes"),
             ui.checkbox(
                 &mut self.operation.strip_top_level,

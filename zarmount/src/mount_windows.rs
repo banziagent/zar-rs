@@ -157,6 +157,10 @@ fn resolve_symlink(target: &str, symlink_path: &str, toc: &zarlib::Toc) -> Optio
                 current_target = target.clone();
                 current_symlink_path = resolved;
             }
+            point @ TocEntry::WindowsReparsePoint { .. } => {
+                current_target = point.symbolic_link_target().ok()??;
+                current_symlink_path = resolved;
+            }
             TocEntry::NamedPipe | TocEntry::UnixSocket | TocEntry::Device { .. } => return None,
         }
     }
@@ -265,10 +269,35 @@ impl ZarSource {
                                 },
                             );
                         }
-                        None => {
-                            // Target doesn't exist in archive — skip the symlink entry
-                            // so it won't appear in the filesystem
+                        None => {}
+                    }
+                }
+                TocEntry::WindowsReparsePoint { .. } => {
+                    let target = raw
+                        .entry
+                        .symbolic_link_target()?
+                        .ok_or_else(|| format!("missing reparse target for {}", raw.path))?;
+                    let resolved = resolve_symlink(&target, &raw.path, toc);
+                    match resolved {
+                        Some(ResolvedTarget::File(size)) => {
+                            entries.insert(
+                                raw.path.clone(),
+                                EntryInfo {
+                                    is_directory: false,
+                                    size,
+                                },
+                            );
                         }
+                        Some(ResolvedTarget::Directory) => {
+                            entries.insert(
+                                raw.path.clone(),
+                                EntryInfo {
+                                    is_directory: true,
+                                    size: 0,
+                                },
+                            );
+                        }
+                        None => {}
                     }
                 }
                 TocEntry::NamedPipe | TocEntry::UnixSocket | TocEntry::Device { .. } => {

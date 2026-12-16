@@ -19,6 +19,7 @@ pub enum TocError {
         target: ArchivePath,
     },
     HardLinkGroupIdOverflow,
+    InvalidWindowsReparsePoint(ArchivePath),
     InvalidSourceCommit {
         path: ArchivePath,
         commit: [u8; 4],
@@ -48,6 +49,9 @@ impl fmt::Display for TocError {
                 write!(f, "hard link {path} has an invalid target: {target}")
             }
             Self::HardLinkGroupIdOverflow => f.write_str("too many hard-link groups"),
+            Self::InvalidWindowsReparsePoint(path) => {
+                write!(f, "invalid Windows reparse point: {path}")
+            }
             Self::InvalidSourceCommit { path, commit } => write!(
                 f,
                 "file {path} references missing or mismatched source commit {:08x}",
@@ -141,6 +145,11 @@ pub enum TocEntry {
     Symlink {
         target: String,
     },
+    WindowsReparsePoint {
+        tag: u32,
+        data: Vec<u8>,
+        is_directory: bool,
+    },
     NamedPipe,
     UnixSocket,
     Device {
@@ -148,6 +157,19 @@ pub enum TocEntry {
         major: u32,
         minor: u32,
     },
+}
+
+impl TocEntry {
+    pub fn symbolic_link_target(&self) -> Result<Option<String>, &'static str> {
+        match self {
+            Self::Symlink { target } => Ok(Some(target.clone())),
+            Self::WindowsReparsePoint { tag, data, .. } => {
+                crate::windows_reparse::link_targets(*tag, data)
+                    .map(|targets| targets.into_iter().next())
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +188,12 @@ pub enum TocChange {
     PutSymlink {
         path: ArchivePath,
         target: String,
+    },
+    PutWindowsReparsePoint {
+        path: ArchivePath,
+        tag: u32,
+        data: Vec<u8>,
+        is_directory: bool,
     },
     PutNamedPipe {
         path: ArchivePath,
@@ -488,6 +516,31 @@ fn apply_change(
                 },
             );
         }
+        TocChange::PutWindowsReparsePoint {
+            path,
+            tag,
+            data,
+            is_directory,
+        } => {
+            if crate::windows_reparse::validate(*tag, data).is_err()
+                || (*tag == crate::windows_reparse::MOUNT_POINT_TAG && !is_directory)
+            {
+                return Err(TocError::InvalidWindowsReparsePoint(path.clone()));
+            }
+            ensure_no_non_directory_ancestor(entries, path)?;
+            if has_descendant(entries, path) {
+                return Err(TocError::FileHasDescendants(path.clone()));
+            }
+            hard_link_groups.remove(path);
+            entries.insert(
+                path.clone(),
+                TocEntry::WindowsReparsePoint {
+                    tag: *tag,
+                    data: data.clone(),
+                    is_directory: *is_directory,
+                },
+            );
+        }
         TocChange::PutNamedPipe { path } => {
             ensure_no_non_directory_ancestor(entries, path)?;
             if has_descendant(entries, path) {
@@ -532,6 +585,7 @@ fn apply_change(
             Some(
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
+                | TocEntry::WindowsReparsePoint { .. }
                 | TocEntry::NamedPipe
                 | TocEntry::UnixSocket
                 | TocEntry::Device { .. },
@@ -549,6 +603,7 @@ fn apply_change(
             Some(
                 TocEntry::File(_)
                 | TocEntry::Symlink { .. }
+                | TocEntry::WindowsReparsePoint { .. }
                 | TocEntry::NamedPipe
                 | TocEntry::UnixSocket
                 | TocEntry::Device { .. },

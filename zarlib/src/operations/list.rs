@@ -320,6 +320,7 @@ fn apply_entry_details(
             }
             TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
+            | TocChange::PutWindowsReparsePoint { path, .. }
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
             | TocChange::PutDevice { path, .. } => {
