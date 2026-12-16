@@ -131,7 +131,8 @@ worker pools without changing the environment.
 - [Developer guide](https://github.com/brmmm3/zar-rs/blob/master/doc/zarlib-developer-guide.md),
   including encryption, streaming, progress callbacks, and configuration
 - [Bindings overview](../doc/bindings.md) for shared runtime and portability notes
-- [ZAR format specification](https://github.com/brmmm3/zar-rs/blob/master/doc/zar-file-format.md)
+- [ZAR format specification 1.0](https://github.com/brmmm3/zar-rs/blob/master/doc/zar-format-1.0.md)
+- [Format architecture overview](https://github.com/brmmm3/zar-rs/blob/master/doc/zar-file-format.md)
 - [Project and language bindings](https://github.com/brmmm3/zar-rs)
 
 From the workspace root, run `cargo test -p zarlib` to test the library or

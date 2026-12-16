@@ -252,7 +252,8 @@ password, the connection is not authenticated. See the
 
 - The `.zar` format uses a `ZAR0` container header and ordered commits. Each
   commit stores data blocks followed by its header frame. See the
-  [format specification](./zar-file-format.md).
+  [format specification 1.0](./zar-format-1.0.md) and its
+  [architecture overview](./zar-file-format.md).
 - Frame checksums detect accidental corruption; they are not authentication.
   Encrypted frames use authenticated encryption. See the
   [encryption and operation constraints](./zarlib-developer-guide.md#encryption-and-operation-constraints).
@@ -273,5 +274,5 @@ password, the connection is not authenticated. See the
   after each gap.
 
 For format implementation details, use the
-[format specification](./zar-file-format.md) and
+[format specification 1.0](./zar-format-1.0.md) and
 [framing and validation APIs](./zarlib-developer-guide.md#framing-and-validation-apis).

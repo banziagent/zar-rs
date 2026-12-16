@@ -1,5 +1,9 @@
 # ZAR file architecture
 
+> The normative, implementation-oriented specification is
+> [ZAR Archive Format Specification 1.0](./zar-format-1.0.md). This page is an
+> informative architecture overview with physical-layout diagrams.
+
 A ZAR archive is a container header followed by one or more physically
 contiguous commits. The container points to the first commit's header frame.
 Each commit stores its data blocks before its compressed logical header, and
