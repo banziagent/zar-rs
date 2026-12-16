@@ -98,6 +98,12 @@ rebuilds these packages from the selected workflow branch or tag and uploads
 them to an existing release whose version matches the project. Existing release
 assets are replaced only when explicitly requested. GitHub release uploads do
 not replace an already published NuGet.org package version.
+
+To publish the managed `ZarLib` package to NuGet.org, run the manually triggered
+**Publish ZarLib to NuGet** workflow with an existing release tag matching the
+project version. Configure the repository Actions secret `NUGET_API_KEY` with a
+NuGet.org API key that has push permission. NuGet.org does not allow overwriting
+an already published package version.
 For example, to bundle a locally built Linux x64 library:
 
 ```sh

@@ -76,6 +76,13 @@ By default the Java binding loads `../../target/release/libczarlib.so` on Linux
 Override it with `-Dzar.library=/absolute/path/to/libczarlib.so`. The test
 runtime enables native access for the FFM API.
 
+## Publishing to GitHub Packages
+
+The `Publish jzarlib to GitHub Packages` workflow publishes both Java bindings.
+Run it from the GitHub Actions tab with a stable release tag matching the
+versions in both Maven POM files. The workflow builds the native library and
+deploys the artifacts using the repository-scoped `GITHUB_TOKEN`.
+
 ## Publishing to Maven Central
 
 The Maven coordinates are `io.github.brmmm3:jzarlib-ffm`. Configure a GPG
@@ -96,6 +103,13 @@ token username and password in Maven's user `settings.xml` under server ID
   </servers>
 </settings>
 ```
+
+To publish both Java artifacts from GitHub Actions, run the
+`Publish jzarlib to Sonatype` workflow with a stable release tag matching both
+POM versions. Configure these repository Actions secrets:
+`CENTRAL_TOKEN_USERNAME`, `CENTRAL_TOKEN_PASSWORD`, `GPG_PRIVATE_KEY` (ASCII
+armored private key matching the configured signing-key fingerprint), and
+`GPG_PASSPHRASE`.
 
 Set those variables securely, then run from the repository root:
 
