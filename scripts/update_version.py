@@ -30,6 +30,11 @@ FIXED_FILES = (
     "bindings/wasizarlib/nodejs/package.json",
     "bindings/wasizarlib/nodejs/package-lock.json",
     "bindings/wasizarlib/README.md",
+    "io.github.brmmm3.Zarg.yml",
+    "packaging/linux/io.github.brmmm3.Zarg.yml",
+    "packaging/linux/io.github.brmmm3.Zarg.metainfo.xml",
+    "snapcraft.yaml",
+    "doc/installing.md",
     "packaging/windows/zar-rs.iss",
     "README.md",
     "packaging/README.md",
@@ -265,6 +270,30 @@ def plan_updates(root: Path, version: str) -> dict[Path, str]:
     updated[path] = replace_field(
         updated[path], rf"(/DAppVersion=){VERSION_PATTERN}( )", version
     )
+    for relative_path in (
+        "io.github.brmmm3.Zarg.yml",
+        "packaging/linux/io.github.brmmm3.Zarg.yml",
+    ):
+        path = root / relative_path
+        updated[path] = replace_field(
+            original[path],
+            rf"(^[ \t]*tag: ){VERSION_PATTERN}([ \t\r\n])",
+            version,
+        )
+    path = root / "snapcraft.yaml"
+    updated[path] = replace_field(
+        original[path], rf'(^version: "){VERSION_PATTERN}(")', version
+    )
+    path = root / "doc/installing.md"
+    updated[path] = replace_field(
+        original[path], rf"(/DAppVersion=){VERSION_PATTERN}([ \t])", version
+    )
+    path = root / "packaging/linux/io.github.brmmm3.Zarg.metainfo.xml"
+    updated[path] = replace_field(
+        original[path],
+        rf'(<release version="){VERSION_PATTERN}(" date="[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}"[ \t]*/>)',
+        version,
+    )
     path = root / "README.md"
     updated[path] = replace_field(
         original[path], rf"(ci\.yml/badge\.svg\?branch=){VERSION_PATTERN}(\))", version
@@ -288,10 +317,6 @@ def plan_updates(root: Path, version: str) -> dict[Path, str]:
         updated[path],
         rf"(winget\\Brmmm3\.ZarRs\\){VERSION_PATTERN}(\r?$)",
         version,
-    )
-    path = root / "packaging/windows/deploy-nuget.sh"
-    updated[path] = replace_field(
-        original[path], rf"(-p:PackageVersion=){VERSION_PATTERN}([ \t\r\n])", version
     )
     path = root / "packaging/linux/arch/PKGBUILD"
     updated[path] = replace_field(

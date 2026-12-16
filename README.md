@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/zarlib?style=flat-square&logo=rust)](https://crates.io/crates/zarlib)
 [![PyPI](https://img.shields.io/pypi/v/pyzarlib?style=flat-square&logo=pypi&logoColor=white&cacheSeconds=60)](https://pypi.org/project/pyzarlib/)
 [![Downloads](https://img.shields.io/github/downloads/brmmm3/zar-rs/total?style=flat-square&logo=github)](https://github.com/brmmm3/zar-rs/releases)
-[![CI](https://github.com/brmmm3/zar-rs/actions/workflows/ci.yml/badge.svg?branch=0.21.0)](https://github.com/brmmm3/zar-rs/actions/workflows/ci.yml)
+[![CI](https://github.com/brmmm3/zar-rs/actions/workflows/ci.yml/badge.svg?branch=0.22.0)](https://github.com/brmmm3/zar-rs/actions/workflows/ci.yml)
 [![docs.rs](https://img.shields.io/badge/docs.rs-zarlib-4c8bfd?logo=docs.rs&style=flat-square)](https://docs.rs/zarlib)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
 

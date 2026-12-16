@@ -40,7 +40,7 @@ pkg-fmt = "zip"
 
 [dependencies]
 clap.workspace = true
-zarlib = { version = "0.21.0", path = "../zarlib" }
+zarlib = { version = "0.22.0", path = "../zarlib" }
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

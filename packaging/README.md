@@ -46,23 +46,27 @@ reusing release assets; Windows may install Rust and Inno Setup.
 From the repository root, use Python 3.11 or newer:
 
 ```sh
-python3 scripts/update_version.py 0.21.0 --dry-run
-python3 scripts/update_version.py 0.21.0
+python3 scripts/update_version.py 0.22.0 --dry-run
+python3 scripts/update_version.py 0.22.0
 ```
 
 The script updates the Rust workspace and local dependency versions, Cargo and
 Node.js lockfiles, Python, Java, NuGet, Scoop, Chocolatey, Inno Setup and Arch
-package versions, and current release examples in the READMEs.
+package versions, Snapcraft and Flatpak manifest versions, AppStream release
+metadata, and current release examples in the READMEs and installation guide.
 It preserves file line endings, third-party dependency versions, and changelog
 history, and updates the current `Brmmm3.ZarRs` winget manifests and version
-directory. It does not create Git tags or publish.
+directory. It updates Flatpak manifest tags but preserves their source commit
+pins, and updates the AppStream version without changing its release date; set
+those values when the release commit and date are known. It does not create Git
+tags or publish.
 Scoop, Chocolatey and winget checksums are deliberately left unchanged. After the
 release assets are published, update them before using the repository package
 definitions:
 
 ```sh
-python3 scripts/update_checksums.py 0.21.0 --dry-run
-python3 scripts/update_checksums.py 0.21.0
+python3 scripts/update_checksums.py 0.22.0 --dry-run
+python3 scripts/update_checksums.py 0.22.0
 ```
 
 The checksum updater fetches SHA-256 digests from GitHub for Scoop, Chocolatey
@@ -81,7 +85,7 @@ assets, verified against GitHub's release digests, before packing.
 
 ```powershell
 cargo build --release --bins
-iscc /DAppVersion=0.21.0 packaging\windows\zar-rs.iss
+iscc /DAppVersion=0.22.0 packaging\windows\zar-rs.iss
 ```
 
 Use `/DSourceDir=target\<triple>\release` when building with `--target`, and
@@ -100,7 +104,7 @@ Versioned winget manifests are in `packaging/windows/winget`. Install one
 locally with, for example:
 
 ```powershell
-winget install --manifest packaging\windows\winget\Brmmm3.ZarRs\0.21.0
+winget install --manifest packaging\windows\winget\Brmmm3.ZarRs\0.22.0
 ```
 
 Validate all manifest sets with `./packaging/windows/winget/validate.ps1`.
@@ -120,7 +124,7 @@ with Chocolatey shims. Build and install it locally, for example:
 Push-Location packaging\windows\chocolatey\zar-rs
 choco pack zarg.nuspec --output-directory "$env:TEMP"
 Pop-Location
-choco install zar-rs --version 0.21.0 --source "$env:TEMP" -y
+choco install zar-rs --version 0.22.0 --source "$env:TEMP" -y
 ```
 
 The portable package does not register Explorer integration.

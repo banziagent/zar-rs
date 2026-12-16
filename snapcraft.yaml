@@ -1,6 +1,6 @@
 name: zar-rs
 base: core24
-version: "0.21.0"
+version: "0.22.0"
 summary: Create, update, browse and extract ZAR archives
 description: |
   ZAR is a modern alternative to zip/7z/tar.gz/tar.xz with fast parallel zstd (de-)compression,

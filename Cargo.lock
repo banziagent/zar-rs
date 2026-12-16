@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "cxxzarlib"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "czarlib"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "mimalloc",
  "serde_json",
@@ -4892,7 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "pyzarlib"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "mimalloc",
  "pyo3",
@@ -6477,7 +6477,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasizarlib"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "czarlib",
  "wit-bindgen",
@@ -7921,7 +7921,7 @@ dependencies = [
 
 [[package]]
 name = "zarclient"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -7938,7 +7938,7 @@ dependencies = [
 
 [[package]]
 name = "zarlib"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -7977,7 +7977,7 @@ dependencies = [
 
 [[package]]
 name = "zarlib-cli"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "clap",
  "crossterm",
@@ -7996,7 +7996,7 @@ dependencies = [
 
 [[package]]
 name = "zarlib-gui"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "ab_glyph",
  "catppuccin-egui",
@@ -8026,7 +8026,7 @@ dependencies = [
 
 [[package]]
 name = "zarlib-zcopy"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "clap",
  "getrandom 0.4.4",
@@ -8043,7 +8043,7 @@ dependencies = [
 
 [[package]]
 name = "zarmcp"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -8061,7 +8061,7 @@ dependencies = [
 
 [[package]]
 name = "zarmount"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "catppuccin-egui",
  "clap",
@@ -8087,7 +8087,7 @@ dependencies = [
 
 [[package]]
 name = "zarserver"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

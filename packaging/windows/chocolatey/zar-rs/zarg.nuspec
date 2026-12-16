@@ -2,7 +2,7 @@
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>zar-rs</id>
-    <version>0.21.0</version>
+    <version>0.22.0</version>
     <title>ZAR Archive Tools</title>
     <authors>Martin Bammer</authors>
     <copyright>Copyright (c) 2026 Martin Bammer</copyright>
@@ -13,9 +13,9 @@
     <bugTrackerUrl>https://github.com/brmmm3/zar-rs/issues</bugTrackerUrl>
     <packageSourceUrl>
       https://github.com/brmmm3/zar-rs/tree/master/packaging/windows/chocolatey/zar-rs</packageSourceUrl>
-    <iconUrl>https://cdn.jsdelivr.net/gh/brmmm3/zar-rs@0.21.0/zarlib-gui/assets/zarg-icon.ico</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/brmmm3/zar-rs@0.22.0/zarlib-gui/assets/zarg-icon.ico</iconUrl>
     <licenseUrl>https://github.com/brmmm3/zar-rs/blob/master/packaging/third-party-licenses/README.md</licenseUrl>
-    <releaseNotes>https://github.com/brmmm3/zar-rs/releases/tag/0.21.0</releaseNotes>
+    <releaseNotes>https://github.com/brmmm3/zar-rs/releases/tag/0.22.0</releaseNotes>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <summary>Archive tools with compression, deduplication, and commit-based history.</summary>
     <description>ZAR is an archive format and toolkit with compression, deduplication, and

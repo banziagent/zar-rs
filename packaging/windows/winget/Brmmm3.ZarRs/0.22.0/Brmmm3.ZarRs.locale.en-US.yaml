@@ -1,5 +1,5 @@
 PackageIdentifier: Brmmm3.ZarRs
-PackageVersion: 0.21.0
+PackageVersion: 0.22.0
 PackageLocale: en-US
 Publisher: Martin Bammer
 PublisherUrl: https://github.com/brmmm3
@@ -7,8 +7,8 @@ PublisherSupportUrl: https://github.com/brmmm3/zar-rs/issues
 PackageName: zarc
 PackageUrl: https://github.com/brmmm3/zar-rs
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/brmmm3/zar-rs/blob/0.21.0/packaging/third-party-licenses/README.md
+LicenseUrl: https://github.com/brmmm3/zar-rs/blob/0.22.0/packaging/third-party-licenses/README.md
 ShortDescription: Command-line archiver for ZAR archives.
-ReleaseNotesUrl: https://github.com/brmmm3/zar-rs/releases/tag/0.21.0
+ReleaseNotesUrl: https://github.com/brmmm3/zar-rs/releases/tag/0.22.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

@@ -84,7 +84,7 @@ serde_json.workspace = true
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 raw-window-handle = "0.6"
 tempfile = "3"
-zarlib = { version = "0.21.0", path = "../zarlib" }
+zarlib = { version = "0.22.0", path = "../zarlib" }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag = "2.1.1"

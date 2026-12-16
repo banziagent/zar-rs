@@ -1,6 +1,6 @@
 {
   "name": "@zar-rs/wasizarlib-node",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "Node.js bindings for the ZAR WASI Preview 2 component",
   "type": "module",
   "exports": "./index.js",

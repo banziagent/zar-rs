@@ -21,7 +21,7 @@ eframe = { path = "vendor/eframe" }
 
 [workspace.package]
 edition = "2024"
-version = "0.21.0"
+version = "0.22.0"
 license = "MIT OR Apache-2.0"
 authors = ["Martin Bammer <mrbm74@gmail.com>"]
 

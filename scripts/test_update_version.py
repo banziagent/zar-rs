@@ -81,6 +81,26 @@ class VersionUpdateTests(unittest.TestCase):
             if filename == "package-lock.json":
                 old["packages"][""]["version"] = "3.2.1"
             self.assertEqual(old, new)
+        for relative_path in (
+            "io.github.brmmm3.Zarg.yml",
+            "packaging/linux/io.github.brmmm3.Zarg.yml",
+        ):
+            path = self.root / relative_path
+            old_text = before[path].decode()
+            updated_text = path.read_text(encoding="utf-8")
+            self.assertIn("tag: 3.2.1", updated_text)
+            self.assertIn(
+                re.search(r"^[ \t]*commit: .+$", old_text, re.MULTILINE).group(),
+                updated_text,
+            )
+        snapcraft = (self.root / "snapcraft.yaml").read_text(encoding="utf-8")
+        self.assertIn('version: "3.2.1"', snapcraft)
+        installing = (self.root / "doc/installing.md").read_text(encoding="utf-8")
+        self.assertIn("/DAppVersion=3.2.1", installing)
+        metainfo = (
+            self.root / "packaging/linux/io.github.brmmm3.Zarg.metainfo.xml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('<release version="3.2.1" date="2026-12-09" />', metainfo)
         for name, nuspec in (("zar-rs", "zarg.nuspec"),):
             path = self.root / f"packaging/windows/scoop/{name}.json"
             old = json.loads(before[path])
@@ -164,12 +184,13 @@ class VersionUpdateTests(unittest.TestCase):
             self.root / "README.md",
             self.root / "bindings/wasizarlib/README.md",
             packaging_readme,
-            self.root / "packaging/windows/deploy-nuget.sh",
             arch,
         }
+        updates = update_version.plan_updates(self.root, "3.2.1")
         self.assertTrue(
-            targets.issubset(update_version.plan_updates(self.root, "3.2.1"))
+            targets.issubset(updates)
         )
+        self.assertNotIn(self.root / "packaging/windows/deploy-nuget.sh", updates)
         self.assertEqual(self.run_update("3.2.1")[0], 0)
 
         root_readme = (self.root / "README.md").read_text(encoding="utf-8")
@@ -191,7 +212,7 @@ class VersionUpdateTests(unittest.TestCase):
                 self.assertIn(line, updated_packaging)
 
         self.assertIn(
-            "-p:PackageVersion=3.2.1",
+            '-p:PackageVersion="$PACKAGE_VERSION"',
             (self.root / "packaging/windows/deploy-nuget.sh").read_text(),
         )
         updated_arch = arch.read_text(encoding="utf-8")
@@ -201,8 +222,8 @@ class VersionUpdateTests(unittest.TestCase):
                 self.assertIn(line, updated_arch)
 
     def test_missing_release_example_aborts_before_writing(self):
-        path = self.root / "packaging/windows/deploy-nuget.sh"
-        path.write_text(path.read_text().replace("PackageVersion=", "OtherVersion="))
+        path = update_version.winget_manifest_paths(self.root)[0]
+        path.write_text(path.read_text().replace("PackageVersion:", "OtherVersion:"))
         before = self.snapshot()
         result, error = self.run_update("3.2.1")
         self.assertEqual(result, 1)

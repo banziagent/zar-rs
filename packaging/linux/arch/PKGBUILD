@@ -1,5 +1,5 @@
 pkgname=zar-rs
-pkgver=0.21.0
+pkgver=0.22.0
 pkgrel=3
 pkgdesc="ZAR archive tools, graphical manager, MCP server and FUSE filesystem"
 arch=('x86_64' 'aarch64')
