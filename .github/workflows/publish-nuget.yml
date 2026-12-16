@@ -1,0 +1,66 @@
+name: Publish ZarLib to NuGet
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub release tag matching the ZarLib package version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-nuget-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ZarLib package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must be a stable x.y.z version" >&2
+            exit 1
+          fi
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Verify package version
+        env:
+          RELEASE_VERSION: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          package_version=$(dotnet msbuild bindings/csharpzarlib/ZarLib/ZarLib.csproj -getProperty:PackageVersion)
+          if [[ "$package_version" != "$RELEASE_VERSION" ]]; then
+            echo "Package version '$package_version' does not match release '$RELEASE_VERSION'" >&2
+            exit 1
+          fi
+
+      - name: Pack and publish to NuGet.org
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          RELEASE_VERSION: ${{ inputs.tag }}
+        run: |
+          if [[ -z "$NUGET_API_KEY" ]]; then
+            echo "The NUGET_API_KEY repository secret is required" >&2
+            exit 1
+          fi
+          sh packaging/windows/deploy-nuget.sh "$RELEASE_VERSION"

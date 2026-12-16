@@ -1,0 +1,107 @@
+name: Publish jzarlib to Sonatype
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable release tag to publish (for example 0.21.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Maven artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must be a stable x.y.z version" >&2
+            exit 1
+          fi
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Verify Maven artifact versions
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          expected = os.environ["RELEASE_TAG"]
+          namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+          for module in ("jzarlib-ffm", "jzarlib-jni"):
+              pom = Path("bindings") / module / "pom.xml"
+              root = ET.parse(pom).getroot()
+              version = root.findtext("m:version", namespaces=namespace)
+              if version != expected:
+                  raise SystemExit(
+                      f"{pom} declares version {version!r}, expected {expected!r}"
+                  )
+          PY
+
+      - name: Validate Sonatype credentials
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: |
+          if [[ -z "$CENTRAL_TOKEN_USERNAME" || -z "$CENTRAL_TOKEN_PASSWORD" ]]; then
+            echo "CENTRAL_TOKEN_USERNAME and CENTRAL_TOKEN_PASSWORD repository secrets are required" >&2
+            exit 1
+          fi
+
+      - name: Set up Java and Sonatype credentials
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+          server-id: central
+          server-username: CENTRAL_TOKEN_USERNAME
+          server-password: CENTRAL_TOKEN_PASSWORD
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # zizmor: ignore[unpinned-uses]
+        with:
+          toolchain: 1.100.1
+
+      - name: Import Maven signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$GPG_PRIVATE_KEY" ]]; then
+            echo "The GPG_PRIVATE_KEY repository secret is required" >&2
+            exit 1
+          fi
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --list-secret-keys DD79135E26B949A4F60E9CF0C5A25902F4B38B7E >/dev/null
+
+      - name: Publish both Java bindings
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "$GPG_PASSPHRASE" ]]; then
+            echo "The GPG_PASSPHRASE repository secret is required" >&2
+            exit 1
+          fi
+          sh packaging/deploy-jzarlib-on-sonatype.sh
