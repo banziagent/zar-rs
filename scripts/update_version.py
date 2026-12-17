@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Update current project package versions without changing release history or hashes."""
 
 from __future__ import annotations

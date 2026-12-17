@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Pack the project into a zip archive, skipping everything .gitignore excludes.
 
 Uses only the Python standard library. Nested .gitignore files, negation (`!`),
@@ -156,7 +155,10 @@ def collect(root: Path, skip: Path | None):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument(
-        "-o", "--output", type=Path, default=ROOT / f"{ROOT.name}.zip",
+        "-o",
+        "--output",
+        type=Path,
+        default=ROOT / f"{ROOT.name}.zip",
         help="output zip file (default: <project>.zip in the project root)",
     )
     parser.add_argument("-l", "--level", type=int, default=6, help="deflate level 0-9")

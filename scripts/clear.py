@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Clean Cargo artifacts and generated files from the repository."""
 
 from __future__ import annotations
@@ -32,8 +31,11 @@ def clear_repository(root: Path, *, dry_run: bool = False) -> None:
             parts = relative.parts
             remove = (
                 name in {"__pycache__", ".pytest_cache"}
-                or (parts[0] == "bindings" and len(parts) > 1 and name in {"bin", "obj"})
-                or relative in {
+                or (
+                    parts[0] == "bindings" and len(parts) > 1 and name in {"bin", "obj"}
+                )
+                or relative
+                in {
                     Path("bindings/jzarlib-ffm/target"),
                     Path("bindings/jzarlib-jni/target"),
                     Path("bindings/wasizarlib/nodejs/dist"),
@@ -45,7 +47,9 @@ def clear_repository(root: Path, *, dry_run: bool = False) -> None:
                 or parent == root / "testdata"
             )
             if remove:
-                print(f"{'Would remove' if dry_run else 'Removing'}: {relative.as_posix()}")
+                print(
+                    f"{'Would remove' if dry_run else 'Removing'}: {relative.as_posix()}"
+                )
                 if not dry_run:
                     shutil.rmtree(path)
                 dirs.remove(name)
@@ -53,7 +57,9 @@ def clear_repository(root: Path, *, dry_run: bool = False) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="show what would be cleaned")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="show what would be cleaned"
+    )
     args = parser.parse_args(argv)
     clear_repository(ROOT, dry_run=args.dry_run)
     return 0

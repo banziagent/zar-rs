@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Download benchmark reports and charts from an Archive benchmarks workflow run."""
 
 from __future__ import annotations

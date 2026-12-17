@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Replace CRLF line endings with LF in Git-tracked and non-ignored files."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Benchmark archivers with Linux 4.0.1 and precompiled Linux 6.18.67 ZAR datasets.
 
 Every format is measured with a hot file cache (the source tree is read once
@@ -319,7 +318,9 @@ def _linux_storage_info(location: str, path: Path) -> StorageInfo:
         models.append(f"{backing.name}: {model}" if len(backing_devices) > 1 else model)
     model = "; ".join(models)
     if backing_devices != [block]:
-        device += f" (backing: {', '.join(backing.name for backing in backing_devices)})"
+        device += (
+            f" (backing: {', '.join(backing.name for backing in backing_devices)})"
+        )
     return StorageInfo(location, media_type, model, device)
 
 
@@ -1142,13 +1143,19 @@ def _remove_with_retry(path: Path, max_attempts: int = 5) -> None:
             time.sleep(0.5)
 
 
-def _replace_dataset_with_retry(source: Path, destination: Path, max_attempts: int = 5) -> None:
+def _replace_dataset_with_retry(
+    source: Path, destination: Path, max_attempts: int = 5
+) -> None:
     for attempt in range(max_attempts):
         try:
             source.replace(destination)
             return
         except OSError as error:
-            if os.name != "nt" or error.winerror not in (5, 32, 33) or attempt == max_attempts - 1:
+            if (
+                os.name != "nt"
+                or error.winerror not in (5, 32, 33)
+                or attempt == max_attempts - 1
+            ):
                 raise
             time.sleep(0.5)
 
@@ -1369,12 +1376,18 @@ def compress_zarlib(
     command = [str(binary), "create"]
     if encrypted:
         command.extend(
-            ["--password-stdin" if os.name == "nt" else "--password", "--aead", "aes-256-gcm"]
+            [
+                "--password-stdin" if os.name == "nt" else "--password",
+                "--aead",
+                "aes-256-gcm",
+            ]
         )
     command.extend([str(path), source_dir.name])
     if encrypted and os.name == "nt":
         run_command(
-            command, cwd=source_dir.parent, input_data=(ENCRYPTED_PASSWORD + "\n").encode()
+            command,
+            cwd=source_dir.parent,
+            input_data=(ENCRYPTED_PASSWORD + "\n").encode(),
         )
     elif encrypted:
         run_with_password(command, source_dir.parent, ENCRYPTED_PASSWORD)
@@ -1528,7 +1541,9 @@ def extract_archive(
         command.extend([str(path), "--output", str(EXTRACTION_DIR)])
         if encrypted and os.name == "nt":
             run_command(
-                command, cwd=TESTRESULTS, input_data=(ENCRYPTED_PASSWORD + "\n").encode()
+                command,
+                cwd=TESTRESULTS,
+                input_data=(ENCRYPTED_PASSWORD + "\n").encode(),
             )
         elif encrypted:
             run_with_password(command, TESTRESULTS, ENCRYPTED_PASSWORD)
@@ -1610,7 +1625,8 @@ def svg_chart(
         previous = archive_results.get(identity)
         rank = (not item.get("failures"), item["cache"] == "hot")
         if previous is None or rank > (
-            not previous.get("failures"), previous["cache"] == "hot"
+            not previous.get("failures"),
+            previous["cache"] == "hot",
         ):
             archive_results[identity] = item
     archive_items = list(archive_results.values())
@@ -1618,7 +1634,9 @@ def svg_chart(
     bar_panel_height = 80 + row_height * len(results)
     top = 120
     ts_panel_height = 250
-    height = top + archive_panel_height + bar_panel_height * 3 + ts_panel_height * 4 + 40
+    height = (
+        top + archive_panel_height + bar_panel_height * 3 + ts_panel_height * 4 + 40
+    )
     multiple_caches = len({item["cache"] for item in results}) > 1
     colors = {
         "zarlib": "#2563eb",
@@ -1812,8 +1830,13 @@ def svg_chart(
         return "\n".join(parts)
 
     archive_panel = chart_panel(
-        "Archive size", "archive_bytes", "MiB", top, 1024 * 1024,
-        items=archive_items, show_cache=False,
+        "Archive size",
+        "archive_bytes",
+        "MiB",
+        top,
+        1024 * 1024,
+        items=archive_items,
+        show_cache=False,
     )
     compression_panel = chart_panel(
         "Compression time",
@@ -2440,17 +2463,26 @@ def run_benchmarks(
 ) -> bool:
     selected_datasets = None
     if dataset_name is not None:
-        selected_datasets = {dataset_name} if isinstance(dataset_name, str) else set(dataset_name)
+        selected_datasets = (
+            {dataset_name} if isinstance(dataset_name, str) else set(dataset_name)
+        )
     unknown_datasets = (selected_datasets or set()) - {name for name, _ in DATASETS}
     if unknown_datasets or selected_datasets == set():
-        raise ValueError(f"Unknown or empty benchmark dataset selection: {dataset_name}")
+        raise ValueError(
+            f"Unknown or empty benchmark dataset selection: {dataset_name}"
+        )
     if archivers is not None and (not archivers or set(archivers) - set(ARCHIVERS)):
         raise ValueError(f"Unknown or empty archiver selection: {archivers}")
     if iterations is not None and (type(iterations) is not int or iterations < 1):
         raise ValueError("iterations must be a positive integer")
     if output_dir is not None:
         resolved_output = output_dir.resolve()
-        for scratch_dir in (ARCHIVE_DIR, EXTRACTION_DIR, DATASET_DIR, BENCHMARK_CACHE_DIR):
+        for scratch_dir in (
+            ARCHIVE_DIR,
+            EXTRACTION_DIR,
+            DATASET_DIR,
+            BENCHMARK_CACHE_DIR,
+        ):
             if resolved_output.is_relative_to(scratch_dir.resolve()):
                 raise ValueError(
                     f"Benchmark output cannot be inside scratch directory: {scratch_dir}"
@@ -2494,8 +2526,14 @@ def run_benchmarks(
         raise RuntimeError(
             f"Refusing to clean symlinked benchmark cache: {BENCHMARK_CACHE_DIR}"
         )
+
     def selected_cache(test_name: str) -> bool:
-        if selected_datasets is None and archivers is None and iterations is None and mode == "both":
+        if (
+            selected_datasets is None
+            and archivers is None
+            and iterations is None
+            and mode == "both"
+        ):
             return True
         if not test_name.endswith(".json"):
             return False
@@ -2508,8 +2546,12 @@ def run_benchmarks(
                             f"{cache}-run-"
                         )
                         if test_name.startswith(prefix):
-                            run = test_name[len(prefix):-len(".json")]
-                            limit = iterations if iterations is not None else (2 if cache == "hot" else 1)
+                            run = test_name[len(prefix) : -len(".json")]
+                            limit = (
+                                iterations
+                                if iterations is not None
+                                else (2 if cache == "hot" else 1)
+                            )
                             return run.isdecimal() and 1 <= int(run) <= limit
         return False
 
@@ -2555,11 +2597,18 @@ def _run_benchmark_dataset(
     requested = set(ARCHIVERS if archivers is None else archivers)
     zstd_supported = (
         seven_zip_supports_zstd(tools["7z"])
-        if "7z-zstd" in requested and "7z" in tools else False
+        if "7z-zstd" in requested and "7z" in tools
+        else False
     )
     if archivers is not None and "7z-zstd" in requested and not zstd_supported:
-        raise RuntimeError("The selected 7z-zstd archiver requires 7-Zip with Zstandard support")
-    if archivers is not None and "zip" in requested and not {"zip", "unzip"} <= tools.keys():
+        raise RuntimeError(
+            "The selected 7z-zstd archiver requires 7-Zip with Zstandard support"
+        )
+    if (
+        archivers is not None
+        and "zip" in requested
+        and not {"zip", "unzip"} <= tools.keys()
+    ):
         raise RuntimeError("The selected zip archiver requires zip and unzip")
     if archivers is not None and requested & {"7z", "7z-zstd"} and "7z" not in tools:
         raise RuntimeError("The selected 7z archiver requires 7-Zip")
@@ -2677,7 +2726,11 @@ def _run_benchmark_dataset(
                     )
 
             for cache, method in ((c, m) for c in caches for m in methods):
-                runs_per_test = iterations if iterations is not None else (2 if cache == "hot" else 1)
+                runs_per_test = (
+                    iterations
+                    if iterations is not None
+                    else (2 if cache == "hot" else 1)
+                )
                 for encrypted in (False, True):
                     if (method, encrypted) in skipped:
                         continue
@@ -3039,7 +3092,9 @@ def positive_iterations(value: str) -> int:
     try:
         count = int(value)
     except ValueError as error:
-        raise argparse.ArgumentTypeError("iterations must be a positive integer") from error
+        raise argparse.ArgumentTypeError(
+            "iterations must be a positive integer"
+        ) from error
     if count < 1:
         raise argparse.ArgumentTypeError("iterations must be a positive integer")
     return count
@@ -3057,14 +3112,16 @@ def main() -> int:
         help="file cache state to benchmark (default: both; cold needs root/elevation)",
     )
     parser.add_argument(
-        "--dataset", "--testdata",
+        "--dataset",
+        "--testdata",
         choices=tuple(name for name, _ in DATASETS),
         nargs="+",
         action="extend",
         help="datasets to benchmark; repeat or supply multiple names (default: all)",
     )
     parser.add_argument(
-        "--archiver", "--archivers",
+        "--archiver",
+        "--archivers",
         choices=ARCHIVERS,
         nargs="+",
         action="extend",
@@ -3097,8 +3154,14 @@ def main() -> int:
             install_missing_tools(args.archiver)
         tools = require_tools(args.archiver)
         if not run_benchmarks(
-            tools, args.cargo, args.mode, args.accept_sysinternals_eula, args.dataset,
-            args.archiver, args.iterations, args.output,
+            tools,
+            args.cargo,
+            args.mode,
+            args.accept_sysinternals_eula,
+            args.dataset,
+            args.archiver,
+            args.iterations,
+            args.output,
         ):
             return 1
     except (OSError, RuntimeError, TimeoutError, ValueError) as error:

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Run the locally applicable ci.yml jobs sequentially; write artifacts to dist."""
 
 from __future__ import annotations
@@ -29,12 +28,8 @@ FONT_LICENSE_FILES = (
     "emoji-icon-font-mit-license.txt",
     "egui-icons.txt",
 )
-FONT_LICENSE_SOURCE = Path(
-    "packaging/third-party-licenses/egui-default-fonts-0.38.0"
-)
-FONT_LICENSE_ARCHIVE_PATH = Path(
-    "licenses/third-party/egui-default-fonts-0.38.0"
-)
+FONT_LICENSE_SOURCE = Path("packaging/third-party-licenses/egui-default-fonts-0.38.0")
+FONT_LICENSE_ARCHIVE_PATH = Path("licenses/third-party/egui-default-fonts-0.38.0")
 PLATFORMS = (
     ("linux-x86_64", "Linux", "x86_64", "x86_64-unknown-linux-gnu", False),
     ("linux-aarch64", "Linux", "aarch64", "aarch64-unknown-linux-gnu", False),
@@ -111,7 +106,10 @@ def refresh_windows_path() -> None:
     entries = []
     for hive, key_path in (
         (winreg.HKEY_CURRENT_USER, "Environment"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
     ):
         try:
             with winreg.OpenKey(hive, key_path) as key:
@@ -241,7 +239,16 @@ _PYENV_BUILD_PACKAGES = {
         "libffi-devel",
         "xz-devel",
     ],
-    "pacman": ["base-devel", "openssl", "zlib", "xz", "tk", "readline", "sqlite", "libffi"],
+    "pacman": [
+        "base-devel",
+        "openssl",
+        "zlib",
+        "xz",
+        "tk",
+        "readline",
+        "sqlite",
+        "libffi",
+    ],
     "zypper": [
         "gcc",
         "make",
@@ -280,7 +287,9 @@ def install_missing_tool(name: str) -> None:
         return
     if name == "ruff":
         command([sys.executable, "-m", "pip", "install", "--user", "ruff"])
-        scripts = Path(sys.executable).parent / ("Scripts" if os.name == "nt" else "bin")
+        scripts = Path(sys.executable).parent / (
+            "Scripts" if os.name == "nt" else "bin"
+        )
         user_base = subprocess.run(
             [sys.executable, "-m", "site", "--user-base"],
             text=True,
@@ -329,7 +338,9 @@ def install_missing_tool(name: str) -> None:
         else:
             return
         refresh_windows_path()
-        llvm_bin = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "LLVM/bin"
+        llvm_bin = (
+            Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "LLVM/bin"
+        )
         if name in ("cc", "c++", "g++", "clang") and llvm_bin.is_dir():
             os.environ["PATH"] = str(llvm_bin) + os.pathsep + os.environ["PATH"]
         return
@@ -418,7 +429,10 @@ def cargo_fmt() -> None:
     try:
         command(check)
     except subprocess.CalledProcessError:
-        print("Formatting check failed; applying cargo fmt and checking again.", flush=True)
+        print(
+            "Formatting check failed; applying cargo fmt and checking again.",
+            flush=True,
+        )
         command(["cargo", "fmt", "--all"])
         command(check)
 
@@ -566,7 +580,9 @@ def windows_python(version: str) -> str:
     if executable:
         return executable
     if not AUTO_INSTALL_ENABLED:
-        raise JobFailure(f"Python {version} is not installed; rerun without --no-install")
+        raise JobFailure(
+            f"Python {version} is not installed; rerun without --no-install"
+        )
     install_missing_tool(f"python-{version}")
     refresh_windows_path()
     executable = find_with_launcher()
@@ -587,7 +603,9 @@ def find_python(version: str, overrides: dict[str, str]) -> str:
         if python_identity(candidate) != version:
             raise JobFailure(f"Python at {candidate} does not match {version}")
     except (OSError, subprocess.CalledProcessError) as error:
-        raise JobFailure(f"Python {version} is unavailable at {candidate}: {error}") from error
+        raise JobFailure(
+            f"Python {version} is unavailable at {candidate}: {error}"
+        ) from error
     return candidate
 
 
@@ -663,9 +681,7 @@ def cxx_api_tests() -> None:
         (ROOT / "target/release/build").glob("cxxzarlib-*/out/cxxbridge/include")
     )
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    cxx_headers = sorted(
-        (cargo_home / "registry/src").glob("*/cxx-*/include")
-    )
+    cxx_headers = sorted((cargo_home / "registry/src").glob("*/cxx-*/include"))
     if len(bridge_headers) != 1 or not cxx_headers:
         raise JobFailure("CXX bridge or crate headers were not generated")
     with tempfile.TemporaryDirectory(prefix="zar-ci-cxx-") as temp:
@@ -698,13 +714,25 @@ def go_tests(system: str) -> None:
     require("go")
     require("cc")
     command(
-        ["cargo", "build", "--locked", "-p", "czarlib", "--target-dir", str(ROOT / "target")]
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "-p",
+            "czarlib",
+            "--target-dir",
+            str(ROOT / "target"),
+        ]
     )
     env = os.environ.copy()
     library_path = str(ROOT / "target/debug")
     variable = "DYLD_LIBRARY_PATH" if system == "Darwin" else "LD_LIBRARY_PATH"
     existing_path = env.get(variable)
-    env[variable] = os.pathsep.join([library_path, existing_path]) if existing_path else library_path
+    env[variable] = (
+        os.pathsep.join([library_path, existing_path])
+        if existing_path
+        else library_path
+    )
     command(["go", "test", "./..."], cwd=ROOT / "bindings/gozarlib", env=env)
 
 
@@ -757,9 +785,7 @@ def ensure_java25() -> None:
             check=False,
         )
         output = result.stdout + result.stderr
-        version = next(
-            (token for token in output.split() if token[:1].isdigit()), None
-        )
+        version = next((token for token in output.split() if token[:1].isdigit()), None)
         if result.returncode != 0 or version is None:
             return None
         try:
@@ -834,7 +860,9 @@ def windows_msvc_environment() -> tuple[str, dict[str, str]]:
 
     compiler = shutil.which("cl", path=env.get("Path", env.get("PATH", "")))
     if compiler is None:
-        raise JobFailure("cl.exe was not found in the activated Visual Studio environment")
+        raise JobFailure(
+            "cl.exe was not found in the activated Visual Studio environment"
+        )
     return compiler, env
 
 
@@ -964,8 +992,14 @@ def python_tests(version: str, overrides: dict[str, str]) -> None:
             env["PYTHON_GIL"] = "0"
         vpython = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         command([str(vpython), "-m", "pip", "install", "pytest>=8"], env=env)
-        command([maturin, "develop", "--release"], cwd=ROOT / "bindings/pyzarlib", env=env)
-        command([str(vpython), "-Wd", "-m", "pytest"], cwd=ROOT / "bindings/pyzarlib", env=env)
+        command(
+            [maturin, "develop", "--release"], cwd=ROOT / "bindings/pyzarlib", env=env
+        )
+        command(
+            [str(vpython), "-Wd", "-m", "pytest"],
+            cwd=ROOT / "bindings/pyzarlib",
+            env=env,
+        )
 
 
 def java_bindings(module: str, system: str) -> None:
@@ -973,7 +1007,15 @@ def java_bindings(module: str, system: str) -> None:
     ensure_java25()
     env = os.environ.copy()
     command(
-        ["cargo", "build", "--manifest-path", "Cargo.toml", "--release", "-p", "czarlib"]
+        [
+            "cargo",
+            "build",
+            "--manifest-path",
+            "Cargo.toml",
+            "--release",
+            "-p",
+            "czarlib",
+        ]
     )
     if module == "jzarlib-jni":
         if system == "Windows":
@@ -1017,7 +1059,9 @@ def java_bindings(module: str, system: str) -> None:
             "Windows": "windows-latest",
         }[system]
         stage = Path(temp) / f"{module}-{runner}"
-        copy_required(one_file(ROOT / "bindings" / module / "target", f"{module}-*.jar"), stage)
+        copy_required(
+            one_file(ROOT / "bindings" / module / "target", f"{module}-*.jar"), stage
+        )
         lib = {
             "Linux": "libczarlib.so",
             "Darwin": "libczarlib.dylib",
@@ -1235,6 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
             runner.skip(name, "CI job runs on Linux and Windows")
 
     if linux:
+
         def lua_tests() -> None:
             command(["cargo", "build", "--locked", "-p", "czarlib"])
             command(["make", "-C", "bindings/luazarlib", "test"])
@@ -1249,9 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
 
     runner.run(
         "cxxzarlib-build",
-        lambda: command(
-            ["cargo", "build", "--locked", "--release", "-p", "cxxzarlib"]
-        ),
+        lambda: command(["cargo", "build", "--locked", "--release", "-p", "cxxzarlib"]),
     )
     if system == "Linux":
         runner.run("cxxzarlib-native-test", cxx_api_tests, ("cxxzarlib-build",))

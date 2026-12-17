@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Refresh zarg screenshots on an unlocked Windows desktop.
 
 Requires Pillow 11.2.1 or later, pywinauto, and built zarg and zarc binaries. The script opens
@@ -64,15 +63,21 @@ class WindowsAccessibility(shared.Accessibility):
         self.main_handle = None
 
     def frames(self):
-        windows = [window for window in self.desktop.windows(
-            process=self.process.pid, visible_only=True
-        ) if window.window_text()]
+        windows = [
+            window
+            for window in self.desktop.windows(
+                process=self.process.pid, visible_only=True
+            )
+            if window.window_text()
+        ]
         if self.main_handle is None:
             for window in windows:
                 if "ZAR Archive Manager" in window.window_text():
                     self.main_handle = window.handle
                     break
-        main = next((window for window in windows if window.handle == self.main_handle), None)
+        main = next(
+            (window for window in windows if window.handle == self.main_handle), None
+        )
         if main is not None:
             windows.remove(main)
             windows.insert(0, main)
@@ -94,8 +99,12 @@ class WindowsAccessibility(shared.Accessibility):
         from pywinauto.uia_defines import NoPatternInterfaceError
 
         node = self.wait(
-            lambda: (candidate if (candidate := self.find(name, frame, role))
-                     and candidate.control.is_enabled() else None),
+            lambda: (
+                candidate
+                if (candidate := self.find(name, frame, role))
+                and candidate.control.is_enabled()
+                else None
+            ),
             f"{name!r} to become enabled",
         )
         if role == "toggle button":
@@ -110,14 +119,20 @@ class WindowsAccessibility(shared.Accessibility):
 
     def set_first_entry(self, value):
         entry = next(
-            (node for node in self.walk(self.frame(1)) if node.get_role_name() == "entry"),
+            (
+                node
+                for node in self.walk(self.frame(1))
+                if node.get_role_name() == "entry"
+            ),
             None,
         )
         if entry is None:
             raise RuntimeError("Could not find the extraction destination")
         entry.set_text_contents(value)
-        self.wait(lambda: entry.control.iface_value.CurrentValue == str(value),
-                  "extraction destination to update")
+        self.wait(
+            lambda: entry.control.iface_value.CurrentValue == str(value),
+            "extraction destination to update",
+        )
 
     def choose_existing_file_ask(self):
         self.select_combo(3, "Ask")
@@ -125,8 +140,9 @@ class WindowsAccessibility(shared.Accessibility):
     def select_combo(self, index, value):
         for attempt in range(3):
             frame = self.frame(1)
-            combos = [node for node in self.walk(frame)
-                      if node.get_role_name() == "combo box"]
+            combos = [
+                node for node in self.walk(frame) if node.get_role_name() == "combo box"
+            ]
             if len(combos) <= index:
                 raise RuntimeError(f"Could not find combo box {index}")
             frame.control.set_focus()
@@ -173,10 +189,20 @@ def create_encrypted_fixture(work, env):
     source = work / "encrypted-fixture.txt"
     source.write_text("Screenshot fixture\n", encoding="utf-8")
     shared.run(
-        "zarc", "create", "--no-config", "--no-progress", "--password-stdin",
-        "--encryption-scope", "data", str(work / "encrypted.zar"), str(source),
-        input=secrets.token_hex(16) + "\n", env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+        "zarc",
+        "create",
+        "--no-config",
+        "--no-progress",
+        "--password-stdin",
+        "--encryption-scope",
+        "data",
+        str(work / "encrypted.zar"),
+        str(source),
+        input=secrets.token_hex(16) + "\n",
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=60,
     )
 
 
@@ -187,7 +213,9 @@ def main(output_dir=shared.MEDIA):
         import PIL.ImageGrab
         import pywinauto
     except ImportError as error:
-        raise RuntimeError('Install screenshot dependencies with: python -m pip install "Pillow>=11.2.1" pywinauto') from error
+        raise RuntimeError(
+            'Install screenshot dependencies with: python -m pip install "Pillow>=11.2.1" pywinauto'
+        ) from error
     for program in ("zarc", "zarg"):
         if not shutil.which(program, path=shared.executable_path()):
             raise RuntimeError(f"Missing required program: {program}")
@@ -204,17 +232,25 @@ def main(output_dir=shared.MEDIA):
         with broken.open("r+b") as file:
             file.write(b"\0")
         env = os.environ.copy()
-        env.update(APPDATA=str(work / "config"), LOCALAPPDATA=str(work / "local"),
-                   PATH=shared.executable_path())
+        env.update(
+            APPDATA=str(work / "config"),
+            LOCALAPPDATA=str(work / "local"),
+            PATH=shared.executable_path(),
+        )
         create_encrypted_fixture(work, env)
         settings = work / "config" / "zarg"
         settings.mkdir(parents=True)
         (settings / "settings.conf").write_text(
-            f"theme=dark\nrecent={work / 'encrypted.zar'}\nrecent={broken}\n", encoding="utf-8"
+            f"theme=dark\nrecent={work / 'encrypted.zar'}\nrecent={broken}\n",
+            encoding="utf-8",
         )
-        with tempfile.TemporaryDirectory(prefix=".zarg-screenshots-", dir=output_dir) as directory:
+        with tempfile.TemporaryDirectory(
+            prefix=".zarg-screenshots-", dir=output_dir
+        ) as directory:
             staging = Path(directory)
-            shared.run(sys.executable, __file__, "--automate", str(work), str(staging), env=env)
+            shared.run(
+                sys.executable, __file__, "--automate", str(work), str(staging), env=env
+            )
             actual = {path.name for path in staging.glob("zarg-*.png")}
             if actual != expected:
                 raise RuntimeError(
@@ -235,8 +271,15 @@ if __name__ == "__main__":
         elif len(sys.argv) == 1:
             main()
         else:
-            raise ValueError("Usage: update_zarg_screenshots_windows.py [--output-dir DIR]")
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError,
-            subprocess.TimeoutExpired) as error:
+            raise ValueError(
+                "Usage: update_zarg_screenshots_windows.py [--output-dir DIR]"
+            )
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+    ) as error:
         print(f"Screenshot update failed: {error}", file=sys.stderr)
         sys.exit(1)

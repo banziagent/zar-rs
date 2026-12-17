@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build packaging outputs for the current operating system and CPU architecture."""
 
 from __future__ import annotations
@@ -188,7 +187,9 @@ def inno_setup_compiler() -> str:
             return str(candidate)
     compiler = shutil.which("ISCC.exe") or shutil.which("ISCC")
     if compiler is None:
-        raise PackagingFailure("Inno Setup installation completed but ISCC.exe was not found")
+        raise PackagingFailure(
+            "Inno Setup installation completed but ISCC.exe was not found"
+        )
     return compiler
 
 
@@ -217,10 +218,10 @@ def build_windows_installers(dist: Path | None = None) -> None:
     )
     binary_directory = ROOT / "target" / target / "release"
     args = [
-            iscc,
-            f"/DAppVersion={version}",
-            f"/DArch={architecture}",
-            f"/DSourceDir={binary_directory}",
+        iscc,
+        f"/DAppVersion={version}",
+        f"/DArch={architecture}",
+        f"/DSourceDir={binary_directory}",
     ]
     if dist is not None:
         args.append(f"/O{dist}")
@@ -241,9 +242,7 @@ def build_macos_packages(
     command(["bash", str(script), *formats], env)
 
 
-def build_for_system(
-    system: str, packages: tuple[str, ...] | None = None
-) -> None:
+def build_for_system(system: str, packages: tuple[str, ...] | None = None) -> None:
     available = {
         "Linux": LINUX_FORMATS,
         "Windows": WINDOWS_FORMATS,

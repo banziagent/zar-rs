@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Refresh zarg screenshots through AT-SPI automation.
 
 When a graphical session and a focused-window capture tool are available
@@ -273,7 +272,9 @@ def ensure_session_atspi_bus(env):
         return
     if not shutil.which("systemctl"):
         raise RuntimeError(f"The accessibility bus socket {path} is missing")
-    run("systemctl", "--user", "restart", "at-spi-dbus-bus.service", env=env, timeout=15)
+    run(
+        "systemctl", "--user", "restart", "at-spi-dbus-bus.service", env=env, timeout=15
+    )
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if path.is_socket():
@@ -425,22 +426,46 @@ BASE_SCREENSHOTS = (
 
 DIALOG_TABS = {
     "new": ("General", "Metadata", "Advanced", "Encryption", "Filters"),
-    "add": ("Files", "Compression", "Metadata", "Advanced", "Unlock", "Encryption", "Filters"),
+    "add": (
+        "Files",
+        "Compression",
+        "Metadata",
+        "Advanced",
+        "Unlock",
+        "Encryption",
+        "Filters",
+    ),
     "extract": ("General", "Advanced", "Encryption", "Filter"),
-    "settings": ("Appearance", "Compression", "Performance", "Advanced", "Encryption", "Filters"),
+    "settings": (
+        "Appearance",
+        "Compression",
+        "Performance",
+        "Advanced",
+        "Encryption",
+        "Filters",
+    ),
 }
-CHANGE_ACTIONS = ("Encrypt", "Decrypt", "Change encryption", "Change Name / Description")
+CHANGE_ACTIONS = (
+    "Encrypt",
+    "Decrypt",
+    "Change encryption",
+    "Change Name / Description",
+)
 
 
 def screenshot_suffix(label):
     return re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
 
 
-SCREENSHOTS = BASE_SCREENSHOTS + tuple(
-    f"{name}-{screenshot_suffix(tab)}"
-    for name, tabs in DIALOG_TABS.items()
-    for tab in tabs
-) + tuple(f"change-commits-{screenshot_suffix(action)}" for action in CHANGE_ACTIONS)
+SCREENSHOTS = (
+    BASE_SCREENSHOTS
+    + tuple(
+        f"{name}-{screenshot_suffix(tab)}"
+        for name, tabs in DIALOG_TABS.items()
+        for tab in tabs
+    )
+    + tuple(f"change-commits-{screenshot_suffix(action)}" for action in CHANGE_ACTIONS)
+)
 
 
 def check_screenshot_inventory(output_dir):
@@ -680,8 +705,11 @@ class Accessibility:
 
     def select_combo(self, index, value):
         def combos():
-            return [node for node in self.walk(self.frame(1))
-                    if node.get_role_name() == "combo box"]
+            return [
+                node
+                for node in self.walk(self.frame(1))
+                if node.get_role_name() == "combo box"
+            ]
 
         def popup_open():
             return any(
@@ -691,7 +719,11 @@ class Accessibility:
             )
 
         boxes = combos()
-        if len(boxes) <= index or not boxes[index].is_action() or not boxes[index].do_action(0):
+        if (
+            len(boxes) <= index
+            or not boxes[index].is_action()
+            or not boxes[index].do_action(0)
+        ):
             raise RuntimeError(f"Could not open combo box {index}")
         self.click(value, 1)
         # The accessibility action selects the value but leaves the egui
@@ -899,10 +931,18 @@ def automate(work, staging, mode="weston", show_stderr=False):
             driver.frame(1)
             capture(name, title)
             if name in DIALOG_TABS:
-                capture_tabs(driver, capture, name, title, (
-                    tab for tab in DIALOG_TABS[name]
-                    if (name, tab) not in (("add", "Unlock"), ("extract", "Encryption"))
-                ))
+                capture_tabs(
+                    driver,
+                    capture,
+                    name,
+                    title,
+                    (
+                        tab
+                        for tab in DIALOG_TABS[name]
+                        if (name, tab)
+                        not in (("add", "Unlock"), ("extract", "Encryption"))
+                    ),
+                )
             driver.close_dialog("Close" if name == "information" else "Cancel")
 
         for name, title, item, close in (

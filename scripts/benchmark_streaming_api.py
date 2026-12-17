@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Benchmark zarserver/zarclient transfers at 100, 200, and 400 Mbit/s.
 
 The default mode runs both endpoints locally with bandwidth shaping: Linux
@@ -69,7 +68,9 @@ def free_port() -> int:
         return listener.getsockname()[1]
 
 
-def wait_for_server(process: subprocess.Popen[bytes], port: int, log_path: Path) -> None:
+def wait_for_server(
+    process: subprocess.Popen[bytes], port: int, log_path: Path
+) -> None:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -129,7 +130,9 @@ class ShapedConnection(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         proxy: ShapedProxy = self.server
         try:
-            with socket.create_connection(("127.0.0.1", proxy.server_port), timeout=1) as upstream:
+            with socket.create_connection(
+                ("127.0.0.1", proxy.server_port), timeout=1
+            ) as upstream:
                 client = self.request
                 client.settimeout(0.2)
                 upstream.settimeout(0.2)
@@ -160,7 +163,9 @@ class ShapedConnection(socketserver.BaseRequestHandler):
                         except OSError:
                             pass
 
-                worker = threading.Thread(target=forward, args=(client, upstream), daemon=True)
+                worker = threading.Thread(
+                    target=forward, args=(client, upstream), daemon=True
+                )
                 worker.start()
                 forward(upstream, client)
                 worker.join()
@@ -241,7 +246,9 @@ def measure(
         transferred = transferred_bytes
     else:
         if not output.is_file():
-            raise RuntimeError(f"Transfer did not produce its expected output: {output}")
+            raise RuntimeError(
+                f"Transfer did not produce its expected output: {output}"
+            )
         transferred = output.stat().st_size - previous_size
     if transferred <= 0:
         raise RuntimeError(f"Transfer produced no new archive data: {label}")
@@ -556,12 +563,12 @@ def run_transfer_suite(
             linux_4_upload,
         ),
         linux_4_source if remote_root is None else remote_root / linux_4_upload,
-        transferred_bytes=linux_4_source.stat().st_size if remote_root is None else None,
+        transferred_bytes=(
+            linux_4_source.stat().st_size if remote_root is None else None
+        ),
     )
 
-    result_label = (
-        "unshaped client run" if rate is None else f"{rate} Mbit/s"
-    )
+    result_label = "unshaped client run" if rate is None else f"{rate} Mbit/s"
     print(f"\nResults for {result_label}:")
     print(f"{'Transfer':42} {'Seconds':>10} {'Archive bytes':>15} {'Mbit/s':>10}")
     for label, elapsed, transferred in results:
@@ -613,7 +620,9 @@ def run_client_mode(
     overrides = validate_client_paths(client_config, tls_ca, password_file)
     tmpdata_root = ROOT / "tmpdata"
     tmpdata_root.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="streaming-client-", dir=tmpdata_root) as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="streaming-client-", dir=tmpdata_root
+    ) as tmp:
         work = Path(tmp)
         config = write_endpoint_config(
             client_config,
@@ -672,8 +681,12 @@ def run_worker(
     tmpdata_root.mkdir(exist_ok=True)
     userdata_root.mkdir(exist_ok=True)
     with (
-        tempfile.TemporaryDirectory(prefix=f"streaming-{rate}-", dir=tmpdata_root) as tmp,
-        tempfile.TemporaryDirectory(prefix=f"streaming-{rate}-", dir=userdata_root) as user_data,
+        tempfile.TemporaryDirectory(
+            prefix=f"streaming-{rate}-", dir=tmpdata_root
+        ) as tmp,
+        tempfile.TemporaryDirectory(
+            prefix=f"streaming-{rate}-", dir=userdata_root
+        ) as user_data,
         contextlib.ExitStack() as stack,
     ):
         work = Path(tmp)
@@ -756,9 +769,12 @@ def run_worker(
             stop_server(process)
             log_stream.close()
             if process is not None and process.returncode not in (0, -15):
-                details = server_log.read_text(encoding="utf-8", errors="replace").strip()
+                details = server_log.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
                 if details:
                     print(f"zarserver log:\n{details}", file=sys.stderr)
+
 
 def build_release_binaries() -> Path:
     print("Building release binaries (zarserver, zarclient, zarc)...", flush=True)
@@ -809,11 +825,16 @@ def build_release_binaries() -> Path:
     return Path(json.loads(metadata)["target_directory"]) / "release"
 
 
-def validate_mode_arguments(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def validate_mode_arguments(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
     server_options = (args.server_config, args.listen_ip, args.listen_port)
     client_options = (
-        args.client_config, args.connect_ip, args.connect_port,
-        getattr(args, "tls_ca", None), getattr(args, "password_file", None),
+        args.client_config,
+        args.connect_ip,
+        args.connect_port,
+        getattr(args, "tls_ca", None),
+        getattr(args, "password_file", None),
     )
     if args.mode is None:
         if any(value is not None for value in (*server_options, *client_options)):
@@ -821,9 +842,17 @@ def validate_mode_arguments(args: argparse.Namespace, parser: argparse.ArgumentP
         return
     if args.mode == "server":
         if any(value is not None for value in client_options):
-            parser.error("--client-config and --connect-* are only valid in client mode")
-        if args.server_config is None or args.listen_ip is None or args.listen_port is None:
-            parser.error("server mode requires --server-config, --listen-ip, and --listen-port")
+            parser.error(
+                "--client-config and --connect-* are only valid in client mode"
+            )
+        if (
+            args.server_config is None
+            or args.listen_ip is None
+            or args.listen_port is None
+        ):
+            parser.error(
+                "server mode requires --server-config, --listen-ip, and --listen-port"
+            )
         try:
             format_endpoint(args.listen_ip, args.listen_port)
         except ValueError as error:
@@ -831,8 +860,14 @@ def validate_mode_arguments(args: argparse.Namespace, parser: argparse.ArgumentP
     else:
         if any(value is not None for value in server_options):
             parser.error("--server-config and --listen-* are only valid in server mode")
-        if args.client_config is None or args.connect_ip is None or args.connect_port is None:
-            parser.error("client mode requires --client-config, --connect-ip, and --connect-port")
+        if (
+            args.client_config is None
+            or args.connect_ip is None
+            or args.connect_port is None
+        ):
+            parser.error(
+                "client mode requires --client-config, --connect-ip, and --connect-port"
+            )
         try:
             format_endpoint(args.connect_ip, args.connect_port)
         except ValueError as error:
@@ -853,10 +888,20 @@ def main(argv: list[str] | None = None) -> int:
         choices=("server", "client"),
         help="run only the server or client; omit for the existing localhost benchmark",
     )
-    parser.add_argument("--server-config", type=Path, help="zarserver JSON config for server mode")
-    parser.add_argument("--client-config", type=Path, help="zarclient JSON config for client mode")
-    parser.add_argument("--tls-ca", type=Path, help="local CA certificate override for client mode")
-    parser.add_argument("--password-file", type=Path, help="local login password file override for client mode")
+    parser.add_argument(
+        "--server-config", type=Path, help="zarserver JSON config for server mode"
+    )
+    parser.add_argument(
+        "--client-config", type=Path, help="zarclient JSON config for client mode"
+    )
+    parser.add_argument(
+        "--tls-ca", type=Path, help="local CA certificate override for client mode"
+    )
+    parser.add_argument(
+        "--password-file",
+        type=Path,
+        help="local login password file override for client mode",
+    )
     parser.add_argument("--listen-ip", help="IP address for server mode")
     parser.add_argument("--listen-port", type=int, help="port for server mode")
     parser.add_argument("--connect-ip", help="IP address for client mode")
@@ -906,14 +951,18 @@ def main(argv: list[str] | None = None) -> int:
         validate_mode_arguments(args, parser)
         if args.mode is not None:
             if args.mode == "client":
-                validate_client_paths(args.client_config, args.tls_ca, args.password_file)
+                validate_client_paths(
+                    args.client_config, args.tls_ca, args.password_file
+                )
             if shutil.which("cargo") is None:
                 raise RuntimeError("required command not found: cargo")
             target = build_release_binaries()
             if args.mode == "server":
                 server_binary = executable(target, "zarserver")
                 if not server_binary.is_file():
-                    raise FileNotFoundError(f"release binary not found: {server_binary}")
+                    raise FileNotFoundError(
+                        f"release binary not found: {server_binary}"
+                    )
                 assert args.server_config is not None
                 assert args.listen_ip is not None
                 assert args.listen_port is not None
@@ -966,7 +1015,13 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="streaming-report-") as tmp:
             for rate in RATES:
                 if sys.platform == "win32":
-                    results = run_worker(rate, binaries["server"], binaries["client"], binaries["zarc"], binaries["user_helper"])
+                    results = run_worker(
+                        rate,
+                        binaries["server"],
+                        binaries["client"],
+                        binaries["zarc"],
+                        binaries["user_helper"],
+                    )
                     sections.append(format_report_section(rate, results))
                     continue
                 results_file = Path(tmp) / f"{rate}.md"

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Update package checksums and the pinned Arch source from a GitHub release."""
 
 from __future__ import annotations
@@ -49,16 +48,25 @@ class ReleaseAssets(HTMLParser):
                 name = label.removeprefix(prefix)
                 value = attributes.get("value") or ""
                 if name in ASSETS.values():
-                    if name in self.digests or re.fullmatch(r"sha256:[0-9a-fA-F]{64}", value) is None:
-                        raise ValueError(f"invalid or duplicate SHA-256 digest for {name}")
+                    if (
+                        name in self.digests
+                        or re.fullmatch(r"sha256:[0-9a-fA-F]{64}", value) is None
+                    ):
+                        raise ValueError(
+                            f"invalid or duplicate SHA-256 digest for {name}"
+                        )
                     self.digests[name] = value[7:].lower()
 
     def checksums(self) -> dict[str, str]:
         for name in ASSETS.values():
             link = f"/brmmm3/zar-rs/releases/download/{self.version}/{name}"
             if link not in self.links or name not in self.digests:
-                raise ValueError(f"release {self.version} is missing the asset or SHA-256 digest for {name}")
-        return {architecture: self.digests[name] for architecture, name in ASSETS.items()}
+                raise ValueError(
+                    f"release {self.version} is missing the asset or SHA-256 digest for {name}"
+                )
+        return {
+            architecture: self.digests[name] for architecture, name in ASSETS.items()
+        }
 
 
 def release_api_checksums(payload: object) -> dict[str, str]:
@@ -84,10 +92,10 @@ def release_api_checksums(payload: object) -> dict[str, str]:
 
     for name in assets_by_name:
         if name not in digests:
-            raise ValueError(f"GitHub release is missing the asset or SHA-256 digest for {name}")
-    return {
-        architecture: digests[name] for architecture, name in ASSETS.items()
-    }
+            raise ValueError(
+                f"GitHub release is missing the asset or SHA-256 digest for {name}"
+            )
+    return {architecture: digests[name] for architecture, name in ASSETS.items()}
 
 
 def fetch_checksums_from_gh(version: str) -> dict[str, str]:
@@ -176,7 +184,9 @@ def plan_updates(
     pkgbuild_checksum: str,
 ) -> dict[Path, str]:
     if re.fullmatch(VERSION_PATTERN, version) is None:
-        raise ValueError("version must be a stable MAJOR.MINOR.PATCH without leading zeros")
+        raise ValueError(
+            "version must be a stable MAJOR.MINOR.PATCH without leading zeros"
+        )
     if set(checksums) != set(ASSETS) or any(
         re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in checksums.values()
     ):
@@ -193,8 +203,12 @@ def plan_updates(
         scoop = root / f"packaging/windows/scoop/{package}.json"
         original = scoop.read_bytes().decode("utf-8")
         data = json.loads(original)
-        if data["version"] != version or set(data["architecture"]) != set(architectures):
-            raise ValueError(f"{scoop}: version or architectures do not match {version}")
+        if data["version"] != version or set(data["architecture"]) != set(
+            architectures
+        ):
+            raise ValueError(
+                f"{scoop}: version or architectures do not match {version}"
+            )
         for architecture, asset in architectures.items():
             entry = data["architecture"][architecture]
             if entry["url"] != f"{RELEASE}/download/{version}/{ASSETS[asset]}":
@@ -202,9 +216,11 @@ def plan_updates(
             entry["hash"] = checksums[asset]
         updated[scoop] = json_text(original, data)
 
-        installer = root / f"packaging/windows/chocolatey/{package}/tools/chocolateyInstall.ps1"
+        installer = (
+            root / f"packaging/windows/chocolatey/{package}/tools/chocolateyInstall.ps1"
+        )
         original = installer.read_bytes().decode("utf-8")
-        if f'{RELEASE}/download/{version}/zar-rs-windows-$arch.zip' not in original:
+        if f"{RELEASE}/download/{version}/zar-rs-windows-$arch.zip" not in original:
             raise ValueError(f"{installer}: unexpected release URL")
         text = original
         for architecture, asset in architectures.items():
@@ -214,14 +230,20 @@ def plan_updates(
                 rf"('{name}'\s*\{{\s*\$arch\s*=\s*'{arch}'\s*\$checksum\s*=\s*')"
                 r"[0-9a-fA-F]{64}(')"
             )
-            text, count = re.subn(pattern, lambda match: match[1] + checksums[asset] + match[2], text)
+            text, count = re.subn(
+                pattern, lambda match: match[1] + checksums[asset] + match[2], text
+            )
             if count != 1:
-                raise ValueError(f"{installer}: expected one checksum for {name}, found {count}")
+                raise ValueError(
+                    f"{installer}: expected one checksum for {name}, found {count}"
+                )
         updated[installer] = text
 
     winget_paths = winget_manifest_paths(root)
     if winget_paths[0].parent.name != version:
-        raise ValueError(f"{winget_paths[0].parent}: winget version does not match {version}")
+        raise ValueError(
+            f"{winget_paths[0].parent}: winget version does not match {version}"
+        )
     installer = winget_paths[1]
     original = installer.read_bytes().decode("utf-8")
     if re.findall(r"^PackageVersion: (.+?)\r?$", original, re.MULTILINE) != [version]:
@@ -233,7 +255,9 @@ def plan_updates(
         block = blocks[index]
         match = re.match(r"- Architecture: ([^\r\n]+)\r?\n", block)
         if match is None or match[1] not in architectures or match[1] in seen:
-            raise ValueError(f"{installer}: unexpected or duplicate winget architecture")
+            raise ValueError(
+                f"{installer}: unexpected or duplicate winget architecture"
+            )
         architecture = match[1]
         seen.add(architecture)
         asset = architectures[architecture]
@@ -263,20 +287,33 @@ def plan_updates(
         pkgbuild_checksum,
     )
 
-    return {path: text for path, text in updated.items() if text.encode("utf-8") != path.read_bytes()}
+    return {
+        path: text
+        for path, text in updated.items()
+        if text.encode("utf-8") != path.read_bytes()
+    }
 
 
 def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", nargs="?", help="release version (defaults to the Scoop version)")
-    parser.add_argument("--dry-run", action="store_true", help="preview without writing files")
+    parser.add_argument(
+        "version", nargs="?", help="release version (defaults to the Scoop version)"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="preview without writing files"
+    )
     args = parser.parse_args(argv)
     try:
-        version = args.version or json.loads(
-            (root / "packaging/windows/scoop/zar-rs.json").read_bytes()
-        )["version"]
+        version = (
+            args.version
+            or json.loads((root / "packaging/windows/scoop/zar-rs.json").read_bytes())[
+                "version"
+            ]
+        )
         if re.fullmatch(VERSION_PATTERN, version) is None:
-            raise ValueError("version must be a stable MAJOR.MINOR.PATCH without leading zeros")
+            raise ValueError(
+                "version must be a stable MAJOR.MINOR.PATCH without leading zeros"
+            )
         checksums = fetch_checksums(version)
         commit = fetch_tag_commit(version)
         pkgbuild_checksum = fetch_pkgbuild_checksum(commit)
@@ -284,7 +321,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
         for path, text in updates.items():
             if not args.dry_run:
                 path.write_bytes(text.encode("utf-8"))
-            print(f"{'Would update' if args.dry_run else 'Updated'} {path.relative_to(root)}")
+            print(
+                f"{'Would update' if args.dry_run else 'Updated'} {path.relative_to(root)}"
+            )
         if not updates:
             print(f"All packaging checksums already match release {version}.")
     except (OSError, ValueError, KeyError) as error:
