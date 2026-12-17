@@ -313,8 +313,8 @@ fn zarc_with_terminal(args: &[&OsStr], prompts: &[(&str, &str)]) -> Output {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         },
         0
@@ -856,8 +856,8 @@ fn cli_grep_shell_escape_cancels_and_restores_terminal() {
                 &mut master_fd,
                 &mut slave_fd,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         },
         0
@@ -879,7 +879,7 @@ fn cli_grep_shell_escape_cancels_and_restores_terminal() {
         .stderr(Stdio::from(slave.try_clone().unwrap()));
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
