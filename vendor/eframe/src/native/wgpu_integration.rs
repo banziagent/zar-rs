@@ -1178,7 +1178,8 @@ impl Viewport {
         let viewport_id = self.ids.this;
 
         let builder = self.builder.clone();
-        #[cfg(all(target_os = "windows", feature = "accesskit"))]
+        // AccessKit must be initialized before a window is shown.
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "accesskit"))]
         let builder = builder.with_visible(false);
         match egui_winit::create_window(egui_ctx, event_loop, &builder) {
             Ok(window) => {
@@ -1205,7 +1206,7 @@ impl Viewport {
                 egui_winit.init_accesskit(event_loop, &window, accesskit_proxy.clone());
                 self.egui_winit = Some(egui_winit);
 
-                #[cfg(all(target_os = "windows", feature = "accesskit"))]
+                #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "accesskit"))]
                 if self.builder.visible.unwrap_or(true) {
                     window.set_visible(true);
                 }

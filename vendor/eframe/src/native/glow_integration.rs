@@ -1427,14 +1427,15 @@ impl GlutinWindowContext {
             .get_mut(&viewport_id)
             .expect("viewport doesn't exist");
 
-        #[cfg(all(target_os = "windows", feature = "accesskit"))]
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "accesskit"))]
         let window_created = viewport.window.is_none();
         let window = if let Some(window) = &mut viewport.window {
             window
         } else {
             log::debug!("Creating a window for viewport {viewport_id:?}");
             let builder = viewport.builder.clone();
-            #[cfg(all(target_os = "windows", feature = "accesskit"))]
+            // AccessKit must be initialized before a window is shown.
+            #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "accesskit"))]
             let builder = builder.with_visible(false);
             let (window, viewport_info) =
                 create_window_for_viewport(&self.egui_ctx, &self.gl_config, &builder, event_loop)?;
@@ -1460,7 +1461,7 @@ impl GlutinWindowContext {
             egui_winit
         });
 
-        #[cfg(all(target_os = "windows", feature = "accesskit"))]
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "accesskit"))]
         if window_created && viewport.builder.visible.unwrap_or(true) {
             window.set_visible(true);
         }
