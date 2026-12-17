@@ -9,7 +9,7 @@ This repository contains the complete ZAR archiving and data transfer ecosystem 
 - **`zcopy`** (`apps/zcopy/AGENTS.md`): Rapid TCP directory transfer and sync tool streaming ZAR pipelines (`zarlib-zcopy`).
 - **Language bindings** (`bindings/`): Python, C, C++, Go, Java, C#, Lua, and WASI/Node.js (the Swift package `CoreZAR` lives in `bindings/swift/`) interfaces to `zarlib`.
 - **`zarmcp`** (`zarmcp/AGENTS.md`): Model Context Protocol (MCP) stdio server exposing archive operations to AI agents.
-- **`zarmount`** (`zarmount/AGENTS.md`): Virtual filesystem driver mounting ZAR archives read-only (FUSE on Linux, ProjFS on Windows).
+- **`zarmount`** (`zarmount/AGENTS.md`): Virtual filesystem driver mounting ZAR archives read-only (FUSE on Linux/macOS, ProjFS on Windows).
 
 ## Setup & Compilation
 - **Check entire workspace**: `cargo check --workspace`

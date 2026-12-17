@@ -22,6 +22,12 @@
 - Symbolic links inside archives are followed internally up to 64 levels.
 - Supports UAC elevation helpers for administrative mounts (`elevate.rs`).
 
+### 3. macOS (macFUSE)
+- Uses the FUSE implementation in `mount.rs` and macFUSE's FSKit backend.
+- Runs directly in the foreground and requires an existing mount directory.
+- Install macFUSE and enable its File System Extension in System Settings.
+- Mount as the logged-in user; `sudo` mounts may fail.
+
 ## Key CLI Options
 - `zarmount <archive.zar> [mountpoint]`: Mount archive at mountpoint (creates temporary directory if omitted).
 - `--ask`: Displays a directory picker dialog to select the mount target.

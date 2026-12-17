@@ -5,8 +5,27 @@ It shows the latest commit by default, or an earlier state selected with
 `--to`. Directories, regular files, empty files, and symbolic links are
 available without extracting the archive to disk.
 
-On **Linux** it uses **FUSE**; on **Windows** it uses **ProjFS** (Projected
-File System).
+On **Linux** and **macOS** it uses **FUSE**; on **Windows** it uses
+**ProjFS** (Projected File System).
+
+---
+
+## macOS (macFUSE)
+
+Install macFUSE 5.5 or later on macOS 27 or later, and enable its File System
+Extension in System Settings > General > Login Items & Extensions > File System
+Extensions. Then mount an archive at an existing directory:
+
+```sh
+brew install --cask macfuse
+mkdir -p /tmp/zar-mount
+zarmount archive.zar /tmp/zar-mount
+```
+
+The command runs in the foreground; press Ctrl-C to unmount. Run as the
+logged-in user rather than with `sudo`. If the mount is still in use when
+unmounting, close applications accessing it and unmount with
+`umount /tmp/zar-mount`.
 
 ---
 
@@ -144,8 +163,8 @@ commit-specific passwords.
   the required blocks, verify their checksums and authentication, and retain
   at most one decoded block in memory. Partial reads cannot verify a whole-file
   checksum. The operating system's page cache is bypassed.
-- This implementation supports Linux (FUSE) and Windows (ProjFS). It does not
-  mount ZIP, 7z, TAR, or other import formats directly.
+- This implementation supports Linux and macOS (FUSE), and Windows (ProjFS). It
+  does not mount ZIP, 7z, TAR, or other import formats directly.
 
 ## Tests
 

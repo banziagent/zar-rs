@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mount;
 
 #[cfg(target_os = "linux")]
@@ -273,8 +273,22 @@ fn run_client(args: &[String]) -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn main() -> std::process::ExitCode {
+    use clap::Parser;
+
+    match mount::run(mount::Options::parse()) {
+        Ok(Some(signal)) => std::process::ExitCode::from(128 + signal as u8),
+        Ok(None) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("zarmount: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() {
-    eprintln!("zarmount currently supports Linux and Windows only");
+    eprintln!("zarmount currently supports Linux, macOS, and Windows only");
     std::process::exit(1);
 }

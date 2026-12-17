@@ -39,10 +39,7 @@ impl Drop for CloseSignalsOnDrop {
 mod tests;
 
 #[derive(Parser, serde::Serialize, serde::Deserialize)]
-#[command(
-    version,
-    about = "Mount a ZAR archive as a read-only Linux FUSE filesystem"
-)]
+#[command(version, about = "Mount a ZAR archive as a read-only FUSE filesystem")]
 pub struct Options {
     /// Archive to mount.
     pub(crate) archive: PathBuf,
@@ -128,6 +125,7 @@ fn session(
     Ok(fuser::Session::new(filesystem, mountpoint, &config)?)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn start(
     options: &Options,
     supplied_passwords: Option<&PasswordSet>,
@@ -144,12 +142,14 @@ pub(crate) fn start(
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct MountedSession {
     unmounter: fuser::SessionUnmounter,
     worker: thread::JoinHandle<std::io::Result<()>>,
     unmount_error: Option<(std::io::ErrorKind, String)>,
 }
 
+#[cfg(target_os = "linux")]
 impl MountedSession {
     pub(crate) fn unmount(&mut self) -> std::io::Result<()> {
         // fuser consumes its unmount handle even when unmounting fails.

@@ -257,6 +257,7 @@ fn rejects_mountpoints_that_are_not_directories_or_contain_the_archive() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn rejects_archive_paths_that_are_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
