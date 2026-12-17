@@ -14,6 +14,7 @@ from report_test_coverage import (
     Module,
     collect_rust,
     collect_cpp,
+    collect_dotnet,
     collect_java,
     collect_safely,
     collect_c,
@@ -42,23 +43,37 @@ class CoverageReportTests(unittest.TestCase):
             source = root / "bindings/cxxzarlib/src/stream.cpp"
             module = Module("cxxzarlib", "C++", source, "lines")
             reports = [
-                {"current_working_directory": str(root), "files": [
-                    {"file": "bindings/cxxzarlib/src/stream.cpp", "lines": [
-                        {"line_number": 10, "count": 0},
-                        {"line_number": 11, "count": 2},
-                    ]}
-                ]},
-                {"current_working_directory": str(root), "files": [
-                    {"file": str(source), "lines": [
-                        {"line_number": 10, "count": 3},
-                        {"line_number": 12, "count": 0},
-                    ]}
-                ]},
+                {
+                    "current_working_directory": str(root),
+                    "files": [
+                        {
+                            "file": "bindings/cxxzarlib/src/stream.cpp",
+                            "lines": [
+                                {"line_number": 10, "count": 0},
+                                {"line_number": 11, "count": 2},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "current_working_directory": str(root),
+                    "files": [
+                        {
+                            "file": str(source),
+                            "lines": [
+                                {"line_number": 10, "count": 3},
+                                {"line_number": 12, "count": 0},
+                            ],
+                        }
+                    ],
+                },
             ]
 
             parse_gcov(reports, [module])
 
-            self.assertEqual((module.covered, module.total, module.status), (2, 3, "Measured"))
+            self.assertEqual(
+                (module.covered, module.total, module.status), (2, 3, "Measured")
+            )
 
     def test_cpp_collector_reports_missing_tools_without_marking_c(self):
         cpp = Module("cxxzarlib", "C++", Path("stream.cpp"), "lines")
@@ -85,7 +100,9 @@ class CoverageReportTests(unittest.TestCase):
             def fake_run(command, *, cwd, **_kwargs):
                 commands.append(command)
                 if command[0] == "/usr/bin/pkg-config":
-                    output = "-I/usr/include/lua5.4" if "--cflags" in command else "-llua5.4"
+                    output = (
+                        "-I/usr/include/lua5.4" if "--cflags" in command else "-llua5.4"
+                    )
                     return subprocess.CompletedProcess(command, 0, output, "")
                 if command[0] == "/usr/bin/gcc" and "-c" in command:
                     object_file = Path(command[command.index("-o") + 1])
@@ -107,7 +124,9 @@ class CoverageReportTests(unittest.TestCase):
                             }
                         ],
                     }
-                    with gzip.open(cwd / "luazarlib.gcov.json.gz", "wt", encoding="utf-8") as file:
+                    with gzip.open(
+                        cwd / "luazarlib.gcov.json.gz", "wt", encoding="utf-8"
+                    ) as file:
                         json.dump(report, file)
                 return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -127,8 +146,12 @@ class CoverageReportTests(unittest.TestCase):
             ):
                 collect_c([module], root / "temp", root)
 
-            self.assertEqual((module.covered, module.total, module.status), (1, 2, "Measured"))
-            self.assertEqual(sum(command[0] == "/usr/bin/lua5.4" for command in commands), 4)
+            self.assertEqual(
+                (module.covered, module.total, module.status), (1, 2, "Measured")
+            )
+            self.assertEqual(
+                sum(command[0] == "/usr/bin/lua5.4" for command in commands), 4
+            )
             compile_command = next(command for command in commands if "-c" in command)
             self.assertIn("--coverage", compile_command)
 
@@ -144,7 +167,9 @@ class CoverageReportTests(unittest.TestCase):
                 source,
             )
 
-            self.assertEqual((module.covered, module.total, module.status), (12, 15, "Measured"))
+            self.assertEqual(
+                (module.covered, module.total, module.status), (12, 15, "Measured")
+            )
 
     def test_lua_collector_runs_tests_and_parses_luacov_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -162,8 +187,14 @@ class CoverageReportTests(unittest.TestCase):
 
             def fake_run(command, **_kwargs):
                 commands.append(command)
-                if command[:3] == ["/usr/bin/lua5.4", "-e", "require('luacov.reporter').report()"]:
-                    report_path = Path(_kwargs["env"]["LUACOV_CONFIG"]).parent / "luacov.report"
+                if command[:3] == [
+                    "/usr/bin/lua5.4",
+                    "-e",
+                    "require('luacov.reporter').report()",
+                ]:
+                    report_path = (
+                        Path(_kwargs["env"]["LUACOV_CONFIG"]).parent / "luacov.report"
+                    )
                     report_path.write_text(
                         f"Summary\n{source} 8 2 80.00%\n",
                         encoding="utf-8",
@@ -183,9 +214,15 @@ class CoverageReportTests(unittest.TestCase):
             ):
                 collect_lua([module], temp, root)
 
-            self.assertEqual((module.covered, module.total, module.status), (8, 10, "Measured"))
             self.assertEqual(
-                [command[-1] for command in commands if len(command) == 3 and command[1] == "-lluacov"],
+                (module.covered, module.total, module.status), (8, 10, "Measured")
+            )
+            self.assertEqual(
+                [
+                    command[-1]
+                    for command in commands
+                    if len(command) == 3 and command[1] == "-lluacov"
+                ],
                 [
                     "tests/test.lua",
                     "tests/test_compressed_stream.lua",
@@ -215,7 +252,10 @@ class CoverageReportTests(unittest.TestCase):
 
             with (
                 patch("report_test_coverage.sys.platform", "linux"),
-                patch("report_test_coverage.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch(
+                    "report_test_coverage.shutil.which",
+                    side_effect=lambda name: f"/usr/bin/{name}",
+                ),
                 patch("report_test_coverage.run", side_effect=fake_run),
             ):
                 collect_cpp([module], root, root)
@@ -245,7 +285,9 @@ class CoverageReportTests(unittest.TestCase):
             self.assertIn("crate/src/lib.rs", paths)
             self.assertIn("bindings/pyzarlib/python/pyzarlib/__init__.py", paths)
             self.assertIn("bindings/wasizarlib/nodejs/index.js", paths)
-            self.assertNotIn("bindings/pyzarlib/python/pyzarlib/examples/demo.py", paths)
+            self.assertNotIn(
+                "bindings/pyzarlib/python/pyzarlib/examples/demo.py", paths
+            )
             self.assertNotIn("bindings/wasizarlib/nodejs/examples/demo.mjs", paths)
 
     def test_parses_python_coverage_paths_relative_to_binding_root(self):
@@ -266,7 +308,9 @@ class CoverageReportTests(unittest.TestCase):
                 root / "bindings/pyzarlib",
             )
 
-            self.assertEqual((module.covered, module.total, module.status), (7, 10, "Measured"))
+            self.assertEqual(
+                (module.covered, module.total, module.status), (7, 10, "Measured")
+            )
 
     def test_installs_missing_python_coverage_into_temporary_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -280,7 +324,9 @@ class CoverageReportTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, "", "")
                 if env and "python-coverage" in env.get("PYTHONPATH", ""):
                     return subprocess.CompletedProcess(command, 0, "", "")
-                return subprocess.CompletedProcess(command, 1, "", "No module named coverage")
+                return subprocess.CompletedProcess(
+                    command, 1, "", "No module named coverage"
+                )
 
             output = io.StringIO()
             with (
@@ -292,7 +338,9 @@ class CoverageReportTests(unittest.TestCase):
             self.assertIsNone(error)
             self.assertIn("python-coverage", env["PYTHONPATH"])
             self.assertEqual(len(calls), 3)
-            self.assertIn("installing it into this run's temporary directory", output.getvalue())
+            self.assertIn(
+                "installing it into this run's temporary directory", output.getvalue()
+            )
 
     def test_reports_python_coverage_install_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -325,7 +373,9 @@ class CoverageReportTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, "", "")
                 if env and "python-pytest" in env.get("PYTHONPATH", ""):
                     return subprocess.CompletedProcess(command, 0, "pytest 9.0.0", "")
-                return subprocess.CompletedProcess(command, 1, "", "No module named pytest")
+                return subprocess.CompletedProcess(
+                    command, 1, "", "No module named pytest"
+                )
 
             output = io.StringIO()
             with (
@@ -338,7 +388,9 @@ class CoverageReportTests(unittest.TestCase):
             self.assertIn("python-pytest", env["PYTHONPATH"])
             self.assertIn("/existing/python-path", env["PYTHONPATH"])
             self.assertEqual(len(calls), 3)
-            self.assertIn("installing it into this run's temporary directory", output.getvalue())
+            self.assertIn(
+                "installing it into this run's temporary directory", output.getvalue()
+            )
 
     def test_reports_pytest_install_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -347,7 +399,9 @@ class CoverageReportTests(unittest.TestCase):
 
             def fake_run(command, **_kwargs):
                 calls.append(command)
-                return subprocess.CompletedProcess(command, 1, "", "Could not reach package index")
+                return subprocess.CompletedProcess(
+                    command, 1, "", "Could not reach package index"
+                )
 
             with patch("report_test_coverage.run", side_effect=fake_run):
                 error = ensure_python_pytest(root / "temp", root, {})
@@ -384,7 +438,9 @@ class CoverageReportTests(unittest.TestCase):
             root = Path(directory)
             package = root / "bindings/gozarlib"
             package.mkdir(parents=True)
-            (package / "go.mod").write_text("module example.test/zar\n", encoding="utf-8")
+            (package / "go.mod").write_text(
+                "module example.test/zar\n", encoding="utf-8"
+            )
             source = package / "file.go"
             source.touch()
             module = Module("gozarlib", "Go", source, "statements")
@@ -444,7 +500,9 @@ class CoverageReportTests(unittest.TestCase):
                 report = package / "target/site/jacoco/jacoco.xml"
                 report.parent.mkdir(parents=True)
                 report.write_text("<report/>", encoding="utf-8")
-                modules.append(Module(artifact, "Java", package / "src/main/java/A.java", "lines"))
+                modules.append(
+                    Module(artifact, "Java", package / "src/main/java/A.java", "lines")
+                )
 
             def fake_run(command, *, cwd, **_kwargs):
                 if command[0] == "mvn":
@@ -452,7 +510,9 @@ class CoverageReportTests(unittest.TestCase):
                     data_file = root / f"{cwd.name}-jacoco.exec"
                     self.assertIn(f"-Djacoco.destFile={data_file}", command)
                     self.assertIn(f"-Djacoco.dataFile={data_file}", command)
-                    self.assertFalse(any(arg.startswith("-DargLine=") for arg in command))
+                    self.assertFalse(
+                        any(arg.startswith("-DargLine=") for arg in command)
+                    )
                 return subprocess.CompletedProcess(command, 0, "", "")
 
             with (
@@ -464,6 +524,87 @@ class CoverageReportTests(unittest.TestCase):
             for module in modules:
                 self.assertEqual(module.status, "Unavailable")
                 self.assertIn("JaCoCo did not produce", module.detail)
+
+    def test_dotnet_collector_ignores_failed_sources_before_testing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "bindings/csharpzarlib/ZarLib.Tests/ZarLib.Tests.csproj"
+            project.parent.mkdir(parents=True)
+            project.write_text(
+                '<Project><ItemGroup><PackageReference Include="coverlet.collector" />'
+                "</ItemGroup></Project>",
+                encoding="utf-8",
+            )
+            module = Module(
+                "ZarLib",
+                "C#",
+                root / "bindings/csharpzarlib/ZarLib/ZarLibrary.cs",
+                "lines",
+            )
+            commands = []
+
+            def fake_run(command, *, cwd, **_kwargs):
+                commands.append(command)
+                if command[1] == "test":
+                    results = Path(command[command.index("--results-directory") + 1])
+                    results.mkdir(parents=True)
+                    (results / "coverage.cobertura.xml").write_text(
+                        '<coverage><class filename="ZarLibrary.cs"><lines>'
+                        '<line number="1" hits="1"/></lines></class></coverage>',
+                        encoding="utf-8",
+                    )
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with (
+                patch("report_test_coverage.shutil.which", return_value="dotnet"),
+                patch("report_test_coverage.ensure_czarlib", return_value=None),
+                patch("report_test_coverage.run", side_effect=fake_run),
+            ):
+                collect_dotnet([module], root, root)
+
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(commands[0][1:3], ["restore", str(project)])
+            self.assertIn("--ignore-failed-sources", commands[0])
+            self.assertEqual(commands[1][1:3], ["test", str(project)])
+            self.assertIn("--no-restore", commands[1])
+            self.assertEqual(
+                (module.status, module.covered, module.total), ("Measured", 1, 1)
+            )
+
+    def test_dotnet_collector_reports_restore_failure_without_running_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "bindings/csharpzarlib/ZarLib.Tests/ZarLib.Tests.csproj"
+            project.parent.mkdir(parents=True)
+            project.write_text(
+                '<Project><ItemGroup><PackageReference Include="coverlet.collector" />'
+                "</ItemGroup></Project>",
+                encoding="utf-8",
+            )
+            module = Module(
+                "ZarLib",
+                "C#",
+                root / "bindings/csharpzarlib/ZarLib/ZarLibrary.cs",
+                "lines",
+            )
+            commands = []
+
+            def fake_run(command, *, cwd, **_kwargs):
+                commands.append(command)
+                return subprocess.CompletedProcess(
+                    command, 1, "", "error NU1301: source unavailable"
+                )
+
+            with (
+                patch("report_test_coverage.shutil.which", return_value="dotnet"),
+                patch("report_test_coverage.ensure_czarlib", return_value=None),
+                patch("report_test_coverage.run", side_effect=fake_run),
+            ):
+                collect_dotnet([module], root, root)
+
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(module.status, "Unavailable")
+            self.assertIn("error NU1301: source unavailable", module.detail)
 
     def test_parses_node_percentage_without_fabricated_line_counts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -539,6 +680,22 @@ class CoverageReportTests(unittest.TestCase):
         self.assertIn("coverage build progress", result.stdout)
         self.assertIn("coverage build progress", output.getvalue())
 
+    def test_run_replaces_unrepresentable_subprocess_output(self):
+        for stream_output in (False, True):
+            with self.subTest(stream_output=stream_output):
+                result = run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stdout.buffer.write(bytes([0x8d]))",
+                    ],
+                    cwd=Path("."),
+                    stream_output=stream_output,
+                )
+
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "\ufffd")
+
     def test_rust_report_retains_partial_coverage_when_tests_fail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -571,10 +728,15 @@ class CoverageReportTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                     return subprocess.CompletedProcess(command, 0, "", "")
-                return subprocess.CompletedProcess(command, 101, "", "error: test failed")
+                return subprocess.CompletedProcess(
+                    command, 101, "", "error: test failed"
+                )
 
             with (
-                patch("report_test_coverage.shutil.which", return_value="/usr/bin/cargo-llvm-cov"),
+                patch(
+                    "report_test_coverage.shutil.which",
+                    return_value="/usr/bin/cargo-llvm-cov",
+                ),
                 patch("report_test_coverage.run", side_effect=fake_run),
             ):
                 collect_rust([measured, uncovered], temp, root)
@@ -585,12 +747,16 @@ class CoverageReportTests(unittest.TestCase):
             self.assertIn("Rust workspace tests failed", uncovered.detail)
 
     def test_markdown_reports_package_and_module_results(self):
-        module = Module("core", "Rust", Path("src/lib.rs"), "lines", 3, 4, status="Measured")
+        module = Module(
+            "core", "Rust", Path("src/lib.rs"), "lines", 3, 4, status="Measured"
+        )
 
         report = markdown([module], date(2026, 1, 2))
 
         self.assertIn("Generated: 2026-01-02", report)
-        self.assertIn("| core | **Package total** | Rust | 3/4 | 75.00% | Measured.", report)
+        self.assertIn(
+            "| core | **Package total** | Rust | 3/4 | 75.00% | Measured.", report
+        )
         self.assertIn("| core | src/lib.rs | Rust | 3/4 | 75.00% | Measured.", report)
 
     def test_main_writes_report_and_returns_nonzero_for_unmeasured_modules(self):
@@ -601,7 +767,10 @@ class CoverageReportTests(unittest.TestCase):
             with (
                 patch("report_test_coverage.workspace_packages", return_value=[]),
                 patch("report_test_coverage.discover_modules", return_value=[module]),
-                patch("report_test_coverage.collect_rust", side_effect=OSError("test setup failed")),
+                patch(
+                    "report_test_coverage.collect_rust",
+                    side_effect=OSError("test setup failed"),
+                ),
             ):
                 progress = io.StringIO()
                 with redirect_stderr(progress):

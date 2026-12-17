@@ -178,7 +178,7 @@ pub(super) fn scan_input_paths_in_folder_with_passwords(
                     None
                 }
                 ImportArchiveKind::Rar => {
-                    extract_rar(&source, &temporary_root, &progress)?;
+                    special_entries = extract_rar(&source, &temporary_root, &progress)?;
                     None
                 }
                 ImportArchiveKind::Iso => {
@@ -413,7 +413,7 @@ pub(super) fn extract_rar(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
     progress.check_cancelled()?;
     let cancellation = rars::ReadCancellation::new();
     #[cfg(not(target_os = "wasi"))]
@@ -445,9 +445,9 @@ pub(super) fn extract_rar(
     });
     #[cfg(target_os = "wasi")]
     let result = extract_rar_inner(source, destination, progress, &cancellation);
-    result?;
+    let entries = result?;
     progress.check_cancelled()?;
-    Ok(())
+    Ok(entries)
 }
 
 fn extract_rar_inner(
@@ -455,7 +455,7 @@ fn extract_rar_inner(
     destination: &Path,
     progress: &ProgressReporter<'_>,
     cancellation: &rars::ReadCancellation,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
     let options = rars::ArchiveReadOptions::new().with_cancellation(cancellation);
     let archive = rars::ArchiveReader::read_reader_with_options(File::open(source)?, options)?;
     let is_volume = match &archive {
@@ -473,27 +473,47 @@ fn extract_rar_inner(
         if meta.is_encrypted {
             return Err("encrypted RAR entries are not supported".into());
         }
-        if meta.is_redirection || meta.is_split_before || meta.is_split_after {
-            return Err("RAR links and split entries are not supported".into());
+        if meta.is_split_before || meta.is_split_after {
+            return Err("split RAR entries are not supported".into());
         }
         if matches!(meta.attr_source(), rars::AttrSource::Unix) {
             let file_type = meta.file_attr & 0o170000;
-            if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
-                return Err("RAR links and special entries are not supported".into());
+            if file_type != 0
+                && file_type != 0o100000
+                && file_type != 0o040000
+                && file_type != 0o120000
+                && rar_special_kind(meta.attr_source(), meta.file_attr).is_none()
+            {
+                return Err("unsupported Unix entry type in RAR archive".into());
             }
-        }
-        if matches!(meta.attr_source(), rars::AttrSource::Dos) && meta.file_attr & 0x400 != 0 {
-            return Err("RAR links and reparse points are not supported".into());
         }
         let name = member.decoded_name(None)?;
         rar_entry_path(&name, meta.is_directory)?;
     }
+    let special_entries = std::cell::RefCell::new(Vec::new());
+    let mut reparse_payloads = Vec::new();
+    let mut pending_links = Vec::new();
     archive.extract_with_links(
         options,
         |entry| {
             progress.check_cancelled()?;
             let name = rars::filename::decoded_name(&entry.name, entry.name_is_unicode, None)?;
             let path = rar_entry_path(&name, entry.is_directory)?;
+            if matches!(entry.attr_source, rars::AttrSource::Dos) && entry.file_attr & 0x400 != 0 {
+                let payload = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                reparse_payloads.push((
+                    path,
+                    std::sync::Arc::clone(&payload),
+                    entry.file_attr & 0x10 != 0 || entry.is_directory,
+                ));
+                return Ok(Box::new(BoundedCaptureWriter(payload)));
+            }
+            if let Some(kind) = rar_special_kind(entry.attr_source, entry.file_attr) {
+                special_entries
+                    .borrow_mut()
+                    .push(imported_tree_entry(path, kind, 0));
+                return Ok(Box::new(io::sink()));
+            }
             let output_path = destination.join(path.as_str());
             if entry.is_directory {
                 std::fs::create_dir_all(&output_path)?;
@@ -509,12 +529,141 @@ fn extract_rar_inner(
                 .open(&output_path)?;
             Ok(Box::new(file))
         },
-        |_entry, _link| {
-            Err(io::Error::new(io::ErrorKind::InvalidData, "RAR links are not supported").into())
+        |entry, link| {
+            progress.check_cancelled()?;
+            let name = rars::filename::decoded_name(&entry.name, entry.name_is_unicode, None)?;
+            let path = rar_entry_path(&name, entry.is_directory)?;
+            match link {
+                rars::ExtractedLink::Symlink { target, directory } => {
+                    let imported = if matches!(entry.attr_source, rars::AttrSource::Dos)
+                        && entry.file_attr & 0x400 != 0
+                    {
+                        imported_reparse_point(
+                            path,
+                            target,
+                            directory || entry.file_attr & 0x10 != 0 || entry.is_directory,
+                        )
+                    } else {
+                        imported_symlink(path, target)
+                    }
+                    .map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+                    })?;
+                    special_entries.borrow_mut().push(imported);
+                    Ok(())
+                }
+                rars::ExtractedLink::Junction { target } => {
+                    let imported = imported_reparse_point(path, target, true).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+                    })?;
+                    special_entries.borrow_mut().push(imported);
+                    Ok(())
+                }
+                rars::ExtractedLink::HardLink { target } => {
+                    pending_links.push((path, rar_entry_path(target, false)?, true));
+                    Ok(())
+                }
+                rars::ExtractedLink::FileCopy { target } => {
+                    pending_links.push((path, rar_entry_path(target, false)?, false));
+                    Ok(())
+                }
+                _ => Err(
+                    io::Error::new(io::ErrorKind::InvalidData, "unsupported RAR link type").into(),
+                ),
+            }
         },
     )?;
+    let mut special_entries = special_entries.into_inner();
+    for (path, payload, is_directory) in reparse_payloads {
+        let payload = std::mem::take(
+            &mut *payload
+                .lock()
+                .map_err(|_| io::Error::other("RAR reparse capture mutex poisoned"))?,
+        );
+        let imported = imported_reparse_point(path, &payload, is_directory)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        special_entries.push(imported);
+    }
+    for (path, target, is_hard_link) in pending_links {
+        progress.check_cancelled()?;
+        let source_path = destination.join(target.as_str());
+        let output_path = destination.join(path.as_str());
+        if !std::fs::symlink_metadata(&source_path)?
+            .file_type()
+            .is_file()
+        {
+            return Err(format!(
+                "RAR link target is not a regular archive file: {}",
+                target.as_str()
+            )
+            .into());
+        }
+        let parent = output_path
+            .parent()
+            .ok_or_else(|| io::Error::other("RAR link has no parent directory"))?;
+        std::fs::create_dir_all(parent)?;
+        if is_hard_link {
+            std::fs::hard_link(source_path, output_path)?;
+        } else {
+            let mut input = File::open(source_path)?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output_path)?;
+            copy_interruptibly(&mut input, &mut output, progress)?;
+        }
+    }
     progress.check_cancelled()?;
-    Ok(())
+    Ok(special_entries)
+}
+
+struct BoundedCaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl io::Write for BoundedCaptureWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let mut payload = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("RAR reparse capture mutex poisoned"))?;
+        if payload
+            .len()
+            .checked_add(buffer.len())
+            .is_none_or(|size| size > MAX_IMPORTED_LINK_DATA as usize)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RAR reparse data exceeds the supported size limit",
+            ));
+        }
+        payload.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn rar_special_kind(source: rars::AttrSource, file_attr: u64) -> Option<TreeEntryKind> {
+    if source != rars::AttrSource::Unix {
+        return None;
+    }
+    match file_attr & 0o170000 {
+        0o010000 => Some(TreeEntryKind::NamedPipe),
+        0o140000 => Some(TreeEntryKind::UnixSocket),
+        // RAR stores the Unix mode, but not a device's major/minor numbers.
+        0o020000 => Some(TreeEntryKind::Device {
+            kind: DeviceKind::Character,
+            major: 0,
+            minor: 0,
+        }),
+        0o060000 => Some(TreeEntryKind::Device {
+            kind: DeviceKind::Block,
+            major: 0,
+            minor: 0,
+        }),
+        _ => None,
+    }
 }
 
 fn rar_entry_path(name: &[u8], is_directory: bool) -> Result<ArchivePath, io::Error> {

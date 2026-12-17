@@ -344,37 +344,228 @@ fn rar_imports_create_add_and_extract_compressed_and_solid_archives() {
 }
 
 #[test]
-fn rar_import_rejects_links_and_incomplete_volumes() {
+fn rar_imports_symlinks_and_rejects_incomplete_volumes() {
     let directory = tempfile::tempdir().unwrap();
-    for version in [rars::ArchiveVersion::Rar29, rars::ArchiveVersion::Rar50] {
+    for (index, version) in [rars::ArchiveVersion::Rar29, rars::ArchiveVersion::Rar50]
+        .into_iter()
+        .enumerate()
+    {
         let rar = directory.path().join("unsafe.rar");
-        let target = directory.path().join("unsafe.zar");
+        let target = directory.path().join(format!("symlinks-{index}.zar"));
         let mut builder = rars::Builder::new(version).store(true);
+        builder
+            .add_bytes(b"target".to_vec(), b"contents".to_vec(), None, None)
+            .unwrap();
         builder
             .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
             .unwrap();
         std::fs::write(&rar, builder.to_bytes().unwrap()).unwrap();
-        assert!(
-            crate::operations::create_archive(target.to_str().unwrap(), std::slice::from_ref(&rar))
-                .is_err()
-        );
-        assert!(!target.exists());
-
-        let mut builder = rars::Builder::new(version)
-            .store(true)
-            .volume_size(Some(4096));
-        builder
-            .add_bytes(b"file".to_vec(), vec![42; 16384], None, None)
+        crate::operations::create_archive(target.to_str().unwrap(), std::slice::from_ref(&rar))
             .unwrap();
-        let volumes = builder.build_volumes(None).unwrap();
-        assert!(volumes.len() > 1);
-        std::fs::write(&rar, &volumes[0]).unwrap();
-        let error =
-            crate::operations::create_archive(target.to_str().unwrap(), std::slice::from_ref(&rar))
-                .unwrap_err();
-        assert!(error.to_string().contains("multi-volume RAR"));
-        assert!(!target.exists());
+        let toc = crate::operations::list_archive(target.to_str().unwrap(), None, None).unwrap();
+        assert_eq!(
+            toc.get(&crate::ArchivePath::new("link").unwrap()),
+            Some(&crate::TocEntry::Symlink {
+                target: "target".to_owned()
+            })
+        );
     }
+
+    let rar = directory.path().join("volume.rar");
+    let target = directory.path().join("volume-target.zar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50)
+        .store(true)
+        .volume_size(Some(4096));
+    builder
+        .add_bytes(b"file".to_vec(), vec![42; 16384], None, None)
+        .unwrap();
+    let volumes = builder.build_volumes(None).unwrap();
+    assert!(volumes.len() > 1);
+    std::fs::write(&rar, &volumes[0]).unwrap();
+    let error =
+        crate::operations::create_archive(target.to_str().unwrap(), std::slice::from_ref(&rar))
+            .unwrap_err();
+    assert!(error.to_string().contains("multi-volume RAR"));
+    assert!(!target.exists());
+}
+
+#[test]
+fn rar_imports_unix_special_entries() {
+    for (index, version) in [rars::ArchiveVersion::Rar29, rars::ArchiveVersion::Rar50]
+        .into_iter()
+        .enumerate()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let rar = directory.path().join("special.rar");
+        let archive = directory.path().join("special.zar");
+        let mut builder = rars::Builder::new(version).store(true);
+        for (name, mode) in [
+            (b"fifo".as_slice(), 0o010644),
+            (b"socket".as_slice(), 0o140755),
+            (b"character-device".as_slice(), 0o020600),
+            (b"block-device".as_slice(), 0o060600),
+        ] {
+            builder
+                .add_bytes(name.to_vec(), Vec::new(), None, Some(mode))
+                .unwrap();
+        }
+        std::fs::write(&rar, builder.to_bytes().unwrap()).unwrap();
+        crate::operations::create_archive_with_password_progress_and_special_files(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&rar),
+            false,
+            crate::operations::EncodingOptions::default(),
+            None,
+            None,
+            crate::operations::CreateInputOptions {
+                include_special_files: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{version:?} ({index}): {error}"));
+        let toc = crate::operations::list_archive(archive.to_str().unwrap(), None, None).unwrap();
+        assert_eq!(
+            toc.get(&crate::ArchivePath::new("fifo").unwrap()),
+            Some(&crate::TocEntry::NamedPipe)
+        );
+        assert_eq!(
+            toc.get(&crate::ArchivePath::new("socket").unwrap()),
+            Some(&crate::TocEntry::UnixSocket)
+        );
+        assert_eq!(
+            toc.get(&crate::ArchivePath::new("character-device").unwrap()),
+            Some(&crate::TocEntry::Device {
+                kind: crate::DeviceKind::Character,
+                major: 0,
+                minor: 0,
+            })
+        );
+        assert_eq!(
+            toc.get(&crate::ArchivePath::new("block-device").unwrap()),
+            Some(&crate::TocEntry::Device {
+                kind: crate::DeviceKind::Block,
+                major: 0,
+                minor: 0,
+            })
+        );
+    }
+}
+
+fn rar50_redirection_member(
+    name: &[u8],
+    target: &[u8],
+    redirection_type: u64,
+    file_attr: u64,
+    host_os: u64,
+    is_directory: bool,
+    unpacked_size: u64,
+) -> rars::ArchiveMember {
+    let mut seed = rars::Builder::new(rars::ArchiveVersion::Rar50).store(true);
+    seed.add_unix_symlink(b"seed".to_vec(), b"target".to_vec(), false, None, None)
+        .unwrap();
+    let parsed = rars::ArchiveReader::read_owned(seed.to_bytes().unwrap()).unwrap();
+    let mut member = parsed.members().next().unwrap();
+    member.meta.name = name.to_vec();
+    member.meta.packed_size = 0;
+    member.meta.unpacked_size = unpacked_size;
+    member.meta.file_attr = file_attr;
+    member.meta.host_os = Some(host_os);
+    member.meta.is_directory = is_directory;
+    member.meta.is_redirection = true;
+    let rars::ArchiveMemberDetail::Rar50Plus { redirection, .. } = &mut member.detail else {
+        panic!("seed member should use RAR5 metadata");
+    };
+    let redirection = redirection.as_mut().unwrap();
+    redirection.redirection_type = redirection_type;
+    redirection.flags = u64::from(is_directory);
+    redirection.target_name = target.to_vec();
+    member
+}
+
+#[test]
+fn rar_imports_reparse_points_hard_links_and_file_copies() {
+    let directory = tempfile::tempdir().unwrap();
+    let rar = directory.path().join("redirects.rar");
+    let archive = directory.path().join("redirects.zar");
+    let contents = b"redirect target contents";
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(b"target".to_vec(), contents.to_vec(), None, Some(0o100644))
+        .unwrap();
+    builder
+        .add_archive_redirection(&rar50_redirection_member(
+            b"hard-link",
+            b"target",
+            4,
+            0o100644,
+            1,
+            false,
+            contents.len() as u64,
+        ))
+        .unwrap();
+    builder
+        .add_archive_redirection(&rar50_redirection_member(
+            b"file-copy",
+            b"target",
+            5,
+            0o100644,
+            1,
+            false,
+            contents.len() as u64,
+        ))
+        .unwrap();
+    builder
+        .add_archive_redirection(&rar50_redirection_member(
+            b"junction",
+            br"C:\target",
+            3,
+            0x410,
+            0,
+            true,
+            0,
+        ))
+        .unwrap();
+    std::fs::write(&rar, builder.to_bytes().unwrap()).unwrap();
+    crate::operations::create_archive_with_password_progress_and_special_files(
+        archive.to_str().unwrap(),
+        std::slice::from_ref(&rar),
+        false,
+        crate::operations::EncodingOptions::default(),
+        None,
+        None,
+        crate::operations::CreateInputOptions {
+            include_special_files: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let toc = crate::operations::list_archive(archive.to_str().unwrap(), None, None).unwrap();
+    let target = crate::ArchivePath::new("target").unwrap();
+    let hard_link = crate::ArchivePath::new("hard-link").unwrap();
+    let file_copy = crate::ArchivePath::new("file-copy").unwrap();
+    let junction = crate::ArchivePath::new("junction").unwrap();
+    assert_eq!(toc.get(&target), toc.get(&hard_link));
+    assert_eq!(toc.get(&target), toc.get(&file_copy));
+    assert_eq!(
+        toc.hard_link_group(&target),
+        toc.hard_link_group(&hard_link)
+    );
+    assert!(matches!(
+        toc.get(&junction),
+        Some(crate::TocEntry::WindowsReparsePoint {
+            tag: crate::windows_reparse::MOUNT_POINT_TAG,
+            is_directory: true,
+            ..
+        })
+    ));
+    assert_eq!(
+        toc.get(&junction)
+            .unwrap()
+            .symbolic_link_target()
+            .unwrap()
+            .as_deref(),
+        Some(r"\\?\C:\target")
+    );
 }
 
 #[test]
@@ -1571,10 +1762,27 @@ fn create_archive_imports_tar_symbolic_links_without_following_targets() {
     )
     .unwrap();
     let toc = crate::operations::list_archive(archive_path.to_str().unwrap(), None, None).unwrap();
+    let link_path = ArchivePath::new("linked.txt").unwrap();
+    #[cfg(unix)]
     assert!(matches!(
-        toc.get(&ArchivePath::new("linked.txt").unwrap()),
+        toc.get(&link_path),
         Some(TocEntry::Symlink { target }) if target == "../outside.txt"
     ));
+    #[cfg(windows)]
+    assert!(matches!(
+        toc.get(&link_path),
+        Some(TocEntry::WindowsReparsePoint { tag, .. })
+            if *tag == crate::windows_reparse::SYMLINK_TAG
+    ));
+    assert_eq!(
+        toc.get(&link_path)
+            .unwrap()
+            .symbolic_link_target()
+            .unwrap()
+            .unwrap()
+            .replace('\\', "/"),
+        "../outside.txt"
+    );
     assert!(!directory.path().join("outside.txt").exists());
 }
 

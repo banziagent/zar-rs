@@ -1,5 +1,14 @@
 use std::path::Path;
 
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::WindowsProgramming::{
+    DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
+};
+
 /// Whether archives on this filesystem should have block checksums rechecked
 /// during extraction. Network and legacy filesystems require rechecking.
 /// Unknown filesystems and failed detection return an error so callers can
@@ -62,6 +71,12 @@ fn classify_filesystem(name: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn filesystem_recheck(name: &str) -> std::io::Result<bool> {
+    classify_filesystem(name)
+        .ok_or_else(|| std::io::Error::other(format!("unrecognized filesystem type {name}")))
 }
 
 #[cfg(target_os = "linux")]
@@ -139,53 +154,65 @@ fn needs_recheck(path: &Path) -> std::io::Result<bool> {
         return Ok(true);
     }
     let name = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_string_lossy();
-    classify_filesystem(&name)
-        .ok_or_else(|| std::io::Error::other(format!("unrecognized filesystem type {name}")))
+    filesystem_recheck(&name)
 }
 
 #[cfg(windows)]
 fn needs_recheck(path: &Path) -> std::io::Result<bool> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
-    };
-    use windows_sys::Win32::System::WindowsProgramming::{
-        DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
-    };
     let path = std::fs::canonicalize(path)?;
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut root = vec![0u16; 32768];
-    if unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+    let path_ptr = path.as_ptr();
+    let root_ptr = root.as_mut_ptr();
+    let root_len = root.len() as u32;
+    let result = unsafe { GetVolumePathNameW(path_ptr, root_ptr, root_len) };
+    windows_api_result(result)?;
+    recheck_for_drive_type(unsafe { GetDriveTypeW(root.as_ptr()) }, || {
+        let mut name = [0u16; 256];
+        let root_ptr = root.as_ptr();
+        let null16 = std::ptr::null_mut();
+        let null32 = std::ptr::null_mut();
+        let name_ptr = name.as_mut_ptr();
+        let name_len = name.len() as u32;
+        let result = unsafe {
+            GetVolumeInformationW(
+                root_ptr, null16, 0, null32, null32, null32, name_ptr, name_len,
+            )
+        };
+        windows_api_result(result)?;
+        classify_windows_filesystem(&name)
+    })
+}
+
+#[cfg(windows)]
+fn windows_api_result(result: i32) -> std::io::Result<()> {
+    if result == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    match unsafe { GetDriveTypeW(root.as_ptr()) } {
-        DRIVE_REMOTE => return Ok(true),
+    Ok(())
+}
+
+#[cfg(windows)]
+fn recheck_for_drive_type(
+    drive_type: u32,
+    local_volume: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    match drive_type {
+        DRIVE_REMOTE => Ok(true),
         DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR => {
-            return Err(std::io::Error::other("unknown Windows drive type"));
+            Err(std::io::Error::other("unknown Windows drive type"))
         }
-        _ => {}
+        _ => local_volume(),
     }
-    let mut name = [0u16; 256];
-    if unsafe {
-        GetVolumeInformationW(
-            root.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            name.as_mut_ptr(),
-            name.len() as u32,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
+}
+
+#[cfg(windows)]
+fn classify_windows_filesystem(name: &[u16]) -> std::io::Result<bool> {
     let end = name.iter().position(|ch| *ch == 0).unwrap_or(name.len());
     let name = String::from_utf16(&name[..end])
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    classify_filesystem(&name)
-        .ok_or_else(|| std::io::Error::other(format!("unrecognized filesystem type {name}")))
+    filesystem_recheck(&name)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -202,14 +229,73 @@ mod tests {
 
     #[test]
     fn classifies_network_legacy_and_modern_filesystems() {
-        for name in ["nfs4", "cifs", "fuse.sshfs", "vfat", "exfat", "FAT32"] {
+        for name in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb3",
+            "smbfs",
+            "9p",
+            "afs",
+            "ceph",
+            "coda",
+            "davfs",
+            "glusterfs",
+            "lustre",
+            "beegfs",
+            "sshfs",
+            "fat",
+            "fat12",
+            "fat16",
+            "fat32",
+            "vfat",
+            "msdos",
+            "exfat",
+            "ext2",
+            "ext3",
+            "hfs",
+            "hfsplus",
+            "fuse.sshfs",
+            "FAT32",
+        ] {
             assert_eq!(classify_filesystem(name), Some(true), "{name}");
         }
-        for name in ["ext4", "btrfs", "APFS", "NTFS"] {
+        for name in [
+            "apfs", "btrfs", "ext4", "ntfs", "ntfs3", "refs", "xfs", "zfs", "tmpfs", "ramfs",
+            "overlay", "squashfs", "erofs", "APFS", "NTFS",
+        ] {
             assert_eq!(classify_filesystem(name), Some(false), "{name}");
         }
         assert_eq!(classify_filesystem("unrecognized"), None);
+        assert!(filesystem_recheck("unrecognized").is_err());
         assert!(extraction_needs_checksum_recheck(Path::new("/nonexistent-zarg-archive")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_checksum_recheck_for_existing_path() {
+        let system_root = std::env::var_os("SystemRoot").unwrap();
+        let archive = Path::new(&system_root)
+            .join("System32")
+            .join("kernel32.dll");
+        assert!(!extraction_needs_checksum_recheck(&archive).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_volume_helpers_handle_errors_and_classification() {
+        assert!(windows_api_result(0).is_err());
+        assert!(windows_api_result(1).is_ok());
+        assert!(recheck_for_drive_type(DRIVE_REMOTE, || Ok(false)).unwrap());
+        assert!(recheck_for_drive_type(DRIVE_UNKNOWN, || Ok(false)).is_err());
+        assert!(recheck_for_drive_type(DRIVE_NO_ROOT_DIR, || Ok(false)).is_err());
+        assert!(!recheck_for_drive_type(3, || Ok(false)).unwrap());
+        assert!(!filesystem_recheck("NTFS").unwrap());
+        assert!(classify_windows_filesystem(&[0xd800]).is_err());
+        assert!(!classify_windows_filesystem(&"NTFS".encode_utf16().collect::<Vec<_>>()).unwrap());
+        assert!(
+            classify_windows_filesystem(&"unknown".encode_utf16().collect::<Vec<_>>()).is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]

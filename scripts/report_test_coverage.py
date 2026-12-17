@@ -47,11 +47,16 @@ def workspace_packages(root: Path = ROOT) -> list[dict]:
         cwd=root,
         capture_output=True,
         text=True,
+        errors="replace",
         check=True,
     )
     metadata = json.loads(result.stdout)
     workspace_members = set(metadata["workspace_members"])
-    return [package for package in metadata["packages"] if package["id"] in workspace_members]
+    return [
+        package
+        for package in metadata["packages"]
+        if package["id"] in workspace_members
+    ]
 
 
 def package_rust_roots(packages: list[dict], root: Path) -> dict[Path, str]:
@@ -64,7 +69,9 @@ def package_rust_roots(packages: list[dict], root: Path) -> dict[Path, str]:
     return roots
 
 
-def discover_modules(root: Path = ROOT, packages: list[dict] | None = None) -> list[Module]:
+def discover_modules(
+    root: Path = ROOT, packages: list[dict] | None = None
+) -> list[Module]:
     packages = workspace_packages(root) if packages is None else packages
     modules: list[Module] = []
     rust_roots = package_rust_roots(packages, root)
@@ -77,14 +84,38 @@ def discover_modules(root: Path = ROOT, packages: list[dict] | None = None) -> l
 
     roots = (
         ("pyzarlib", "Python", "bindings/pyzarlib/python/pyzarlib", ("*.py",), "lines"),
-        ("wasizarlib-node", "JavaScript", "bindings/wasizarlib/nodejs", ("*.js", "*.mjs", "*.cjs"), "lines"),
-        ("jzarlib-ffm", "Java", "bindings/jzarlib-ffm/src/main/java", ("*.java",), "lines"),
-        ("jzarlib-jni", "Java", "bindings/jzarlib-jni/src/main/java", ("*.java",), "lines"),
+        (
+            "wasizarlib-node",
+            "JavaScript",
+            "bindings/wasizarlib/nodejs",
+            ("*.js", "*.mjs", "*.cjs"),
+            "lines",
+        ),
+        (
+            "jzarlib-ffm",
+            "Java",
+            "bindings/jzarlib-ffm/src/main/java",
+            ("*.java",),
+            "lines",
+        ),
+        (
+            "jzarlib-jni",
+            "Java",
+            "bindings/jzarlib-jni/src/main/java",
+            ("*.java",),
+            "lines",
+        ),
         ("ZarLib", "C#", "bindings/csharpzarlib/ZarLib", ("*.cs",), "lines"),
         ("gozarlib", "Go", "bindings/gozarlib", ("*.go",), "statements"),
         ("luazarlib", "Lua", "bindings/luazarlib", ("*.lua",), "lines"),
         ("luazarlib", "C", "bindings/luazarlib/src", ("*.c",), "lines"),
-        ("cxxzarlib", "C++", "bindings/cxxzarlib/src", ("*.cpp", "*.cc", "*.cxx"), "lines"),
+        (
+            "cxxzarlib",
+            "C++",
+            "bindings/cxxzarlib/src",
+            ("*.cpp", "*.cc", "*.cxx"),
+            "lines",
+        ),
     )
     for package, language, relative_root, patterns, metric in roots:
         source_root = root / relative_root
@@ -127,7 +158,14 @@ def apply_counts(
     total: int,
     metric: str,
 ) -> None:
-    module = next((item for item in modules if item.key == path.resolve() and item.metric == metric), None)
+    module = next(
+        (
+            item
+            for item in modules
+            if item.key == path.resolve() and item.metric == metric
+        ),
+        None,
+    )
     if module is None:
         return
     if type(covered) is not int or type(total) is not int or not 0 <= covered <= total:
@@ -163,13 +201,21 @@ def parse_coverage_py(report: dict, modules: list[Module], root: Path = ROOT) ->
     for filename, entry in report.get("files", {}).items():
         path = resolve_report_path(filename, root)
         module = next(
-            (item for item in modules if item.language == "Python" and item.key == path),
+            (
+                item
+                for item in modules
+                if item.language == "Python" and item.key == path
+            ),
             None,
         )
         if module is None:
             parts = Path(filename).parts
             package_index = next(
-                (index for index in range(len(parts) - 1, -1, -1) if parts[index] == "pyzarlib"),
+                (
+                    index
+                    for index in range(len(parts) - 1, -1, -1)
+                    if parts[index] == "pyzarlib"
+                ),
                 None,
             )
             if package_index is not None:
@@ -201,7 +247,9 @@ def parse_go_profile(text: str, modules: list[Module], root: Path = ROOT) -> Non
     module_prefix = ""
     go_mod = package_root / "go.mod"
     if go_mod.is_file():
-        module_match = re.search(r"(?m)^\s*module\s+(\S+)", go_mod.read_text(encoding="utf-8"))
+        module_match = re.search(
+            r"(?m)^\s*module\s+(\S+)", go_mod.read_text(encoding="utf-8")
+        )
         if module_match:
             module_prefix = module_match.group(1).rstrip("/") + "/"
     for line in text.splitlines():
@@ -216,7 +264,10 @@ def parse_go_profile(text: str, modules: list[Module], root: Path = ROOT) -> Non
             path = resolve_report_path(reported_path, package_root)
         else:
             path = resolve_report_path(reported_path, root)
-        module = next((item for item in modules if item.language == "Go" and item.key == path), None)
+        module = next(
+            (item for item in modules if item.language == "Go" and item.key == path),
+            None,
+        )
         if module is None:
             continue
         key = module.key
@@ -242,7 +293,14 @@ def parse_cobertura(
         if not filename:
             continue
         path = resolve_report_path(filename, source_root or xml_path.parent)
-        module = next((item for item in modules if item.language == language and item.key == path), None)
+        module = next(
+            (
+                item
+                for item in modules
+                if item.language == language and item.key == path
+            ),
+            None,
+        )
         if module is None:
             continue
         lines = counts.setdefault(path, {})
@@ -276,6 +334,7 @@ def run(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
             bufsize=1,
         )
         output: list[str] = []
@@ -298,7 +357,9 @@ def run(
                     process.kill()
                     process.wait()
                     reader.join()
-                    raise subprocess.TimeoutExpired(command, timeout, output="".join(output))
+                    raise subprocess.TimeoutExpired(
+                        command, timeout, output="".join(output)
+                    )
                 try:
                     returncode = process.wait(timeout=min(30, remaining))
                     break
@@ -327,10 +388,13 @@ def run(
             env=env,
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=timeout,
         )
-    print(f"  Finished with exit code {result.returncode}.", file=sys.stderr, flush=True)
+    print(
+        f"  Finished with exit code {result.returncode}.", file=sys.stderr, flush=True
+    )
     return result
 
 
@@ -345,13 +409,20 @@ def command_failure(result: subprocess.CompletedProcess[str]) -> str:
             line,
         )
     ]
-    diagnostic = " | ".join(specific[-3:]) if specific else next(
-        (
-            line.strip()
-            for line in reversed(output)
-            if re.search(r"(?i)(error:|failed|failure|not found|could not|panic|exception)", line)
-        ),
-        output[-1].strip() if output else "",
+    diagnostic = (
+        " | ".join(specific[-3:])
+        if specific
+        else next(
+            (
+                line.strip()
+                for line in reversed(output)
+                if re.search(
+                    r"(?i)(error:|failed|failure|not found|could not|panic|exception)",
+                    line,
+                )
+            ),
+            output[-1].strip() if output else "",
+        )
     )
     if len(diagnostic) > 300:
         original_length = len(diagnostic)
@@ -459,9 +530,13 @@ def collect_rust(modules: list[Module], temp: Path, root: Path) -> None:
             )
             return
     try:
-        parse_llvm_cov(json.loads(report_path.read_text(encoding="utf-8")), modules, root)
+        parse_llvm_cov(
+            json.loads(report_path.read_text(encoding="utf-8")), modules, root
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
-        mark_unavailable(modules, "Rust", f"Could not parse cargo-llvm-cov report: {error}")
+        mark_unavailable(
+            modules, "Rust", f"Could not parse cargo-llvm-cov report: {error}"
+        )
         return
     if test_failure:
         for module in modules:
@@ -470,9 +545,13 @@ def collect_rust(modules: list[Module], temp: Path, root: Path) -> None:
             if module.status == "Measured":
                 module.detail = f"Rust workspace tests failed ({test_failure}); coverage data was retained."
             else:
-                previous = module.detail or "No coverage data was recorded for this module."
+                previous = (
+                    module.detail or "No coverage data was recorded for this module."
+                )
                 module.status = "Unavailable"
-                module.detail = f"Rust workspace tests failed ({test_failure}). {previous}"
+                module.detail = (
+                    f"Rust workspace tests failed ({test_failure}). {previous}"
+                )
 
 
 def collect_python(modules: list[Module], temp: Path, root: Path) -> None:
@@ -511,11 +590,17 @@ def collect_python(modules: list[Module], temp: Path, root: Path) -> None:
         timeout=1800,
     )
     if result.returncode:
-        mark_unavailable(modules, "Python", f"Could not build the Python binding wheel: {command_failure(result)}")
+        mark_unavailable(
+            modules,
+            "Python",
+            f"Could not build the Python binding wheel: {command_failure(result)}",
+        )
         return
     wheels = sorted(wheel_dir.glob("*.whl"))
     if not wheels:
-        mark_unavailable(modules, "Python", "maturin completed without producing a wheel.")
+        mark_unavailable(
+            modules, "Python", "maturin completed without producing a wheel."
+        )
         return
     env["COVERAGE_FILE"] = str(temp / ".coverage")
     install = run(
@@ -533,7 +618,11 @@ def collect_python(modules: list[Module], temp: Path, root: Path) -> None:
         env=env,
     )
     if install.returncode:
-        mark_unavailable(modules, "Python", f"Could not install the temporary binding wheel: {command_failure(install)}")
+        mark_unavailable(
+            modules,
+            "Python",
+            f"Could not install the temporary binding wheel: {command_failure(install)}",
+        )
         return
     python_path = str(install_dir)
     if env.get("PYTHONPATH"):
@@ -572,12 +661,12 @@ def collect_python(modules: list[Module], temp: Path, root: Path) -> None:
             source,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
-        mark_unavailable(modules, "Python", f"Could not parse coverage.py report: {error}")
+        mark_unavailable(
+            modules, "Python", f"Could not parse coverage.py report: {error}"
+        )
 
 
-def ensure_python_coverage(
-    temp: Path, root: Path
-) -> tuple[dict[str, str], str | None]:
+def ensure_python_coverage(temp: Path, root: Path) -> tuple[dict[str, str], str | None]:
     env = os.environ.copy()
     command = [sys.executable, "-m", "coverage", "--version"]
     version = run(command, cwd=root, env=env)
@@ -656,7 +745,9 @@ def ensure_python_pytest(temp: Path, root: Path, env: dict[str, str]) -> str | N
     env["PYTHONPATH"] = python_path
     version = run(command, cwd=root, env=env)
     if version.returncode:
-        return f"pytest was installed but could not be loaded: {command_failure(version)}"
+        return (
+            f"pytest was installed but could not be loaded: {command_failure(version)}"
+        )
     return None
 
 
@@ -669,10 +760,15 @@ def collect_go(modules: list[Module], temp: Path, root: Path) -> None:
         return
     build_error = ensure_czarlib(root, release=False)
     if build_error:
-        mark_unavailable(modules, "Go", f"Could not build the native C ABI library: {build_error}")
+        mark_unavailable(
+            modules, "Go", f"Could not build the native C ABI library: {build_error}"
+        )
         return
     profile = temp / "go-coverage.out"
-    result = run(["go", "test", f"-coverprofile={profile}", "./..."], cwd=root / "bindings/gozarlib")
+    result = run(
+        ["go", "test", f"-coverprofile={profile}", "./..."],
+        cwd=root / "bindings/gozarlib",
+    )
     if result.returncode:
         mark_unavailable(modules, "Go", command_failure(result))
         return
@@ -702,7 +798,9 @@ def collect_node(modules: list[Module], temp: Path, root: Path) -> None:
     version = run([node, "--version"], cwd=package)
     manifest = json.loads((package / "package.json").read_text(encoding="utf-8"))
     requirement = manifest.get("engines", {}).get("node", "")
-    if version.returncode or not node_version_satisfies(version.stdout.strip(), requirement):
+    if version.returncode or not node_version_satisfies(
+        version.stdout.strip(), requirement
+    ):
         mark_unavailable(
             modules,
             "JavaScript",
@@ -719,7 +817,11 @@ def collect_node(modules: list[Module], temp: Path, root: Path) -> None:
         return
     parse_node_coverage(result.stdout + "\n" + result.stderr, modules, package)
     if not any(module.status == "Measured" for module in relevant):
-        mark_unavailable(modules, "JavaScript", "Node test coverage output did not contain parseable per-file results.")
+        mark_unavailable(
+            modules,
+            "JavaScript",
+            "Node test coverage output did not contain parseable per-file results.",
+        )
 
 
 def collect_java(modules: list[Module], temp: Path, root: Path) -> None:
@@ -731,7 +833,9 @@ def collect_java(modules: list[Module], temp: Path, root: Path) -> None:
         return
     build_error = ensure_czarlib(root, release=True)
     if build_error:
-        mark_unavailable(modules, "Java", f"Could not build the native C ABI library: {build_error}")
+        mark_unavailable(
+            modules, "Java", f"Could not build the native C ABI library: {build_error}"
+        )
         return
     for artifact in ("jzarlib-ffm", "jzarlib-jni"):
         package = root / "bindings" / artifact
@@ -746,7 +850,8 @@ def collect_java(modules: list[Module], temp: Path, root: Path) -> None:
             if native_build.returncode:
                 mark_modules_unavailable(
                     modules,
-                    lambda module: module.language == "Java" and module.path.is_relative_to(package),
+                    lambda module: module.language == "Java"
+                    and module.path.is_relative_to(package),
                     command_failure(native_build),
                 )
                 continue
@@ -768,14 +873,16 @@ def collect_java(modules: list[Module], temp: Path, root: Path) -> None:
         if result.returncode:
             mark_modules_unavailable(
                 modules,
-                lambda module: module.language == "Java" and module.path.is_relative_to(package),
+                lambda module: module.language == "Java"
+                and module.path.is_relative_to(package),
                 command_failure(result),
             )
             continue
         if not xml_path.is_file():
             mark_modules_unavailable(
                 modules,
-                lambda module: module.language == "Java" and module.path.is_relative_to(package),
+                lambda module: module.language == "Java"
+                and module.path.is_relative_to(package),
                 "JaCoCo did not produce target/site/jacoco/jacoco.xml.",
             )
             continue
@@ -784,7 +891,8 @@ def collect_java(modules: list[Module], temp: Path, root: Path) -> None:
         except (OSError, ET.ParseError, ValueError, KeyError) as error:
             mark_modules_unavailable(
                 modules,
-                lambda module: module.language == "Java" and module.path.is_relative_to(package),
+                lambda module: module.language == "Java"
+                and module.path.is_relative_to(package),
                 f"Could not parse JaCoCo report: {error}",
             )
 
@@ -845,13 +953,24 @@ def collect_dotnet(modules: list[Module], temp: Path, root: Path) -> None:
         return
     build_error = ensure_czarlib(root, release=False)
     if build_error:
-        mark_unavailable(modules, "C#", f"Could not build the native C ABI library: {build_error}")
+        mark_unavailable(
+            modules, "C#", f"Could not build the native C ABI library: {build_error}"
+        )
+        return
+    restore = run(
+        ["dotnet", "restore", str(project), "--ignore-failed-sources"],
+        cwd=root,
+        timeout=1800,
+    )
+    if restore.returncode:
+        mark_unavailable(modules, "C#", command_failure(restore))
         return
     result = run(
         [
             "dotnet",
             "test",
             str(project),
+            "--no-restore",
             "--collect:XPlat Code Coverage",
             "--results-directory",
             str(temp / "dotnet-results"),
@@ -863,10 +982,16 @@ def collect_dotnet(modules: list[Module], temp: Path, root: Path) -> None:
     if result.returncode:
         mark_unavailable(modules, "C#", command_failure(result))
     elif not reports:
-        mark_unavailable(modules, "C#", "Coverlet collector is not installed or produced no Cobertura report.")
+        mark_unavailable(
+            modules,
+            "C#",
+            "Coverlet collector is not installed or produced no Cobertura report.",
+        )
     else:
         try:
-            parse_cobertura(reports[-1], modules, "C#", project.parent.parent / "ZarLib")
+            parse_cobertura(
+                reports[-1], modules, "C#", project.parent.parent / "ZarLib"
+            )
         except (OSError, ET.ParseError, ValueError, KeyError) as error:
             mark_unavailable(modules, "C#", f"Could not parse Coverlet report: {error}")
 
@@ -924,14 +1049,15 @@ def ensure_luacov(
     return None
 
 
-def parse_luacov_report(
-    report: str, modules: list[Module], source: Path
-) -> None:
+def parse_luacov_report(report: str, modules: list[Module], source: Path) -> None:
     summary = report.partition("Summary")[2]
     row_pattern = re.compile(r"^\s*(.*?)\s+(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?)%\s*$")
     for line in summary.splitlines():
         match = row_pattern.match(line)
-        if match and resolve_report_path(match.group(1), source.parent) == source.resolve():
+        if (
+            match
+            and resolve_report_path(match.group(1), source.parent) == source.resolve()
+        ):
             covered, missed = int(match.group(2)), int(match.group(3))
             apply_counts(modules, source, covered, covered + missed, "lines")
             return
@@ -1012,7 +1138,11 @@ def collect_lua(modules: list[Module], temp: Path, root: Path) -> None:
         timeout=900,
     )
     if result.returncode:
-        mark_unavailable(modules, "Lua", f"Could not generate LuaCov report: {command_failure(result)}")
+        mark_unavailable(
+            modules,
+            "Lua",
+            f"Could not generate LuaCov report: {command_failure(result)}",
+        )
         return
     try:
         parse_luacov_report(report_path.read_text(encoding="utf-8"), modules, source)
@@ -1034,7 +1164,12 @@ def parse_gcov(reports: list[dict], modules: list[Module]) -> None:
             lines = counts.setdefault(path, {})
             for line in entry["lines"]:
                 number, count = line["line_number"], line["count"]
-                if type(number) is not int or number < 1 or type(count) is not int or count < 0:
+                if (
+                    type(number) is not int
+                    or number < 1
+                    or type(count) is not int
+                    or count < 0
+                ):
                     raise ValueError(f"invalid gcov line data for {path}")
                 lines[number] = lines.get(number, False) or count > 0
     for path, lines in counts.items():
@@ -1053,7 +1188,9 @@ def collect_gcov_reports(notes: list[Path], gcov: str, report_dir: Path) -> list
             raise ValueError(f"gcov failed: {command_failure(result)}")
         files = list(report_dir.glob("*.gcov.json.gz"))
         if len(files) != 1:
-            raise ValueError(f"gcov did not produce exactly one report for {note.name}.")
+            raise ValueError(
+                f"gcov did not produce exactly one report for {note.name}."
+            )
         with gzip.open(files[0], "rt", encoding="utf-8") as report:
             reports.append(json.load(report))
         files[0].unlink()
@@ -1065,7 +1202,9 @@ def collect_c(modules: list[Module], temp: Path, root: Path) -> None:
     if not relevant:
         return
     if not sys.platform.startswith("linux"):
-        mark_unavailable(modules, "C", "C gcov collection is currently supported on Linux only.")
+        mark_unavailable(
+            modules, "C", "C gcov collection is currently supported on Linux only."
+        )
         return
     compiler, gcov, pkg_config = (
         shutil.which("gcc"),
@@ -1073,10 +1212,16 @@ def collect_c(modules: list[Module], temp: Path, root: Path) -> None:
         shutil.which("pkg-config"),
     )
     if compiler is None or gcov is None:
-        mark_unavailable(modules, "C", "GCC and matching gcov are required for C coverage.")
+        mark_unavailable(
+            modules, "C", "GCC and matching gcov are required for C coverage."
+        )
         return
     if pkg_config is None:
-        mark_unavailable(modules, "C", "pkg-config is required to locate Lua 5.4 headers and libraries.")
+        mark_unavailable(
+            modules,
+            "C",
+            "pkg-config is required to locate Lua 5.4 headers and libraries.",
+        )
         return
     interpreter = shutil.which("lua5.4")
     if interpreter is None:
@@ -1084,7 +1229,9 @@ def collect_c(modules: list[Module], temp: Path, root: Path) -> None:
         return
     build_error = ensure_czarlib(root, release=False)
     if build_error:
-        mark_unavailable(modules, "C", f"Could not build the native C ABI library: {build_error}")
+        mark_unavailable(
+            modules, "C", f"Could not build the native C ABI library: {build_error}"
+        )
         return
 
     package = root / "bindings/luazarlib"
@@ -1126,7 +1273,11 @@ def collect_c(modules: list[Module], temp: Path, root: Path) -> None:
         timeout=900,
     )
     if result.returncode:
-        mark_unavailable(modules, "C", f"Could not build instrumented Lua binding: {command_failure(result)}")
+        mark_unavailable(
+            modules,
+            "C",
+            f"Could not build instrumented Lua binding: {command_failure(result)}",
+        )
         return
 
     library = module_dir / "_luazarlib.so"
@@ -1148,7 +1299,11 @@ def collect_c(modules: list[Module], temp: Path, root: Path) -> None:
         timeout=900,
     )
     if result.returncode:
-        mark_unavailable(modules, "C", f"Could not link instrumented Lua binding: {command_failure(result)}")
+        mark_unavailable(
+            modules,
+            "C",
+            f"Could not link instrumented Lua binding: {command_failure(result)}",
+        )
         return
 
     env = os.environ.copy()
@@ -1166,19 +1321,27 @@ def collect_c(modules: list[Module], temp: Path, root: Path) -> None:
     ):
         result = run([interpreter, f"tests/{test}"], cwd=package, env=env, timeout=1800)
         if result.returncode:
-            mark_unavailable(modules, "C", f"Lua binding test {test} failed: {command_failure(result)}")
+            mark_unavailable(
+                modules,
+                "C",
+                f"Lua binding test {test} failed: {command_failure(result)}",
+            )
             return
 
     notes = sorted(module_dir.glob("*.gcno"))
     if not notes:
-        mark_unavailable(modules, "C", "Instrumented Lua binding produced no gcov notes.")
+        mark_unavailable(
+            modules, "C", "Instrumented Lua binding produced no gcov notes."
+        )
         return
     reports = collect_gcov_reports(notes, gcov, temp / "lua-gcov")
     if not reports:
         mark_unavailable(modules, "C", "Lua binding tests produced no gcov data.")
         return
     parse_gcov(reports, modules)
-    mark_unavailable(modules, "C", "No executed gcov data was produced for this C module.")
+    mark_unavailable(
+        modules, "C", "No executed gcov data was produced for this C module."
+    )
 
 
 def collect_cpp(modules: list[Module], temp: Path, root: Path) -> None:
@@ -1186,11 +1349,15 @@ def collect_cpp(modules: list[Module], temp: Path, root: Path) -> None:
     if not relevant:
         return
     if not sys.platform.startswith("linux"):
-        mark_unavailable(modules, "C++", "C++ gcov collection is currently supported on Linux only.")
+        mark_unavailable(
+            modules, "C++", "C++ gcov collection is currently supported on Linux only."
+        )
         return
     compiler, gcov = shutil.which("g++"), shutil.which("gcov")
     if compiler is None or gcov is None:
-        mark_unavailable(modules, "C++", "GCC g++ and matching gcov are required for C++ coverage.")
+        mark_unavailable(
+            modules, "C++", "GCC g++ and matching gcov are required for C++ coverage."
+        )
         return
 
     build_dir = temp / "cxx-target"
@@ -1199,54 +1366,96 @@ def collect_cpp(modules: list[Module], temp: Path, root: Path) -> None:
     env["CXX"] = compiler
     env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
     result = run(
-        ["cargo", "build", "--locked", "--profile", "test", "-p", "cxxzarlib", "--target-dir", str(build_dir)],
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--profile",
+            "test",
+            "-p",
+            "cxxzarlib",
+            "--target-dir",
+            str(build_dir),
+        ],
         cwd=root,
         env=env,
         timeout=3600,
     )
     if result.returncode:
-        mark_unavailable(modules, "C++", f"Could not build instrumented C++ binding: {command_failure(result)}")
+        mark_unavailable(
+            modules,
+            "C++",
+            f"Could not build instrumented C++ binding: {command_failure(result)}",
+        )
         return
     library = build_dir / "debug/libcxxzarlib.a"
     includes = [
-        path for path in (build_dir / "debug/build").rglob("cxxbridge/include")
+        path
+        for path in (build_dir / "debug/build").rglob("cxxbridge/include")
         if (path / "cxxzarlib/src/lib.rs.h").is_file()
         and (path / "rust/cxx.h").is_file()
     ]
     if not library.is_file() or len(includes) != 1:
-        mark_unavailable(modules, "C++", "Instrumented static library or unique CXX bridge headers not found.")
+        mark_unavailable(
+            modules,
+            "C++",
+            "Instrumented static library or unique CXX bridge headers not found.",
+        )
         return
     tests = root / "bindings/cxxzarlib/tests"
     for name in ("test_cpp_api", "test_stream", "test_stream_bridge", "test_recovery"):
         executable = temp / name
         result = run(
             [
-                compiler, "-std=c++17", "--coverage", "-Wall", "-Wextra", "-Werror",
-                "-I", str(root / "bindings/cxxzarlib/include"), "-I", str(includes[0]),
-                str(tests / f"{name}.cpp"), str(library),
-                "-ldl", "-lpthread", "-lm", "-o", str(executable),
+                compiler,
+                "-std=c++17",
+                "--coverage",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                str(root / "bindings/cxxzarlib/include"),
+                "-I",
+                str(includes[0]),
+                str(tests / f"{name}.cpp"),
+                str(library),
+                "-ldl",
+                "-lpthread",
+                "-lm",
+                "-o",
+                str(executable),
             ],
             cwd=root,
             timeout=900,
         )
         if result.returncode:
-            mark_unavailable(modules, "C++", f"Could not build {name}: {command_failure(result)}")
+            mark_unavailable(
+                modules, "C++", f"Could not build {name}: {command_failure(result)}"
+            )
             return
         result = run([str(executable)], cwd=temp, timeout=1800)
         if result.returncode:
-            mark_unavailable(modules, "C++", f"{name} failed: {command_failure(result)}")
+            mark_unavailable(
+                modules, "C++", f"{name} failed: {command_failure(result)}"
+            )
             return
 
     notes = sorted((build_dir / "debug/build").rglob("*.gcno"))
     if not notes:
-        mark_unavailable(modules, "C++", "Instrumented C++ build produced no gcov notes.")
+        mark_unavailable(
+            modules, "C++", "Instrumented C++ build produced no gcov notes."
+        )
         return
     reports = collect_gcov_reports(notes, gcov, temp / "gcov")
     if not reports:
-        mark_unavailable(modules, "C++", "No executed gcov data was produced for this C++ module.")
+        mark_unavailable(
+            modules, "C++", "No executed gcov data was produced for this C++ module."
+        )
         return
     parse_gcov(reports, modules)
-    mark_unavailable(modules, "C++", "No executed gcov data was produced for this C++ module.")
+    mark_unavailable(
+        modules, "C++", "No executed gcov data was produced for this C++ module."
+    )
 
 
 def collect_safely(
@@ -1278,8 +1487,14 @@ def summarize(
         groups.setdefault((module.package, module.language), []).append(module)
     rows: list[tuple[str, str, str, str, str, str]] = []
     for (package, language), modules in sorted(groups.items()):
-        measured = [module for module in modules if module.covered is not None and module.total is not None]
-        measured_percent = [module.percent for module in modules if module.percent is not None]
+        measured = [
+            module
+            for module in modules
+            if module.covered is not None and module.total is not None
+        ]
+        measured_percent = [
+            module.percent for module in modules if module.percent is not None
+        ]
         if measured:
             covered = sum(module.covered or 0 for module in measured)
             total = sum(module.total or 0 for module in measured)
@@ -1288,11 +1503,15 @@ def summarize(
             status = "Measured" if len(measured) == len(modules) else "Partial"
             details = sorted({module.detail for module in modules if module.detail})
             if status != "Measured":
-                details.insert(0, f"{len(modules) - len(measured)} module(s) not measured.")
+                details.insert(
+                    0, f"{len(modules) - len(measured)} module(s) not measured."
+                )
             detail = " ".join(details)
         elif measured_percent:
             ratio = "—"
-            percentage = f"{sum(measured_percent) / len(measured_percent):.2f}% avg/file"
+            percentage = (
+                f"{sum(measured_percent) / len(measured_percent):.2f}% avg/file"
+            )
             status = "Measured" if len(measured_percent) == len(modules) else "Partial"
             detail = "Node reports line percentages without line counts."
         else:
@@ -1300,7 +1519,16 @@ def summarize(
             status = "Unavailable"
             details = sorted({module.detail for module in modules if module.detail})
             detail = " ".join(details) if details else "No coverage result."
-        rows.append((package, "**Package total**", language, ratio, percentage, f"{status}. {detail}".strip()))
+        rows.append(
+            (
+                package,
+                "**Package total**",
+                language,
+                ratio,
+                percentage,
+                f"{status}. {detail}".strip(),
+            )
+        )
         for module in sorted(modules, key=lambda item: item.path.as_posix()):
             try:
                 relative = module.path.resolve().relative_to(root.resolve()).as_posix()
@@ -1313,8 +1541,21 @@ def summarize(
                     percentage = f"{module.percent:.2f}%"
             else:
                 ratio = f"{module.covered}/{module.total}"
-                percentage = f"{module.covered / module.total * 100:.2f}%" if module.total else "n/a"
-            rows.append((package, relative, language, ratio, percentage, f"{module.status}. {module.detail}".strip()))
+                percentage = (
+                    f"{module.covered / module.total * 100:.2f}%"
+                    if module.total
+                    else "n/a"
+                )
+            rows.append(
+                (
+                    package,
+                    relative,
+                    language,
+                    ratio,
+                    percentage,
+                    f"{module.status}. {module.detail}".strip(),
+                )
+            )
     return rows
 
 
@@ -1334,13 +1575,31 @@ def markdown(
         "| Package | Module | Language | Covered / total | Coverage | Status |",
         "| --- | --- | --- | ---: | ---: | --- |",
     ]
-    for package, module, language, ratio, percentage, status in summarize(module_list, root):
+    for package, module, language, ratio, percentage, status in summarize(
+        module_list, root
+    ):
         fields = [package, module, language, ratio, percentage, status]
-        lines.append("| " + " | ".join(value.replace("|", r"\|").replace("\n", " ") for value in fields) + " |")
+        lines.append(
+            "| "
+            + " | ".join(
+                value.replace("|", r"\|").replace("\n", " ") for value in fields
+            )
+            + " |"
+        )
     unavailable = sum(module.status != "Measured" for module in module_list)
-    lines.extend(["", f"Modules without a complete measurement: {unavailable} of {len(module_list)}."])
-    if any(module.detail.startswith("Rust workspace tests failed") for module in module_list):
-        lines.append("The Rust workspace test command failed; coverage collected from completed tests is retained where available.")
+    lines.extend(
+        [
+            "",
+            f"Modules without a complete measurement: {unavailable} of {len(module_list)}.",
+        ]
+    )
+    if any(
+        module.detail.startswith("Rust workspace tests failed")
+        for module in module_list
+    ):
+        lines.append(
+            "The Rust workspace test command failed; coverage collected from completed tests is retained where available."
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1397,7 +1656,14 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
         output = args.output if args.output.is_absolute() else root / args.output
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(markdown(modules, root=root), encoding="utf-8")
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, subprocess.SubprocessError) as error:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+        subprocess.SubprocessError,
+    ) as error:
         print(f"coverage report error: {error}", file=sys.stderr)
         return 2
     print(f"Wrote coverage report to {output}")
@@ -1407,7 +1673,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
         module.detail.startswith("Rust workspace tests failed") for module in modules
     )
     if test_failures:
-        print("One or more Rust tests failed; see the report for the affected packages.")
+        print(
+            "One or more Rust tests failed; see the report for the affected packages."
+        )
     return int(bool(incomplete or test_failures))
 
 

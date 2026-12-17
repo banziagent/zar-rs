@@ -10,6 +10,8 @@ mod commit_selection;
 pub mod common;
 pub mod create;
 pub mod diff;
+#[cfg(feature = "archive-export")]
+pub mod export;
 pub mod extract;
 mod extraction_checksum;
 pub mod filters;
@@ -42,6 +44,8 @@ pub use commit_selection::CommitSelection;
 pub use common::*;
 pub use create::*;
 pub use diff::*;
+#[cfg(feature = "archive-export")]
+pub use export::*;
 pub use extract::*;
 pub use extraction_checksum::extraction_needs_checksum_recheck;
 pub use filters::*;

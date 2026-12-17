@@ -22,6 +22,42 @@ const PASSWORD_D: &[u8] = b"password D";
 const PASSWORD_E: &[u8] = b"password E";
 
 #[cfg(target_os = "linux")]
+fn current_thread_priority() -> i32 {
+    unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+}
+
+#[cfg(windows)]
+fn current_thread_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
+#[cfg(target_os = "linux")]
+fn priority_after_offset(current: i32, offset: u32) -> i32 {
+    current.saturating_add(offset.min(39) as i32).min(19)
+}
+
+#[cfg(windows)]
+fn priority_after_offset(current: i32, offset: u32) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+
+    if current == THREAD_PRIORITY_IDLE {
+        return current;
+    }
+    let current = if current == THREAD_PRIORITY_TIME_CRITICAL {
+        2
+    } else {
+        current
+    };
+    current
+        .saturating_sub(offset.min(4) as i32)
+        .max(THREAD_PRIORITY_LOWEST)
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn cpu_priority_applies_to_archive_workers_only() {
     use std::process::Command;
@@ -44,7 +80,7 @@ fn cpu_priority_applies_to_archive_workers_only() {
                     self.priorities
                         .lock()
                         .unwrap()
-                        .push(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) });
+                        .push(current_thread_priority());
                 }
             }
         }
@@ -57,7 +93,7 @@ fn cpu_priority_applies_to_archive_workers_only() {
             }
         }
 
-        let baseline = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let baseline = current_thread_priority();
         if case == "override" || case == "override_zero" {
             set_worker_overrides(WorkerOverrides {
                 cpu_priority: Some(if case == "override" { 5 } else { 0 }),
@@ -66,7 +102,7 @@ fn cpu_priority_applies_to_archive_workers_only() {
             assert_eq!(available_compression_workers(), 2);
         }
         let expected = if case == "reduced" || case == "override" {
-            (baseline + 5).min(19)
+            priority_after_offset(baseline, 5)
         } else {
             baseline
         };
@@ -138,10 +174,7 @@ fn cpu_priority_applies_to_archive_workers_only() {
             observed.iter().all(|&priority| priority == expected),
             "{observed:?}"
         );
-        assert_eq!(
-            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) },
-            baseline
-        );
+        assert_eq!(current_thread_priority(), baseline);
         if case == "override" || case == "override_zero" {
             set_worker_overrides(WorkerOverrides::default());
             assert_eq!(available_compression_workers(), 1);

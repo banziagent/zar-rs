@@ -68,6 +68,7 @@ fn render_rows(
     rows: &mut [OpenPasswordRow],
     busy: bool,
     show_names: bool,
+    wrong_password: bool,
 ) -> egui::Response {
     let name_width = ((ui.available_width() - 150.0).max(0.0) * 0.4).min(140.0);
     egui::Grid::new("open-password-commits")
@@ -91,13 +92,21 @@ fn render_rows(
                     );
                 }
                 if row.encrypted {
+                    let show_wrong_password = wrong_password && !row.password.is_empty();
                     let mut edit = egui::TextEdit::singleline(&mut row.password)
                         .password(true)
                         .hint_text("Password");
                     if show_names {
                         edit = edit.desired_width(160.0);
                     }
-                    ui.add_enabled(!busy, edit);
+                    if show_wrong_password {
+                        ui.vertical(|ui| {
+                            ui.add_enabled(!busy, edit);
+                            ui.colored_label(ui.visuals().error_fg_color, WRONG_PASSWORD_MESSAGE);
+                        });
+                    } else {
+                        ui.add_enabled(!busy, edit);
+                    }
                 } else {
                     ui.weak("Not encrypted");
                 }
@@ -123,7 +132,8 @@ fn render_open_password_scroll_area(
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            if render_rows(ui, &mut dialog.rows, dialog.busy, true).clicked() {
+            let wrong_password = dialog.error.as_deref() == Some(WRONG_PASSWORD_MESSAGE);
+            if render_rows(ui, &mut dialog.rows, dialog.busy, true, wrong_password).clicked() {
                 dialog.copy_first_password();
             }
             if let Some(error) = &dialog.error {
@@ -142,7 +152,7 @@ fn render_unlock_commits_scroll_area(
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            if render_rows(ui, &mut dialog.rows, dialog.busy, true).clicked() {
+            if render_rows(ui, &mut dialog.rows, dialog.busy, true, false).clicked() {
                 dialog.copy_first_password();
             }
             if let Some(error) = &dialog.error {
@@ -570,7 +580,9 @@ impl ZargApp {
                             egui::ScrollArea::vertical()
                                 .max_height(80.0)
                                 .show(ui, |ui| {
-                                    if render_rows(ui, &mut state.rows, busy, false).clicked() {
+                                    if render_rows(ui, &mut state.rows, busy, false, false)
+                                        .clicked()
+                                    {
                                         copy_first_password(&mut state.rows);
                                     }
                                 });
@@ -854,6 +866,52 @@ mod tests {
     }
 
     #[test]
+    fn wrong_password_is_marked_only_on_filled_encrypted_fields() {
+        fn collect_text(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let context = egui::Context::default();
+        let mut rows = vec![
+            OpenPasswordRow {
+                id: 1u32.to_le_bytes(),
+                name: None,
+                encrypted: true,
+                password: "wrong".to_owned(),
+            },
+            OpenPasswordRow {
+                id: 2u32.to_le_bytes(),
+                name: None,
+                encrypted: true,
+                password: String::new(),
+            },
+        ];
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            render_rows(ui, &mut rows, false, false, true);
+        });
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            collect_text(&shape.shape, &mut texts);
+        }
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == WRONG_PASSWORD_MESSAGE)
+                .count(),
+            1
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn open_password_scrollbar_aligns_with_dialog_edge() {
         let context = egui::Context::default();
         context.all_styles_mut(|style| style.animation_time = 0.0);
@@ -1113,7 +1171,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        response = Some(render_rows(ui, &mut dialog.rows, dialog.busy, false));
+                        response =
+                            Some(render_rows(ui, &mut dialog.rows, dialog.busy, false, false));
                         if response.as_ref().is_some_and(egui::Response::clicked) {
                             dialog.copy_first_password();
                         }

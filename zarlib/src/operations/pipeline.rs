@@ -589,7 +589,12 @@ impl WriteSeek for File {
 pub enum HardLinkId {
     #[cfg(unix)]
     Inode { dev: u64, ino: u64 },
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    Windows {
+        volume_serial_number: u32,
+        file_index: u64,
+    },
+    #[cfg(not(any(unix, windows)))]
     Canonical(PathBuf),
 }
 
@@ -605,7 +610,18 @@ pub fn get_hard_link_id(
             ino: metadata.ino(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let metadata_ext =
+            jwalk_meta::DirEntry::<((), ())>::from_path(0, path, false, true, false, None)
+                .ok()?
+                .metadata_ext?;
+        Some(HardLinkId::Windows {
+            volume_serial_number: metadata_ext.volume_serial_number?,
+            file_index: metadata_ext.file_index?,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::canonicalize(path).ok().map(HardLinkId::Canonical)
     }
@@ -908,6 +924,13 @@ fn process_windows_reparse_entry(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if context.policy.strict {
         return Err(Box::new(StrictModeWarning));
+    }
+    if context.policy.verbose {
+        context.policy.warning_messages.push(format!(
+            "warning: W_SYMLINK_STORED: storing Windows reparse point {} (restoration requires --symlinks)",
+            entry.source_path.display()
+        ));
+        context.policy.warnings = true;
     }
     let path = ArchivePath::new(entry.archive_path.clone())?;
     push_unique_path(path.clone(), context.seen_paths)?;

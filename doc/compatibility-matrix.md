@@ -1,7 +1,7 @@
 # Compatibility matrix
 
-This page summarizes foreign-file import support and the documented operating
-system targets for ZAR. Unless a limitation is listed below, the shared
+This page summarizes foreign-file import and export support and the documented
+operating system targets for ZAR. Unless a limitation is listed below, the shared
 `zarlib` importer handles the same input formats on supported native
 platforms. Restoring links and special filesystem entries can still depend on
 the destination filesystem and its permissions.
@@ -15,7 +15,7 @@ archive, and can be extracted directly without first creating a ZAR archive.
 | --- | --- | --- |
 | ZIP | `.zip` | Password-protected inputs are supported with a separate password for each source archive. Symbolic links and supported Windows reparse points are imported. |
 | 7-Zip | `.7z` | Password-protected inputs are supported with a separate password for each source archive. Symbolic links and supported Windows reparse points are imported. Supported entry compression methods: COPY, LZMA/LZMA2, BZip2, PPMD, DEFLATE, Brotli, LZ4, and Zstandard. |
-| RAR | `.rar` | Unencrypted, single-volume archives are supported. Encrypted entries, links, reparse points, and special entries are not supported. |
+| RAR | `.rar` | Unencrypted, single-volume archives are supported. Symlinks, RAR 5 junctions/reparse points, archive-internal hard links and file copies, and Unix FIFOs, sockets, and device entries are imported. Hard-link and file-copy targets must resolve to regular files inside the archive. RAR does not store device numbers, so imported devices use `0:0`. Encrypted entries and split or multi-volume archives are not supported. |
 | ISO 9660 | `.iso` | Rock Ridge is preferred, followed by Joliet and the primary namespace. UDF-only images, links, and special entries are not supported. Limits: 100,000 entries, 16 MiB of directory metadata, and 64 directory levels. |
 | TAR | `.tar` | TAR metadata and PAX extensions are imported where representable. Symbolic links, hard links, and supported special entries are preserved in the ZAR archive; restoration depends on the destination filesystem. |
 | Compressed TAR | `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst` | Same TAR entry and metadata support as uncompressed TAR. |
@@ -23,8 +23,26 @@ archive, and can be extracted directly without first creating a ZAR archive.
 
 ZIP and 7z input passwords are distinct from passwords used to encrypt the
 resulting ZAR archive. The CLI, GUI, and password-aware Rust APIs support
-per-source passwords. See the [user guide](./user-guide.md) and
-[`zarc` command reference](../zarlib-cli/README.md) for usage.
+per-source passwords.
+
+## External archive export
+
+The output format is selected from the destination filename suffix. Compression
+levels range from 0 (fastest) to 9 (best compression), with level 6 as the
+default.
+
+| Output format | Suffix | Compression | Password protection |
+| --- | --- | --- | --- |
+| ZIP | `.zip` | Stored at level 0; Deflate at levels 1–9 | Optional AES-256 encryption |
+| 7-Zip | `.7z` | LZMA2, levels 0–9 | Optional password encryption |
+| TAR.GZ | `.tar.gz` | Gzip, levels 0–9 | Not supported |
+| TAR.XZ | `.tar.xz` | XZ presets, levels 0–9 | Not supported |
+
+Export includes regular files and directories. Symbolic links, Windows reparse
+points, and special entries in the ZAR archive are skipped with a progress
+warning. Output passwords are supported only for ZIP and 7-Zip. See the
+[user guide](./user-guide.md) and [`zarc` command reference](../zarlib-cli/README.md)
+for usage.
 
 ## Operating systems
 

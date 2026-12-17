@@ -20,6 +20,7 @@ use dialogs::diff::DiffDialog;
 use dialogs::find::FindState;
 
 const CONTEXT_CREATE_DIALOG_DELAY: Duration = Duration::from_millis(300);
+const WRONG_PASSWORD_MESSAGE: &str = "Wrong password";
 
 fn native_drop_position(frame: &eframe::Frame, context: &egui::Context) -> Option<egui::Pos2> {
     #[cfg(any(windows, target_os = "linux"))]
@@ -1870,6 +1871,7 @@ pub struct ZargApp {
     structured_rows_dirty: bool,
     show_about: bool,
     show_settings: bool,
+    export_dialog: Option<dialogs::export::ExportDialog>,
     settings_tab: dialogs::settings::SettingsTab,
     ui_scale: f32,
     applied_ui_scale: Option<f32>,
@@ -2021,6 +2023,7 @@ impl Default for ZargApp {
             structured_rows_dirty: false,
             show_about: false,
             show_settings: false,
+            export_dialog: None,
             settings_tab: dialogs::settings::SettingsTab::default(),
             ui_scale: 1.0,
             applied_ui_scale: None,
@@ -2436,6 +2439,81 @@ impl ZargApp {
         });
     }
 
+    pub(in crate::ui) fn show_export_dialog(&mut self) {
+        if !self.can_export_archive() || self.export_dialog.is_some() {
+            return;
+        }
+        self.export_dialog = Some(dialogs::export::ExportDialog::new(&self.archive));
+    }
+
+    fn start_export(
+        &mut self,
+        output: PathBuf,
+        compression_level: u8,
+        output_password: zeroize::Zeroizing<String>,
+    ) {
+        if !self.can_export_archive() {
+            return;
+        }
+        let archive_view = match self.temporary_archive_view() {
+            Ok(view) => view,
+            Err(error) => {
+                self.status = format!("Cannot prepare archive view: {error}");
+                self.report = Some(self.status.clone());
+                return;
+            }
+        };
+        let archive = archive_view.as_ref().map_or_else(
+            || self.read_archive.clone(),
+            |directory| {
+                directory
+                    .path()
+                    .join("view.zar")
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        );
+        let commit = (!self.selected_commit.is_empty()).then(|| self.selected_commit.clone());
+        let passwords = password_set(&self.archive_passwords, self.archive_password.as_deref());
+        let target = output.display().to_string();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let (events_tx, events_rx) = mpsc::channel();
+        let (answers_tx, answers_rx) = mpsc::channel();
+        let progress = UiProgress {
+            events: events_tx.clone(),
+            answers: Arc::new(Mutex::new(answers_rx)),
+            cancellation: Some(cancellation.clone()),
+            limit_status_updates: true,
+            last_status_update: Mutex::new(Some(Instant::now())),
+        };
+        self.begin_worker_with_cancellation(
+            events_rx,
+            answers_tx,
+            "Exporting archive...",
+            Some(cancellation),
+        );
+        self.report = None;
+        std::thread::spawn(move || {
+            let _archive_view = archive_view;
+            let password = (!output_password.is_empty()).then(|| output_password.as_str());
+            let outcome = operations::export_archive_with_progress(
+                &archive,
+                &output,
+                operations::ExportOptions {
+                    to: commit.as_deref(),
+                    compression_level,
+                    password,
+                    overwrite: true,
+                },
+                &passwords,
+                Some(&progress),
+            )
+            .map(|()| format!("Exported archive to {target}"))
+            .map_err(|error| format!("Cannot export archive: {error}"));
+            finish_with_events(events_tx, outcome);
+        });
+    }
+
     fn open_dialog(&mut self) {
         self.request_archive_switch(ArchiveSwitchAction::OpenDialog);
     }
@@ -2594,10 +2672,14 @@ impl ZargApp {
                                 break;
                             }
                             Err(error) => {
-                                if events_tx
-                                    .send(UiEvent::OpenPasswordError(error.to_string()))
-                                    .is_err()
+                                let message = if error.downcast_ref::<zarlib::FramingError>()
+                                    == Some(&zarlib::FramingError::AuthenticationFailed)
                                 {
+                                    WRONG_PASSWORD_MESSAGE.to_owned()
+                                } else {
+                                    error.to_string()
+                                };
+                                if events_tx.send(UiEvent::OpenPasswordError(message)).is_err() {
                                     return;
                                 }
                             }
@@ -3137,6 +3219,31 @@ impl ZargApp {
             } else {
                 self.save_archive();
             }
+        }
+
+        let export = context.input_mut(|input| {
+            let pressed = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::E,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.mac_cmd
+                )
+            });
+            if pressed {
+                input.consume_key(egui::Modifiers::CTRL, egui::Key::E);
+            }
+            pressed
+        });
+        if export {
+            self.show_export_dialog();
         }
 
         let key = context.input_mut(|input| {
@@ -6106,6 +6213,13 @@ impl ZargApp {
         !self.busy && !self.read_archive.is_empty() && self.latest_archive_empty != Some(true)
     }
 
+    fn can_export_archive(&self) -> bool {
+        !self.busy
+            && !self.archive.is_empty()
+            && self.imported_archive_dir.is_none()
+            && Path::new(&self.read_archive).is_file()
+    }
+
     fn has_current_archive(&self) -> bool {
         !self.read_archive.is_empty()
     }
@@ -6189,6 +6303,19 @@ impl ZargApp {
                     .clicked()
                     {
                         self.save_archive_as();
+                        ui.close();
+                    }
+                    if icon_shortcut_button(
+                        ui,
+                        &self.icons,
+                        UiIcon::Extract,
+                        "Export...",
+                        "Ctrl+E",
+                        self.can_export_archive(),
+                    )
+                    .clicked()
+                    {
+                        self.show_export_dialog();
                         ui.close();
                     }
                     ui.separator();
@@ -7204,12 +7331,32 @@ impl ZargApp {
         inner_size: [f32; 2],
         resizable: bool,
     ) -> egui::ViewportBuilder {
+        Self::centered_dialog_viewport_builder_with_topmost(
+            context,
+            viewport_id,
+            title,
+            inner_size,
+            resizable,
+            true,
+        )
+    }
+
+    pub(super) fn centered_dialog_viewport_builder_with_topmost(
+        context: &egui::Context,
+        viewport_id: egui::ViewportId,
+        title: &str,
+        inner_size: [f32; 2],
+        resizable: bool,
+        topmost: bool,
+    ) -> egui::ViewportBuilder {
         let viewport_exists = context.input(|input| input.raw.viewports.contains_key(&viewport_id));
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_resizable(resizable)
-            .with_always_on_top()
             .with_clamp_size_to_monitor_size(true);
+        if topmost {
+            builder = builder.with_always_on_top();
+        }
         Self::focus_new_window(context, viewport_id, viewport_exists);
         if viewport_exists {
             return builder;
@@ -9037,6 +9184,7 @@ impl eframe::App for ZargApp {
         self.render_operation_error_dialog(&context);
         self.render_file_picker_dialog(&context);
         self.render_settings_dialog(&context);
+        self.render_export_dialog(&context);
         #[cfg(windows)]
         crate::windows_move::install_viewports(_frame);
         self.update_window_title(&context);

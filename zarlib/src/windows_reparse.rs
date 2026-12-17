@@ -136,6 +136,9 @@ pub(crate) fn payload_from_target(tag: u32, target: &str) -> Result<Vec<u8>, &'s
         .checked_mul(2)
         .and_then(|length| u16::try_from(length).ok())
         .ok_or("Windows reparse target is too long")?;
+    let print_offset = substitute_length
+        .checked_add(2)
+        .ok_or("Windows reparse target is too long")?;
     let print_length = print
         .len()
         .checked_mul(2)
@@ -148,17 +151,15 @@ pub(crate) fn payload_from_target(tag: u32, target: &str) -> Result<Vec<u8>, &'s
     };
     let mut data = vec![0_u8; path_buffer_offset];
     data[2..4].copy_from_slice(&substitute_length.to_le_bytes());
-    data[4..6].copy_from_slice(&substitute_length.to_le_bytes());
+    data[4..6].copy_from_slice(&print_offset.to_le_bytes());
     data[6..8].copy_from_slice(&print_length.to_le_bytes());
     if tag == SYMLINK_TAG {
         data[8..12].copy_from_slice(&(u32::from(relative)).to_le_bytes());
     }
-    data.extend(
-        substitute
-            .into_iter()
-            .chain(print)
-            .flat_map(u16::to_le_bytes),
-    );
+    data.extend(substitute.into_iter().flat_map(u16::to_le_bytes));
+    data.extend_from_slice(&0_u16.to_le_bytes());
+    data.extend(print.into_iter().flat_map(u16::to_le_bytes));
+    data.extend_from_slice(&0_u16.to_le_bytes());
     validate(tag, &data)?;
     Ok(data)
 }
@@ -238,6 +239,189 @@ mod tests {
             Err("unsupported Windows symbolic-link flags")
         );
     }
+
+    #[test]
+    fn rejects_oversized_truncated_odd_and_misaligned_names() {
+        assert_eq!(
+            name_ranges(SYMLINK_TAG, &vec![0; MAX_REPARSE_DATA_SIZE + 1]),
+            Err("Windows reparse data exceeds the system limit")
+        );
+        assert_eq!(
+            name_ranges(SYMLINK_TAG, &[0; 11]),
+            Err("truncated Windows reparse data")
+        );
+        assert_eq!(
+            name_ranges(MOUNT_POINT_TAG, &[0; 7]),
+            Err("truncated Windows reparse data")
+        );
+
+        let mut odd_path_buffer = payload(SYMLINK_TAG, "target", "target");
+        odd_path_buffer.push(0);
+        assert_eq!(
+            name_ranges(SYMLINK_TAG, &odd_path_buffer),
+            Err("invalid Windows reparse path buffer length")
+        );
+
+        let mut odd_offset = payload(SYMLINK_TAG, "target", "target");
+        odd_offset[0..2].copy_from_slice(&1_u16.to_le_bytes());
+        assert_eq!(
+            name_ranges(SYMLINK_TAG, &odd_offset),
+            Err("invalid Windows reparse path offsets")
+        );
+
+        let mut odd_length = payload(SYMLINK_TAG, "target", "target");
+        odd_length[2..4].copy_from_slice(&1_u16.to_le_bytes());
+        assert_eq!(
+            name_ranges(SYMLINK_TAG, &odd_length),
+            Err("invalid Windows reparse path offsets")
+        );
+
+        let mut out_of_bounds = payload(SYMLINK_TAG, "target", "target");
+        out_of_bounds[0..2].copy_from_slice(&(u16::MAX - 1).to_le_bytes());
+        out_of_bounds[2..4].copy_from_slice(&2_u16.to_le_bytes());
+        assert_eq!(
+            name_ranges(SYMLINK_TAG, &out_of_bounds),
+            Err("invalid Windows reparse path offsets")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_nul_and_invalid_utf16_names() {
+        let empty = payload(SYMLINK_TAG, "", "target");
+        assert_eq!(
+            read_name(&empty, 12, 0, 2),
+            Err("empty or NUL-containing Windows reparse target")
+        );
+
+        let mut nul = payload(SYMLINK_TAG, "target", "target");
+        nul[12..14].copy_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(
+            read_name(&nul, 12, 0, 2),
+            Err("empty or NUL-containing Windows reparse target")
+        );
+
+        let mut invalid_utf16 = payload(SYMLINK_TAG, "target", "target");
+        invalid_utf16[12..14].copy_from_slice(&0xd800_u16.to_le_bytes());
+        assert_eq!(
+            read_name(&invalid_utf16, 12, 0, 2),
+            Err("invalid UTF-16 in Windows reparse data")
+        );
+    }
+
+    #[test]
+    fn target_payloads_validate_names_and_normalize_unc_targets() {
+        assert_eq!(
+            payload_from_target(SYMLINK_TAG, ""),
+            Err("empty or NUL-containing Windows reparse target")
+        );
+        assert_eq!(
+            payload_from_target(SYMLINK_TAG, "bad\0target"),
+            Err("empty or NUL-containing Windows reparse target")
+        );
+        assert_eq!(
+            payload_from_target(MOUNT_POINT_TAG, "relative"),
+            Err("Windows mount-point targets must be absolute")
+        );
+        assert_eq!(
+            payload_from_target(0x1234, "target"),
+            Err("unsupported Windows reparse tag")
+        );
+        assert_eq!(
+            payload_from_target(SYMLINK_TAG, &"x".repeat(usize::from(u16::MAX) / 2 + 1)),
+            Err("Windows reparse target is too long")
+        );
+
+        let unc = payload(MOUNT_POINT_TAG, r"\??\UNC\server\share", r"\\server\share");
+        assert_eq!(
+            link_targets(MOUNT_POINT_TAG, &unc).unwrap(),
+            [r"\\server\share"]
+        );
+        let without_print_name = payload(MOUNT_POINT_TAG, r"\??\UNC\server\share", "");
+        assert_eq!(
+            link_targets(MOUNT_POINT_TAG, &without_print_name).unwrap(),
+            [r"\\server\share"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_device_io_control_buffers_and_rejects_bad_lengths() {
+        let data = payload(MOUNT_POINT_TAG, r"\??\C:\target", r"C:\target");
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&MOUNT_POINT_TAG.to_le_bytes());
+        buffer.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&data);
+        assert_eq!(
+            decode_reparse_buffer(&buffer, buffer.len()).unwrap(),
+            (MOUNT_POINT_TAG, data)
+        );
+        assert_eq!(
+            decode_reparse_buffer(&buffer, 7).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            decode_reparse_buffer(&buffer, buffer.len() + 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut truncated = buffer.clone();
+        truncated[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            decode_reparse_buffer(&truncated, buffer.len())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_symlink_reparse_data_and_rejects_regular_files() {
+        use std::os::windows::fs::symlink_file;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.txt");
+        let link = directory.path().join("link.txt");
+        let regular_file = directory.path().join("regular.txt");
+        std::fs::write(&target, b"target").unwrap();
+        std::fs::write(&regular_file, b"regular").unwrap();
+        symlink_file(&target, &link).unwrap();
+
+        let (tag, data) = read(&link).unwrap();
+        assert_eq!(tag, SYMLINK_TAG);
+        assert!(!link_targets(tag, &data).unwrap().is_empty());
+        assert!(read(&regular_file).is_err());
+        assert!(read(&directory.path().join("missing")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_junctions_and_cleans_up_failed_mount_points() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = directory.path().join("junction");
+        let data = payload_from_target(MOUNT_POINT_TAG, target.to_str().unwrap()).unwrap();
+        create_mount_point(&junction, &data).unwrap();
+        assert_eq!(read(&junction).unwrap(), (MOUNT_POINT_TAG, data.clone()));
+        std::fs::remove_dir(&junction).unwrap();
+
+        let failed = directory.path().join("failed-junction");
+        assert!(create_mount_point(&failed, &[]).is_err());
+        assert!(!failed.exists());
+
+        let oversized = directory.path().join("oversized-junction");
+        let error =
+            create_mount_point(&oversized, &vec![0; MAX_REPARSE_DATA_SIZE + 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!oversized.exists());
+
+        let missing_parent = directory.path().join("missing/junction");
+        assert!(create_mount_point(&missing_parent, &data).is_err());
+    }
 }
 
 #[cfg(windows)]
@@ -270,10 +454,21 @@ pub(crate) fn read(path: &std::path::Path) -> io::Result<(u32, Vec<u8>)> {
     if result == 0 {
         return Err(io::Error::last_os_error());
     }
+    decode_reparse_buffer(&buffer, returned as usize)
+}
+
+#[cfg(windows)]
+fn decode_reparse_buffer(buffer: &[u8], returned: usize) -> io::Result<(u32, Vec<u8>)> {
     if returned < 8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "truncated Windows reparse buffer",
+        ));
+    }
+    if returned > buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Windows reparse buffer length",
         ));
     }
     let tag = u32::from_le_bytes(buffer[..4].try_into().expect("fixed slice"));

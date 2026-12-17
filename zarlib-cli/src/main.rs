@@ -17,6 +17,7 @@ use zarlib::operations::*;
 #[cfg(test)]
 use zarlib::*;
 use zarlib::{ArchivePath, CommitValidationLimits, ContentAead, EncryptionScope, TocChange};
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 struct TerminalEchoGuard {
@@ -2188,6 +2189,51 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     println!("{line}");
                 }
             }
+            let elapsed = start.elapsed();
+            println!("Time: {}", format_duration(elapsed));
+            Ok(0)
+        }
+        Command::Export {
+            archive,
+            output,
+            to,
+            compression_level,
+            password,
+            password_stdin,
+            password_for,
+            output_password,
+            output_password_stdin,
+            overwrite,
+            no_progress,
+        } => {
+            let passwords = if password_stdin {
+                PasswordSet::new(Some(read_password_stdin()?.into_bytes()))
+            } else {
+                prompt_password_set(password, &password_for)?
+            };
+            let output_password = if output_password_stdin {
+                Some(Zeroizing::new(read_password_stdin()?))
+            } else if output_password {
+                Some(Zeroizing::new(prompt_password(
+                    "Output archive password: ",
+                )?))
+            } else {
+                None
+            };
+            let progress_callback = CliProgress::new(!no_progress);
+            export_archive_with_progress(
+                &archive,
+                &output,
+                ExportOptions {
+                    to: to.as_deref(),
+                    compression_level,
+                    password: output_password.as_ref().map(|password| password.as_str()),
+                    overwrite,
+                },
+                &passwords,
+                Some(&progress_callback as &dyn Progress),
+            )?;
+            println!("Exported {} to {}", archive, output.display());
             let elapsed = start.elapsed();
             println!("Time: {}", format_duration(elapsed));
             Ok(0)

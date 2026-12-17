@@ -103,6 +103,95 @@ fn extraction_checksum_modes_parse_and_default_to_auto() {
 }
 
 #[test]
+fn export_options_parse_output_commit_passwords_and_overwrite() {
+    let cli = Cli::try_parse_from([
+        "zarc",
+        "export",
+        "archive.zar",
+        "backup.tar.xz",
+        "--to",
+        "00000002",
+        "--compression-level",
+        "9",
+        "--password-for",
+        "00000001",
+        "--output-password",
+        "--overwrite",
+        "--no-progress",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Export {
+            ref archive,
+            ref output,
+            ref to,
+            ref password_for,
+            compression_level: 9,
+            output_password: true,
+            overwrite: true,
+            no_progress: true,
+            ..
+        } if archive == "archive.zar"
+            && output == Path::new("backup.tar.xz")
+            && to.as_deref() == Some("00000002")
+            && password_for == &["00000001"]
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "zarc",
+            "export",
+            "archive.zar",
+            "backup.zip",
+            "--password-stdin",
+            "--password",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "zarc",
+            "export",
+            "archive.zar",
+            "backup.zip",
+            "--password-stdin",
+            "--output-password-stdin",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn export_command_writes_the_selected_format() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("hello.txt");
+    let archive = directory.path().join("source.zar");
+    let output = directory.path().join("export.tar.gz");
+    let imported = directory.path().join("imported.zar");
+    std::fs::write(&input, b"export command contents").unwrap();
+    operations::create_archive(archive.to_str().unwrap(), std::slice::from_ref(&input)).unwrap();
+
+    let cli = Cli::try_parse_from([
+        "zarc",
+        "export",
+        archive.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--no-progress",
+    ])
+    .unwrap();
+    assert_eq!(execute(cli).unwrap(), 0);
+
+    operations::create_archive(imported.to_str().unwrap(), std::slice::from_ref(&output)).unwrap();
+    let original =
+        operations::extract_archive_to_memory(archive.to_str().unwrap(), None, None, None, 0)
+            .unwrap();
+    let actual =
+        operations::extract_archive_to_memory(imported.to_str().unwrap(), None, None, None, 0)
+            .unwrap();
+    assert_eq!(actual, original);
+}
+
+#[test]
 fn extraction_collision_policy_defaults_to_error() {
     let cli = Cli::try_parse_from(["zarc", "extract", "a.zar"]).unwrap();
     assert!(matches!(
@@ -1393,7 +1482,7 @@ fn version_and_subcommand_help_report_allocator() {
 fn all_subcommands_have_detailed_help_messages() {
     for cmd in [
         "add", "remove", "join", "convert", "encrypt", "decrypt", "check", "info", "list", "grep",
-        "extract",
+        "extract", "export",
     ] {
         let err = Cli::try_parse_from(["zarc", cmd, "-h"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
@@ -1806,6 +1895,7 @@ fn progress_flags_are_available_for_archive_operations() {
         ],
         &["check", "archive.zar"],
         &["extract", "archive.zar"],
+        &["export", "archive.zar", "archive.zip"],
     ];
 
     for command in commands {
@@ -1817,7 +1907,8 @@ fn progress_flags_are_available_for_archive_operations() {
             | Command::Remove { no_progress, .. }
             | Command::Join { no_progress, .. }
             | Command::Check { no_progress, .. }
-            | Command::Extract { no_progress, .. } => no_progress,
+            | Command::Extract { no_progress, .. }
+            | Command::Export { no_progress, .. } => no_progress,
             _ => unreachable!("command list contains progress-enabled operations only"),
         };
         assert!(!no_progress, "{command:?} should show progress by default");
@@ -3536,14 +3627,12 @@ fn create_archives_symlinks_and_strict_mode_fails_on_them() {
     let commit =
         ValidatedCommit::read_body(&mut archive_file, ch, CommitValidationLimits::default())
             .unwrap();
-    assert!(
-        commit
-            .logical_header
-            .unwrap()
-            .changes
-            .iter()
-            .any(|change| matches!(change, TocChange::PutSymlink { .. }))
-    );
+    assert!(commit.logical_header.unwrap().changes.iter().any(|change| {
+        matches!(
+            change,
+            TocChange::PutSymlink { .. } | TocChange::PutWindowsReparsePoint { .. }
+        )
+    }));
 
     let verbose_archive = directory.path().join("verbose.zar");
     let report = create_archive_with_password_progress_and_special_files(

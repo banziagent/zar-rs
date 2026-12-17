@@ -1,8 +1,8 @@
-use std::cell::Cell;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -28,25 +28,40 @@ const CREATE_VERB_CLSID: GUID = GUID::from_u128(0xb3c0ce8e_5f37_43c2_a0b8_3cc65c
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ServerState {
-    objects: Cell<usize>,
-    locks: Cell<usize>,
-    last_activity: Cell<Instant>,
+    objects: AtomicUsize,
+    locks: AtomicUsize,
+    last_activity: Mutex<Instant>,
 }
 
 impl ServerState {
     fn touch(&self) {
-        self.last_activity.set(Instant::now());
+        let mut last_activity = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *last_activity = Instant::now();
     }
 
     fn release(&self) {
-        self.objects.set(self.objects.get() - 1);
+        self.objects.fetch_sub(1, Ordering::SeqCst);
         self.touch();
+    }
+
+    fn is_idle_for(&self, idle_for: Duration) -> bool {
+        self.objects.load(Ordering::SeqCst) == 0
+            && self.locks.load(Ordering::SeqCst) == 0
+            && self
+                .last_activity
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .elapsed()
+                >= idle_for
     }
 }
 
 #[implement(IClassFactory)]
 struct CreateFactory {
-    state: Rc<ServerState>,
+    state: Arc<ServerState>,
 }
 
 impl IClassFactory_Impl for CreateFactory_Impl {
@@ -64,7 +79,7 @@ impl IClassFactory_Impl for CreateFactory_Impl {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
         self.state.touch();
-        self.state.objects.set(self.state.objects.get() + 1);
+        self.state.objects.fetch_add(1, Ordering::SeqCst);
         let target: IDropTarget = CreateTarget {
             state: self.state.clone(),
         }
@@ -74,12 +89,17 @@ impl IClassFactory_Impl for CreateFactory_Impl {
 
     fn LockServer(&self, lock: windows_core::BOOL) -> windows_core::Result<()> {
         if lock.as_bool() {
-            self.state.locks.set(self.state.locks.get() + 1);
+            self.state.locks.fetch_add(1, Ordering::SeqCst);
         } else {
-            let Some(locks) = self.state.locks.get().checked_sub(1) else {
+            let decremented =
+                self.state
+                    .locks
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                        current.checked_sub(1)
+                    });
+            if decremented.is_err() {
                 return Err(E_UNEXPECTED.into());
-            };
-            self.state.locks.set(locks);
+            }
         }
         self.state.touch();
         Ok(())
@@ -88,7 +108,7 @@ impl IClassFactory_Impl for CreateFactory_Impl {
 
 #[implement(IDropTarget)]
 struct CreateTarget {
-    state: Rc<ServerState>,
+    state: Arc<ServerState>,
 }
 
 impl Drop for CreateTarget {
@@ -213,10 +233,10 @@ pub fn run() -> windows_core::Result<()> {
 }
 
 fn run_initialized() -> windows_core::Result<()> {
-    let state = Rc::new(ServerState {
-        objects: Cell::new(0),
-        locks: Cell::new(0),
-        last_activity: Cell::new(Instant::now()),
+    let state = Arc::new(ServerState {
+        objects: AtomicUsize::new(0),
+        locks: AtomicUsize::new(0),
+        last_activity: Mutex::new(Instant::now()),
     });
     let factory: IClassFactory = CreateFactory {
         state: state.clone(),
@@ -245,9 +265,7 @@ fn run_initialized() -> windows_core::Result<()> {
             }
             if message.message == WM_TIMER
                 && message.wParam.0 == timer
-                && state.objects.get() == 0
-                && state.locks.get() == 0
-                && state.last_activity.get().elapsed() >= IDLE_TIMEOUT
+                && state.is_idle_for(IDLE_TIMEOUT)
             {
                 break Ok(());
             }
@@ -329,10 +347,10 @@ mod tests {
 
     #[test]
     fn drop_target_reports_copy_effect_and_rejects_null_outputs() -> windows_core::Result<()> {
-        let state = Rc::new(ServerState {
-            objects: Cell::new(0),
-            locks: Cell::new(0),
-            last_activity: Cell::new(Instant::now()),
+        let state = Arc::new(ServerState {
+            objects: AtomicUsize::new(0),
+            locks: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
         });
         let factory: IClassFactory = CreateFactory {
             state: state.clone(),
@@ -374,9 +392,10 @@ mod tests {
                 .CreateInstance::<_, IDropTarget>(Some(&inner))
                 .is_err()
         });
-        assert_eq!(state.objects.get(), 1);
+        assert_eq!(state.objects.load(Ordering::SeqCst), 1);
+        drop(inner);
         drop(target);
-        assert_eq!(state.objects.get(), 0);
+        assert_eq!(state.objects.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
@@ -397,7 +416,7 @@ mod tests {
             unsafe { CoTaskMemFree(Some(id.cast())) };
         }
         unsafe { CoTaskMemFree(Some(parent.cast())) };
-        assert_eq!(selection_paths(Ref::from(&data))?, expected);
+        assert_eq!(selection_paths(Ref::<IDataObject>::from(&data))?, expected);
         drop(data);
         drop(array);
         unsafe { CoUninitialize() };
@@ -406,28 +425,28 @@ mod tests {
 
     #[test]
     fn null_shell_selection_is_rejected() {
-        assert!(selection_paths(Ref::default()).is_err());
+        assert!(selection_paths(Ref::<IDataObject>::default()).is_err());
     }
 
     #[test]
     fn class_factory_tracks_active_drop_targets() -> windows_core::Result<()> {
-        let state = Rc::new(ServerState {
-            objects: Cell::new(0),
-            locks: Cell::new(0),
-            last_activity: Cell::new(Instant::now()),
+        let state = Arc::new(ServerState {
+            objects: AtomicUsize::new(0),
+            locks: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
         });
         let factory: IClassFactory = CreateFactory {
             state: state.clone(),
         }
         .into();
         let target: IDropTarget = unsafe { factory.CreateInstance(None::<&IUnknown>)? };
-        assert_eq!(state.objects.get(), 1);
+        assert_eq!(state.objects.load(Ordering::SeqCst), 1);
         drop(target);
-        assert_eq!(state.objects.get(), 0);
+        assert_eq!(state.objects.load(Ordering::SeqCst), 0);
         unsafe { factory.LockServer(true)? };
-        assert_eq!(state.locks.get(), 1);
+        assert_eq!(state.locks.load(Ordering::SeqCst), 1);
         unsafe { factory.LockServer(false)? };
-        assert_eq!(state.locks.get(), 0);
+        assert_eq!(state.locks.load(Ordering::SeqCst), 0);
         assert!(unsafe { factory.LockServer(false) }.is_err());
         Ok(())
     }

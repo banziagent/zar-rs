@@ -1083,4 +1083,59 @@ pub(crate) enum Command {
         #[arg(long, value_name = "PATH", action = clap::ArgAction::Append, help = "Read include/exclude fnmatch patterns from a text file; prefix excluded patterns with '-'")]
         filelist: Vec<PathBuf>,
     },
+    #[command(
+        about = "Export a ZAR archive to ZIP, 7z, TAR.GZ, or TAR.XZ",
+        long_about = "Export the archive state through the latest commit, or through --to when specified. The output format is selected from its filename suffix: .zip, .7z, .tar.gz, or .tar.xz. Symbolic links and special filesystem entries are skipped.
+
+USAGE EXAMPLES:
+  zarc export archive.zar archive.zip
+  zarc export archive.zar archive.7z --to 00000002
+  zarc export archive.zar archive.tar.gz --password
+    zarc export archive.zar archive.tar.xz --password-for 00000002
+    zarc export archive.zar encrypted.zip --compression-level 9 --output-password"
+    )]
+    Export {
+        #[arg(value_name = "ARCHIVE", help = "ZAR archive to export")]
+        archive: String,
+        #[arg(
+            value_name = "OUTPUT",
+            help = "Output file (.zip, .7z, .tar.gz, or .tar.xz)"
+        )]
+        output: PathBuf,
+        #[arg(
+            long,
+            value_name = "COMMIT_ID",
+            help = "Export archive state through this commit"
+        )]
+        to: Option<String>,
+        #[arg(
+            long,
+            value_name = "LEVEL",
+            default_value_t = 6,
+            value_parser = clap::value_parser!(u8).range(0..=9),
+            help = "Compression level from 0 (fastest) to 9 (best compression)"
+        )]
+        compression_level: u8,
+        #[arg(
+            long,
+            help = "Prompt for a default password to unlock every encrypted commit"
+        )]
+        password: bool,
+        #[arg(long, conflicts_with_all = ["password", "password_for", "output_password_stdin"], help = "Read the default password from standard input")]
+        password_stdin: bool,
+        #[arg(long = "password-for", value_name = "COMMIT_ID", action = clap::ArgAction::Append, help = "Prompt for a password for this commit; may be repeated")]
+        password_for: Vec<String>,
+        #[arg(
+            long,
+            conflicts_with = "output_password_stdin",
+            help = "Prompt for a password to protect the exported ZIP or 7z archive"
+        )]
+        output_password: bool,
+        #[arg(long = "output-password-stdin", conflicts_with_all = ["password", "password_stdin", "password_for", "output_password"], help = "Read the exported archive password from standard input")]
+        output_password_stdin: bool,
+        #[arg(long, help = "Replace the output file if it already exists")]
+        overwrite: bool,
+        #[arg(long, help = "Suppress progress bars and transfer summaries")]
+        no_progress: bool,
+    },
 }

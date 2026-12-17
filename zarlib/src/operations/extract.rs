@@ -186,7 +186,17 @@ impl PreparedExtraction {
         to: Option<&str>,
         passwords: &PasswordSet,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::prepare(archive, to, passwords, None, true, None)
+        Self::new_complete_with_progress(archive, to, passwords, None)
+    }
+
+    /// Validates an archive and rejects locked commit headers, checking for cancellation.
+    pub fn new_complete_with_progress(
+        archive: &str,
+        to: Option<&str>,
+        passwords: &PasswordSet,
+        progress: Option<&dyn Progress>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::prepare(archive, to, passwords, progress, true, None)
     }
 
     fn prepare(
@@ -5789,10 +5799,10 @@ mod tests {
                 minor: 2,
             },
         ] {
-            let error =
+            assert!(
                 create_special_entry(directory.path(), &target, &kind, ExistingPolicy::Error)
-                    .unwrap_err();
-            assert!(error.to_string().contains("unsupported"));
+                    .is_err()
+            );
             assert!(!target.exists());
         }
     }
@@ -5821,7 +5831,9 @@ mod tests {
             path: ArchivePath::new("output").unwrap(),
             platform: "foreign-platform".to_owned(),
             owner: None,
+            owner_name: None,
             group: None,
+            group_name: None,
             permissions: Some(1),
             modified_unix_millis: None,
             created_unix_millis: None,

@@ -3436,6 +3436,45 @@ fn archive_command_shortcuts_follow_toolbar_availability() {
 }
 
 #[test]
+fn ctrl_e_opens_export_only_when_available() {
+    fn shortcut(app: &mut ZargApp, modifiers: egui::Modifiers) {
+        let context = egui::Context::default();
+        context
+            .run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::E,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| app.handle_global_shortcuts(ui.ctx()),
+            )
+            .drop_without_applying_deltas();
+    }
+
+    let mut app = ZargApp::default();
+    shortcut(&mut app, egui::Modifiers::CTRL);
+    assert!(app.export_dialog.is_none());
+
+    let directory = tempfile::tempdir().unwrap();
+    let archive = directory.path().join("archive.zar");
+    let file = directory.path().join("file.txt");
+    std::fs::write(&file, b"contents").unwrap();
+    operations::create_archive(archive.to_str().unwrap(), &[file]).unwrap();
+    app.open_archive(archive, None);
+    wait_for_worker(&mut app);
+
+    shortcut(&mut app, egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
+    assert!(app.export_dialog.is_none());
+    shortcut(&mut app, egui::Modifiers::CTRL);
+    assert!(app.export_dialog.is_some());
+}
+
+#[test]
 fn ctrl_s_saves_staged_changes_and_respects_save_availability() {
     let directory = tempfile::tempdir().unwrap();
     let archive = directory.path().join("archive.zar");
@@ -6946,6 +6985,69 @@ fn empty_archives_disable_saving_and_open_without_confirmation() {
 }
 
 #[test]
+fn export_requires_an_open_idle_zar_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.txt");
+    let archive = directory.path().join("archive.zar");
+    std::fs::write(&input, b"contents").unwrap();
+    operations::create_archive(archive.to_str().unwrap(), std::slice::from_ref(&input)).unwrap();
+
+    let archive = archive.to_string_lossy().into_owned();
+    let mut app = ZargApp {
+        archive: archive.clone(),
+        read_archive: archive,
+        ..Default::default()
+    };
+    assert!(app.can_export_archive());
+
+    app.busy = true;
+    assert!(!app.can_export_archive());
+    app.busy = false;
+    app.imported_archive_dir = Some(tempfile::tempdir().unwrap());
+    assert!(!app.can_export_archive());
+}
+
+#[test]
+fn export_includes_staged_changes_after_cached_add() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original.txt");
+    let added = directory.path().join("added.txt");
+    let archive = directory.path().join("archive.zar");
+    let output = directory.path().join("export.tar.gz");
+    let imported = directory.path().join("imported.zar");
+    let extracted = directory.path().join("extracted.txt");
+    std::fs::write(&original, b"original").unwrap();
+    std::fs::write(&added, b"staged").unwrap();
+    operations::create_archive(archive.to_str().unwrap(), &[original]).unwrap();
+
+    let mut app = ZargApp::default();
+    app.open_archive(archive, None);
+    wait_for_worker(&mut app);
+    app.selected_commit = app.commit_ids.last().unwrap().clone();
+    app.show_operation(OperationKind::AddToArchive);
+    app.operation.input_paths.push(added);
+    let form = std::mem::take(&mut app.operation);
+    app.start_cached_add(form);
+    wait_for_worker(&mut app);
+    assert!(app.has_unsaved_changes);
+    assert_eq!(app.commit_ids.last(), Some(&app.selected_commit));
+
+    app.start_export(output.clone(), 6, zeroize::Zeroizing::new(String::new()));
+    wait_for_worker(&mut app);
+    assert!(app.report.is_none(), "{:?}", app.report);
+
+    operations::create_archive(imported.to_str().unwrap(), &[output]).unwrap();
+    operations::extract_single_file(
+        imported.to_str().unwrap(),
+        "added.txt",
+        &extracted,
+        &PasswordSet::default(),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(extracted).unwrap(), b"staged");
+}
+
+#[test]
 fn archive_emptiness_tracks_latest_revision_not_displayed_history() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.txt");
@@ -7163,7 +7265,10 @@ fn opening_encrypted_archive_accepts_per_commit_passwords_and_cancel() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(app.open_password_dialog.as_ref().unwrap().error.is_some());
+    assert_eq!(
+        app.open_password_dialog.as_ref().unwrap().error.as_deref(),
+        Some(WRONG_PASSWORD_MESSAGE)
+    );
     assert_eq!(app.archive, "previous.zar");
     let dialog = app.open_password_dialog.as_mut().unwrap();
     dialog.rows[1].password = "first password".to_owned();
