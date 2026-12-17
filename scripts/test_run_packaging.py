@@ -316,6 +316,86 @@ class FileManagerContextTests(unittest.TestCase):
                 self.assertIn("/Contents/Resources/zarg-context", command)
                 self.assertIn(f" - {action} ", command)
 
+    def test_macos_bundle_routes_zar_open_events_to_zarg(self):
+        with (run_packaging.ROOT / "packaging/macos/Info.plist").open("rb") as file:
+            info = plistlib.load(file)
+        self.assertEqual(info["CFBundleExecutable"], "zarg-launcher")
+        document_type = info["CFBundleDocumentTypes"][0]
+        self.assertEqual(document_type["CFBundleTypeExtensions"], ["zar"])
+        self.assertEqual(document_type["LSItemContentTypes"], ["io.github.brmmm3.zar-archive"])
+
+        launcher = (
+            run_packaging.ROOT / "packaging/macos/zarg-launcher.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("openFiles filenames: [String]", launcher)
+        self.assertIn('appendingPathComponent("Contents/MacOS/zarg")', launcher)
+
+    @unittest.skipUnless(
+        platform.system() == "Darwin" and shutil.which("swiftc"),
+        "requires macOS and swiftc",
+    )
+    def test_macos_launcher_compiles(self):
+        subprocess.run(
+            [
+                "swiftc",
+                "-typecheck",
+                "-parse-as-library",
+                "-framework",
+                "AppKit",
+                str(run_packaging.ROOT / "packaging/macos/zarg-launcher.swift"),
+            ],
+            check=True,
+        )
+
+    @unittest.skipUnless(
+        platform.system() == "Darwin"
+        and all(
+            shutil.which(tool)
+            for tool in ("swiftc", "sips", "iconutil", "codesign", "pkgbuild", "pkgutil")
+        ),
+        "requires macOS packaging tools",
+    )
+    def test_macos_pkg_installs_launcher_in_zarg_app(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binaries = root / "bin"
+            binaries.mkdir()
+            for name in ("zarg", "zarc"):
+                (binaries / name).symlink_to("/usr/bin/true")
+
+            dist = root / "dist"
+            subprocess.run(
+                ["bash", str(run_packaging.ROOT / "packaging/macos/build-packages.sh"), "pkg"],
+                env=os.environ
+                | {
+                    "BIN_DIR": str(binaries),
+                    "DIST_DIR": str(dist),
+                    "SKIP_BUILD": "1",
+                    "SOURCE_DATE_EPOCH": "1",
+                },
+                check=True,
+                capture_output=True,
+            )
+
+            expanded = root / "expanded"
+            package = next(dist.glob("*.pkg"))
+            subprocess.run(
+                ["pkgutil", "--expand-full", str(package), str(expanded)],
+                check=True,
+                capture_output=True,
+            )
+            info_path = next(expanded.rglob("Zarg.app/Contents/Info.plist"))
+            app = info_path.parents[1]
+            self.assertEqual(app.parts[-2:], ("Applications", "Zarg.app"))
+            self.assertEqual(
+                plistlib.loads(info_path.read_bytes())["CFBundleExecutable"],
+                "zarg-launcher",
+            )
+            launcher = app / "Contents/MacOS/zarg-launcher"
+            self.assertTrue(launcher.is_file())
+            self.assertTrue(os.access(launcher, os.X_OK))
+            self.assertTrue((app / "Contents/MacOS/zarg").is_file())
+
 
 class PackagingDispatchTests(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Linux" and shutil.which("bash"), "requires Linux and bash")

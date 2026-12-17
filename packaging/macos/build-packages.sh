@@ -89,6 +89,9 @@ make_app() {
     rm -rf "$APP"
     mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
     cp "$BIN_DIR/zarg" "$APP/Contents/MacOS/zarg"
+    swiftc -O -parse-as-library -framework AppKit \
+        "$ROOT/packaging/macos/zarg-launcher.swift" \
+        -o "$APP/Contents/MacOS/zarg-launcher"
     cp "$BIN_DIR/zarc" "$APP/Contents/Resources/zarc"
     install -m755 "$ROOT/packaging/context-action.sh" "$APP/Contents/Resources/zarg-context"
     cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$APP/Contents/Resources/"
@@ -102,9 +105,10 @@ make_app() {
     make_zar_icns
     if [ -n "${CODESIGN_IDENTITY:-}" ]; then
         codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
-            "$APP/Contents/Resources/zarc" "$APP"
+            "$APP/Contents/Resources/zarc" "$APP/Contents/MacOS/zarg" "$APP"
     else
-        codesign --force --sign - "$APP/Contents/Resources/zarc" "$APP"
+        codesign --force --sign - \
+            "$APP/Contents/Resources/zarc" "$APP/Contents/MacOS/zarg" "$APP"
     fi
 }
 

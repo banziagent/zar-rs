@@ -283,8 +283,10 @@ folders; its other workflows remain offered for filesystem items regardless of
 extension.
 The app registers `.zar` as an alternate
 archive viewer without changing the default handler, using the icon derived
-from `application-x-zar.png`. `zarmount` and its Finder mount action are not
-included because mounting is not supported on macOS. Packages are ad-hoc signed unless
+from `application-x-zar.png`. A small AppKit launcher handles Finder's
+document-open event and forwards the archive path to the bundled `zarg` GUI.
+`zarmount` and its Finder mount action are not included because mounting is not
+supported on macOS. Packages are ad-hoc signed unless
 `CODESIGN_IDENTITY` (Developer ID Application) and
 `INSTALLER_IDENTITY` (Developer ID Installer) are set. Notarization is not
 included.

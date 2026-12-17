@@ -9,7 +9,7 @@
     <key>CFBundleIdentifier</key>
     <string>io.github.brmmm3.Zarg</string>
     <key>CFBundleExecutable</key>
-    <string>zarg</string>
+    <string>zarg-launcher</string>
     <key>CFBundleIconFile</key>
     <string>zarg</string>
     <key>CFBundlePackageType</key>
