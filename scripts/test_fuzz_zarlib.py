@@ -52,6 +52,88 @@ class FuzzZarlibTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertIn("archive_and_frames", output.getvalue())
 
+    def test_completed_campaign_writes_markdown_report(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fuzz_dir = root / "fuzz"
+            fuzz_dir.mkdir()
+            (fuzz_dir / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+            seeds = root / "seeds"
+            seeds.mkdir()
+            (seeds / "seed-a").write_bytes(b"seed")
+            corpus = root / "corpus" / "target"
+            report = root / "docs" / "campaign.md"
+
+            with (
+                patch.object(fuzz_zarlib, "ROOT", root),
+                patch.object(fuzz_zarlib, "FUZZ_DIR", fuzz_dir),
+                patch.object(fuzz_zarlib, "SEED_CORPUS", seeds),
+                patch.object(fuzz_zarlib.shutil, "which", return_value="cargo-fuzz"),
+                patch.object(
+                    fuzz_zarlib.subprocess,
+                    "run",
+                    side_effect=[
+                        SimpleNamespace(returncode=0, stdout="nightly (default)\n"),
+                        SimpleNamespace(
+                            returncode=0,
+                            stdout="#1 INITED cov: 100 ft: 100\n#25 DONE cov: 120 ft: 140\n",
+                            stderr="campaign stderr\n",
+                        ),
+                    ],
+                ) as run,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                result = fuzz_zarlib.main(
+                    ["--corpus", str(corpus), "--report", str(report), "--runs", "25"]
+                )
+
+            self.assertEqual(result, 0)
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(run.call_args.kwargs["capture_output"])
+            self.assertEqual(run.call_args.kwargs["text"], True)
+            contents = report.read_text(encoding="utf-8")
+            self.assertIn("**Status:** PASS", contents)
+            self.assertIn("**Fuzzer executions:** 25", contents)
+            self.assertIn("**Corpus inputs:** 1 before the run; 1 after the run", contents)
+            self.assertIn("ContainerHeader::read_from", contents)
+            self.assertIn("Archive extraction with resource limits", contents)
+            self.assertIn("campaign stderr", contents)
+            self.assertIn("-runs=25", contents)
+
+    def test_failed_campaign_is_recorded_in_report(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fuzz_dir = root / "fuzz"
+            fuzz_dir.mkdir()
+            (fuzz_dir / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+            seeds = root / "seeds"
+            seeds.mkdir()
+            report = root / "report.md"
+
+            with (
+                patch.object(fuzz_zarlib, "ROOT", root),
+                patch.object(fuzz_zarlib, "FUZZ_DIR", fuzz_dir),
+                patch.object(fuzz_zarlib, "SEED_CORPUS", seeds),
+                patch.object(fuzz_zarlib.shutil, "which", return_value="cargo-fuzz"),
+                patch.object(
+                    fuzz_zarlib.subprocess,
+                    "run",
+                    side_effect=[
+                        SimpleNamespace(returncode=0, stdout="nightly (default)\n"),
+                        SimpleNamespace(returncode=77, stdout="ERROR: fuzz target crashed\n", stderr="ASAN report\n"),
+                    ],
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                result = fuzz_zarlib.main(["--report", str(report), "--runs", "3"])
+
+            self.assertEqual(result, 77)
+            contents = report.read_text(encoding="utf-8")
+            self.assertIn("**Status:** FAIL", contents)
+            self.assertIn("**Exit code:** 77", contents)
+            self.assertIn("FAIL — campaign exited with status 77", contents)
+            self.assertIn("ASAN report", contents)
+
     def test_missing_corpus_is_created_and_seeded_before_run(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -83,7 +165,12 @@ class FuzzZarlibTests(unittest.TestCase):
                 ) as run,
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                self.assertEqual(fuzz_zarlib.main(["--corpus", str(corpus), "--runs", "10"]), 0)
+                self.assertEqual(
+                    fuzz_zarlib.main(
+                        ["--corpus", str(corpus), "--report", str(root / "report.md"), "--runs", "10"]
+                    ),
+                    0,
+                )
             self.assertEqual((corpus / "seed-a").read_bytes(), b"seed")
             self.assertEqual(run.call_count, 2)
             self.assertEqual(run.call_args.kwargs["cwd"], fuzz_dir)
