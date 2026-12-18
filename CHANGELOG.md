@@ -5,6 +5,12 @@ until a version is released.
 
 ## Unreleased
 
+### Added
+
+- Export now preserves symbolic links, Windows reparse points, and Unix special
+  entries (FIFOs, sockets, and character/block devices) in ZIP, 7z, TAR.GZ, and
+  TAR.XZ archives.
+
 ## 0.22.0 - 2026-12-??
 
 ### Added

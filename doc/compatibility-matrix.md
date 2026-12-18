@@ -38,11 +38,14 @@ default.
 | TAR.GZ | `.tar.gz` | Gzip, levels 0–9 | Not supported |
 | TAR.XZ | `.tar.xz` | XZ presets, levels 0–9 | Not supported |
 
-Export includes regular files and directories. Symbolic links, Windows reparse
-points, and special entries in the ZAR archive are skipped with a progress
-warning. Output passwords are supported only for ZIP and 7-Zip. See the
-[user guide](./user-guide.md) and [`zarc` command reference](../zarlib-cli/README.md)
-for usage.
+Export includes regular files, directories, symbolic links, Windows reparse
+points, and Unix special entries. ZIP and 7-Zip record Unix special types and
+device numbers as entry metadata; TAR uses native link, FIFO, and device
+records, with a ZAR PAX extension for Windows reparse points. Export does not
+create special nodes on the host filesystem. ZIP cannot preserve distinctions
+between Windows reparse points and symbolic links. Output passwords are
+supported only for ZIP and 7-Zip. See the [user guide](./user-guide.md) and
+[`zarc` command reference](../zarlib-cli/README.md) for usage.
 
 ## Operating systems
 

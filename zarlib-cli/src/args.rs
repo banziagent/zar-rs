@@ -1085,7 +1085,7 @@ pub(crate) enum Command {
     },
     #[command(
         about = "Export a ZAR archive to ZIP, 7z, TAR.GZ, or TAR.XZ",
-        long_about = "Export the archive state through the latest commit, or through --to when specified. The output format is selected from its filename suffix: .zip, .7z, .tar.gz, or .tar.xz. Symbolic links and special filesystem entries are skipped.
+        long_about = "Export the archive state through the latest commit, or through --to when specified. The output format is selected from its filename suffix: .zip, .7z, .tar.gz, or .tar.xz. Symbolic links, Windows reparse points, and Unix special entries are preserved in the exported archive.
 
 USAGE EXAMPLES:
   zarc export archive.zar archive.zip

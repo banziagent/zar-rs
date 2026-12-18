@@ -649,6 +649,16 @@ pub fn accessed_unix_millis(metadata: &std::fs::Metadata) -> Option<i64> {
     system_time_unix_millis(metadata.accessed().ok()?)
 }
 
+#[cfg(feature = "archive-export")]
+pub(crate) fn unix_millis_to_system_time(millis: i64) -> Option<std::time::SystemTime> {
+    let duration = std::time::Duration::from_millis(millis.unsigned_abs());
+    if millis >= 0 {
+        std::time::UNIX_EPOCH.checked_add(duration)
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(duration)
+    }
+}
+
 fn system_time_unix_millis(time: std::time::SystemTime) -> Option<i64> {
     let millis = match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => i128::try_from(duration.as_millis()).ok()?,

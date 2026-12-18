@@ -7,7 +7,7 @@ use super::extract::{CollisionPolicy, ExistingPolicy, ExtractionOptions, Prepare
 use super::filters::FilterSet;
 #[cfg(not(target_os = "wasi"))]
 use super::worker_priority::{worker_pool, worker_priority};
-use crate::TocEntry;
+use crate::{DeviceKind, TocEntry};
 #[cfg(not(target_os = "wasi"))]
 use rayon::prelude::*;
 use std::fs::{self, File};
@@ -108,22 +108,133 @@ impl Default for ExportOptions<'_> {
 struct ExportEntry {
     source: PathBuf,
     archive_path: String,
+    kind: ExportEntryKind,
+    payload: Option<Vec<u8>>,
     is_directory: bool,
     size: u64,
     #[cfg(unix)]
     mode: u32,
-    read_only: bool,
+    permissions: Option<u32>,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     accessed: Option<SystemTime>,
 }
 
-/// Exports regular files and directories from a validated ZAR state.
+#[derive(Clone, Debug)]
+enum ExportEntryKind {
+    File,
+    Directory,
+    Symlink(String),
+    WindowsReparsePoint {
+        tag: u32,
+        data: Vec<u8>,
+        is_directory: bool,
+    },
+    NamedPipe,
+    UnixSocket,
+    Device {
+        kind: DeviceKind,
+        major: u32,
+        minor: u32,
+    },
+}
+
+impl ExportEntry {
+    fn is_file(&self) -> bool {
+        matches!(self.kind, ExportEntryKind::File)
+    }
+
+    fn embedded_data(kind: &ExportEntryKind) -> io::Result<Option<Vec<u8>>> {
+        match kind {
+            ExportEntryKind::Symlink(target) => Ok(Some(target.as_bytes().to_vec())),
+            ExportEntryKind::WindowsReparsePoint { tag, data, .. } => {
+                let data_length = u16::try_from(data.len())
+                    .map_err(|_| io::Error::other("Windows reparse data is too large to export"))?;
+                let mut payload = Vec::with_capacity(data.len() + 8);
+                payload.extend_from_slice(&tag.to_le_bytes());
+                payload.extend_from_slice(&data_length.to_le_bytes());
+                payload.extend_from_slice(&0_u16.to_le_bytes());
+                payload.extend_from_slice(data);
+                Ok(Some(payload))
+            }
+            ExportEntryKind::Device { major, minor, .. } => {
+                let mut payload = Vec::with_capacity(8);
+                payload.extend_from_slice(&major.to_le_bytes());
+                payload.extend_from_slice(&minor.to_le_bytes());
+                Ok(Some(payload))
+            }
+            ExportEntryKind::NamedPipe | ExportEntryKind::UnixSocket => Ok(Some(Vec::new())),
+            _ => Ok(None),
+        }
+    }
+
+    fn output_size(&self, format: ExportFormat) -> u64 {
+        if self.is_file() {
+            return self.size;
+        }
+        if matches!(format, ExportFormat::Zip | ExportFormat::SevenZip) {
+            return self.payload.as_ref().map_or(0, |data| data.len() as u64);
+        }
+        0
+    }
+
+    fn unix_type_mode(&self) -> u32 {
+        match self.kind {
+            ExportEntryKind::Directory => 0o040000,
+            ExportEntryKind::Symlink(_) => 0o120000,
+            ExportEntryKind::NamedPipe => 0o010000,
+            ExportEntryKind::UnixSocket => 0o140000,
+            ExportEntryKind::Device {
+                kind: DeviceKind::Character,
+                ..
+            } => 0o020000,
+            ExportEntryKind::Device {
+                kind: DeviceKind::Block,
+                ..
+            } => 0o060000,
+            ExportEntryKind::File | ExportEntryKind::WindowsReparsePoint { .. } => 0o100000,
+        }
+    }
+
+    fn unix_mode(&self) -> u32 {
+        let permissions = self
+            .permissions
+            .map(|mode| mode & 0o7777)
+            .unwrap_or_else(|| match self.kind {
+                ExportEntryKind::Symlink(_) => 0o777,
+                ExportEntryKind::Directory => 0o755,
+                _ => export_mode(self),
+            });
+        permissions | self.unix_type_mode()
+    }
+
+    fn windows_attributes(&self) -> u32 {
+        let mut attributes = if self.is_directory { 0x10 } else { 0x20 };
+        if let ExportEntryKind::WindowsReparsePoint { is_directory, .. } = self.kind {
+            attributes |= 0x400;
+            if is_directory {
+                attributes |= 0x10;
+            }
+        }
+        attributes
+    }
+
+    fn zip_external_attributes(&self) -> u32 {
+        (self.unix_mode() << 16) | self.windows_attributes()
+    }
+
+    fn zip_options(&self, compression_level: u8) -> zip::write::SimpleFileOptions {
+        zip_file_options(compression_level)
+            .system(zip::System::Unix)
+            .external_attributes(self.zip_external_attributes())
+    }
+}
+
+/// Exports all supported entry types from a validated ZAR state.
 ///
 /// Output format is inferred from `output` and may be ZIP, 7z, TAR.GZ, or TAR.XZ.
 /// Compression levels range from 0 (fastest) to 9 (best compression). Password
 /// encryption is available only for ZIP and 7z.
-/// Symbolic links and special filesystem entries are skipped with a progress warning.
 /// The destination is only installed after the complete external archive is written.
 pub fn export_archive_with_progress(
     archive: &str,
@@ -149,19 +260,6 @@ pub fn export_archive_with_progress(
     progress.set_message("Validating archive contents");
     let prepared =
         PreparedExtraction::new_complete_with_progress(archive, options.to, passwords, progress.0)?;
-    let skipped = prepared
-        .toc()
-        .iter()
-        .filter(|(_, entry)| !matches!(entry, TocEntry::File(_) | TocEntry::Directory))
-        .count();
-    if skipped > 0
-        && let Some(callback) = progress.0
-    {
-        callback.warning(&format!(
-            "Skipped {skipped} symbolic-link or special entries that cannot be exported as regular files."
-        ));
-    }
-
     let extraction_directory = tempfile::Builder::new()
         .prefix("zar-export-contents-")
         .tempdir()?;
@@ -184,15 +282,69 @@ pub fn export_archive_with_progress(
     )?;
     progress.check_cancelled()?;
 
-    let entries = collect_export_entries(extraction_directory.path())?;
+    let mut entries = collect_export_entries(extraction_directory.path())?;
+    for (path, entry) in prepared.toc().iter() {
+        let kind = match entry {
+            TocEntry::File(_) | TocEntry::Directory => continue,
+            TocEntry::Symlink { target } => ExportEntryKind::Symlink(target.clone()),
+            TocEntry::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => ExportEntryKind::WindowsReparsePoint {
+                tag: *tag,
+                data: data.clone(),
+                is_directory: *is_directory,
+            },
+            TocEntry::NamedPipe => ExportEntryKind::NamedPipe,
+            TocEntry::UnixSocket => ExportEntryKind::UnixSocket,
+            TocEntry::Device { kind, major, minor } => ExportEntryKind::Device {
+                kind: *kind,
+                major: *major,
+                minor: *minor,
+            },
+        };
+        let metadata = prepared.entry_metadata().get(path);
+        let permissions = metadata
+            .filter(|metadata| metadata.platform == "unix")
+            .and_then(|metadata| metadata.permissions);
+        let modified = metadata
+            .and_then(|metadata| metadata.modified_unix_millis)
+            .and_then(crate::operations::common::unix_millis_to_system_time);
+        let created = metadata
+            .and_then(|metadata| metadata.created_unix_millis)
+            .and_then(crate::operations::common::unix_millis_to_system_time);
+        let accessed = metadata
+            .and_then(|metadata| metadata.accessed_unix_millis)
+            .and_then(crate::operations::common::unix_millis_to_system_time);
+        let is_directory = matches!(
+            kind,
+            ExportEntryKind::WindowsReparsePoint {
+                is_directory: true,
+                ..
+            }
+        );
+        let payload = ExportEntry::embedded_data(&kind)?;
+        entries.push(ExportEntry {
+            source: PathBuf::new(),
+            archive_path: path.as_str().to_owned(),
+            kind,
+            payload,
+            is_directory,
+            size: 0,
+            #[cfg(unix)]
+            mode: permissions.unwrap_or(0),
+            permissions,
+            modified,
+            created,
+            accessed,
+        });
+    }
+    entries.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
     let output_size = entries.iter().try_fold(0_u64, |total, entry| {
-        if entry.is_directory {
-            Ok(total)
-        } else {
-            total
-                .checked_add(entry.size)
-                .ok_or_else(|| io::Error::other("export size exceeds supported range"))
-        }
+        total
+            .checked_add(entry.output_size(format))
+            .ok_or_else(|| io::Error::other("export size exceeds supported range"))
     })?;
     let output_parent = output
         .parent()
@@ -341,10 +493,6 @@ fn collect_export_entries(root: &Path) -> Result<Vec<ExportEntry>, Box<dyn std::
         if !metadata.is_dir && !metadata.is_file {
             continue;
         }
-        #[cfg(unix)]
-        let read_only = metadata.st_mode & 0o222 == 0;
-        #[cfg(not(unix))]
-        let read_only = metadata.st_mode & 1 != 0;
         #[cfg(windows)]
         let created = metadata.st_ctime.or(metadata.st_btime);
         #[cfg(not(windows))]
@@ -352,11 +500,17 @@ fn collect_export_entries(root: &Path) -> Result<Vec<ExportEntry>, Box<dyn std::
         entries.push(ExportEntry {
             source: root.join(&relative),
             archive_path: relative,
+            kind: if metadata.is_dir {
+                ExportEntryKind::Directory
+            } else {
+                ExportEntryKind::File
+            },
+            payload: None,
             is_directory: metadata.is_dir,
             size: metadata.st_size,
             #[cfg(unix)]
             mode: metadata.st_mode,
-            read_only,
+            permissions: Some(metadata.st_mode & 0o7777),
             modified: metadata.st_mtime,
             created,
             accessed: metadata.st_atime,
@@ -422,11 +576,17 @@ fn collect_export_entries_wasi(
         entries.push(ExportEntry {
             source: source.clone(),
             archive_path,
+            kind: if is_directory {
+                ExportEntryKind::Directory
+            } else {
+                ExportEntryKind::File
+            },
+            payload: None,
             is_directory,
             size: metadata.len(),
             #[cfg(unix)]
             mode: u32::from(metadata.permissions().readonly()),
-            read_only: metadata.permissions().readonly(),
+            permissions: None,
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             accessed: metadata.accessed().ok(),
@@ -448,8 +608,18 @@ fn write_zip(
     #[cfg(not(target_os = "wasi"))]
     {
         let workers = export_worker_count(entries);
-        let file_count = entries.iter().filter(|entry| !entry.is_directory).count();
-        if password.is_none() && workers > 1 && file_count > 1 {
+        let file_count = entries.iter().filter(|entry| entry.is_file()).count();
+        if password.is_none()
+            && workers > 1
+            && file_count > 1
+            && entries.iter().all(|entry| {
+                entry.payload.is_none()
+                    && matches!(
+                        entry.kind,
+                        ExportEntryKind::File | ExportEntryKind::Directory
+                    )
+            })
+        {
             return write_zip_parallel(
                 output,
                 entries,
@@ -482,21 +652,31 @@ fn write_zip_sequential(
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut writer = zip::ZipWriter::new(File::create(output)?);
-    let options = zip_file_options(compression_level);
     for entry in entries {
         if progress.is_some_and(Progress::is_cancelled) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
         }
-        if entry.is_directory {
+        let options = entry.zip_options(compression_level);
+        if matches!(entry.kind, ExportEntryKind::Directory) {
             writer.add_directory(&entry.archive_path, options)?;
         } else {
             let file_options = password.map_or(options, |password| {
                 options.with_aes_encryption(zip::AesMode::Aes256, password)
             });
             writer.start_file(&entry.archive_path, file_options)?;
-            let mut source = File::open(&entry.source)?;
-            let mut reader = ProgressReader::new(&mut source, progress);
-            io::copy(&mut reader, &mut writer)?;
+            if let ExportEntryKind::Symlink(target) = &entry.kind {
+                let mut cursor = Cursor::new(target.as_bytes());
+                let mut reader = ProgressReader::new(&mut cursor, progress);
+                io::copy(&mut reader, &mut writer)?;
+            } else if let Some(payload) = &entry.payload {
+                let mut cursor = Cursor::new(payload);
+                let mut reader = ProgressReader::new(&mut cursor, progress);
+                io::copy(&mut reader, &mut writer)?;
+            } else {
+                let mut source = File::open(&entry.source)?;
+                let mut reader = ProgressReader::new(&mut source, progress);
+                io::copy(&mut reader, &mut writer)?;
+            }
         }
     }
     writer.finish()?;
@@ -505,7 +685,7 @@ fn write_zip_sequential(
 
 #[cfg(not(target_os = "wasi"))]
 fn export_worker_count(entries: &[ExportEntry]) -> usize {
-    let file_count = entries.iter().filter(|entry| !entry.is_directory).count();
+    let file_count = entries.iter().filter(|entry| entry.is_file()).count();
     compression_worker_count(CREATE_BLOCK_SIZE).min(file_count.max(1))
 }
 
@@ -531,7 +711,7 @@ fn write_zip_parallel(
                 .par_iter()
                 .enumerate()
                 .map(|(index, entry)| {
-                    if entry.is_directory {
+                    if !entry.is_file() {
                         return Ok(None);
                     }
                     if progress.is_some_and(Progress::is_cancelled) {
@@ -554,7 +734,8 @@ fn write_zip_parallel(
                     io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into(),
                 );
             }
-            if entry.is_directory {
+            let options = entry.zip_options(compression_level);
+            if matches!(entry.kind, ExportEntryKind::Directory) {
                 writer.add_directory(&entry.archive_path, options)?;
             } else {
                 let spool = spool.ok_or_else(|| io::Error::other("missing ZIP entry spool"))?;
@@ -579,15 +760,22 @@ fn write_zip_entry_spool(
     progress: Option<&dyn Progress>,
 ) -> io::Result<()> {
     let mut writer = zip::ZipWriter::new(File::create(output)?);
+    let options = entry.zip_options(options.get_compression_level().unwrap_or(0) as u8);
     let options = password.map_or(options, |password| {
         options.with_aes_encryption(zip::AesMode::Aes256, password)
     });
     writer
         .start_file(&entry.archive_path, options)
         .map_err(io::Error::other)?;
-    let mut source = File::open(&entry.source)?;
-    let mut reader = ProgressReader::new(&mut source, progress);
-    io::copy(&mut reader, &mut writer)?;
+    if let Some(payload) = &entry.payload {
+        let mut cursor = Cursor::new(payload);
+        let mut reader = ProgressReader::new(&mut cursor, progress);
+        io::copy(&mut reader, &mut writer)?;
+    } else {
+        let mut source = File::open(&entry.source)?;
+        let mut reader = ProgressReader::new(&mut source, progress);
+        io::copy(&mut reader, &mut writer)?;
+    }
     writer.finish().map_err(io::Error::other)?;
     Ok(())
 }
@@ -627,8 +815,10 @@ fn write_7z(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
         }
         let archive_entry = export_7z_entry(entry);
-        if entry.is_directory {
+        if matches!(entry.kind, ExportEntryKind::Directory) {
             archive.push_archive_entry(archive_entry, Option::<File>::None)?;
+        } else if let Some(payload) = &entry.payload {
+            archive.push_archive_entry(archive_entry, Some(Cursor::new(payload)))?;
         } else {
             let mut source = File::open(&entry.source)?;
             let reader = ProgressReader::new(&mut source, progress);
@@ -680,7 +870,7 @@ fn append_tar_entries<W: Write + Send>(
     #[cfg(not(target_os = "wasi"))]
     {
         let workers = export_worker_count(entries);
-        let file_count = entries.iter().filter(|entry| !entry.is_directory).count();
+        let file_count = entries.iter().filter(|entry| entry.is_file()).count();
         if workers > 1 && file_count > 1 {
             return append_tar_entries_parallel(archive, entries, progress, workers);
         }
@@ -706,12 +896,12 @@ fn append_tar_entries_sequential<W: Write>(
         if progress.is_some_and(Progress::is_cancelled) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
         }
-        if entry.is_directory {
-            append_tar_entry(archive, entry, io::empty())?;
-        } else {
+        if entry.is_file() {
             let mut source = File::open(&entry.source)?;
             let mut reader = ProgressReader::new(&mut source, progress);
             append_tar_entry(archive, entry, &mut reader)?;
+        } else {
+            append_tar_entry(archive, entry, io::empty())?;
         }
     }
     Ok(())
@@ -729,7 +919,7 @@ fn append_tar_entries_parallel<W: Write + Send>(
         pool.scope(|scope| -> io::Result<()> {
             let mut readers = Vec::with_capacity(batch.len());
             for entry in batch {
-                if entry.is_directory {
+                if !entry.is_file() {
                     readers.push(None);
                 } else {
                     let (sender, receiver) = mpsc::sync_channel(1);
@@ -745,7 +935,7 @@ fn append_tar_entries_parallel<W: Write + Send>(
                         "operation cancelled",
                     ));
                 }
-                if entry.is_directory {
+                if !entry.is_file() {
                     append_tar_entry(archive, entry, io::empty())?;
                 } else {
                     let reader = ExportChunkReader {
@@ -823,21 +1013,76 @@ fn append_tar_entry<W: Write, R: Read>(
     let mut header = tar::Header::new_gnu();
     header.set_mode(export_mode(entry));
     header.set_mtime(export_mtime(entry));
-    if entry.is_directory {
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_size(0);
-        header.set_cksum();
-        archive.append_data(&mut header, &entry.archive_path, io::empty())
-    } else {
-        header.set_size(entry.size);
-        header.set_cksum();
-        archive.append_data(&mut header, &entry.archive_path, &mut reader)
+    match &entry.kind {
+        ExportEntryKind::Directory => {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_cksum();
+            archive.append_data(&mut header, &entry.archive_path, io::empty())
+        }
+        ExportEntryKind::Symlink(target) => {
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            archive.append_link(&mut header, &entry.archive_path, target)
+        }
+        ExportEntryKind::WindowsReparsePoint {
+            tag,
+            data,
+            is_directory,
+        } => {
+            header.set_entry_type(if *is_directory {
+                tar::EntryType::Directory
+            } else {
+                tar::EntryType::file()
+            });
+            header.set_size(0);
+            let tag = tag.to_string();
+            let data = data
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            archive.append_pax_extensions([
+                ("ZAR.reparse_tag", tag.as_bytes()),
+                ("ZAR.reparse_data", data.as_bytes()),
+            ])?;
+            header.set_cksum();
+            archive.append_data(&mut header, &entry.archive_path, io::empty())
+        }
+        ExportEntryKind::NamedPipe => {
+            header.set_entry_type(tar::EntryType::fifo());
+            header.set_size(0);
+            header.set_cksum();
+            archive.append_data(&mut header, &entry.archive_path, io::empty())
+        }
+        ExportEntryKind::UnixSocket => {
+            header.set_entry_type(tar::EntryType::file());
+            header.set_size(0);
+            archive.append_pax_extensions([("SCHILY.filetype", b"socket".as_slice())])?;
+            header.set_cksum();
+            archive.append_data(&mut header, &entry.archive_path, io::empty())
+        }
+        ExportEntryKind::Device { kind, major, minor } => {
+            header.set_entry_type(match kind {
+                DeviceKind::Character => tar::EntryType::character_special(),
+                DeviceKind::Block => tar::EntryType::block_special(),
+            });
+            header.set_size(0);
+            header.set_device_major(*major)?;
+            header.set_device_minor(*minor)?;
+            header.set_cksum();
+            archive.append_data(&mut header, &entry.archive_path, io::empty())
+        }
+        ExportEntryKind::File => {
+            header.set_size(entry.size);
+            header.set_cksum();
+            archive.append_data(&mut header, &entry.archive_path, &mut reader)
+        }
     }
 }
 
 #[cfg(unix)]
 fn export_mode(entry: &ExportEntry) -> u32 {
-    let mode = entry.mode & 0o777;
+    let mode = entry.permissions.unwrap_or(entry.mode) & 0o7777;
     if mode == 0 {
         if entry.is_directory { 0o755 } else { 0o644 }
     } else {
@@ -846,7 +1091,7 @@ fn export_mode(entry: &ExportEntry) -> u32 {
 }
 
 fn export_7z_entry(entry: &ExportEntry) -> sevenz_rust2::ArchiveEntry {
-    let mut archive_entry = if entry.is_directory {
+    let mut archive_entry = if matches!(entry.kind, ExportEntryKind::Directory) {
         sevenz_rust2::ArchiveEntry::new_directory(&entry.archive_path)
     } else {
         sevenz_rust2::ArchiveEntry::new_file(&entry.archive_path)
@@ -872,19 +1117,20 @@ fn export_7z_entry(entry: &ExportEntry) -> sevenz_rust2::ArchiveEntry {
         archive_entry.access_date = date;
         archive_entry.has_access_date = true;
     }
-    #[cfg(unix)]
     {
         const READ_ONLY_ATTRIBUTE: u32 = 0x1;
         const DIRECTORY_ATTRIBUTE: u32 = 0x10;
         const ARCHIVE_ATTRIBUTE: u32 = 0x20;
         const UNIX_MODE_ATTRIBUTE: u32 = 0x8000;
-        let mode = entry.mode;
-        let mut attributes = if entry.is_directory {
-            DIRECTORY_ATTRIBUTE
-        } else {
-            ARCHIVE_ATTRIBUTE
-        };
-        if mode & 0o222 == 0 {
+        let mode = entry.unix_mode();
+        let mut attributes = entry.windows_attributes();
+        if attributes & DIRECTORY_ATTRIBUTE == 0 {
+            attributes |= ARCHIVE_ATTRIBUTE;
+        }
+        if entry
+            .permissions
+            .is_some_and(|permissions| permissions & 0o222 == 0)
+        {
             attributes |= READ_ONLY_ATTRIBUTE;
         }
         archive_entry.has_windows_attributes = true;
@@ -896,10 +1142,10 @@ fn export_7z_entry(entry: &ExportEntry) -> sevenz_rust2::ArchiveEntry {
 
 #[cfg(not(unix))]
 fn export_mode(entry: &ExportEntry) -> u32 {
-    if entry.is_directory {
+    if let Some(mode) = entry.permissions {
+        mode & 0o7777
+    } else if entry.is_directory {
         0o755
-    } else if entry.read_only {
-        0o444
     } else {
         0o644
     }
@@ -1000,6 +1246,158 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exported_formats_preserve_links_reparse_points_and_special_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("special.zar");
+        let root = crate::ArchivePath::new("root").unwrap();
+        let archive_entry_path =
+            |name: &str| crate::ArchivePath::new(format!("root/{name}")).unwrap();
+        let reparse_data = crate::windows_reparse::payload_from_target(
+            crate::windows_reparse::SYMLINK_TAG,
+            "target",
+        )
+        .unwrap();
+        let changes = vec![
+            crate::TocChange::PutDirectory { path: root },
+            crate::TocChange::PutSymlink {
+                path: archive_entry_path("link"),
+                target: "target".into(),
+            },
+            crate::TocChange::PutWindowsReparsePoint {
+                path: archive_entry_path("reparse"),
+                tag: crate::windows_reparse::SYMLINK_TAG,
+                data: reparse_data.clone(),
+                is_directory: false,
+            },
+            crate::TocChange::PutNamedPipe {
+                path: archive_entry_path("pipe"),
+            },
+            crate::TocChange::PutUnixSocket {
+                path: archive_entry_path("socket"),
+            },
+            crate::TocChange::PutDevice {
+                path: archive_entry_path("character"),
+                kind: DeviceKind::Character,
+                major: 1,
+                minor: 2,
+            },
+            crate::TocChange::PutDevice {
+                path: archive_entry_path("block"),
+                kind: DeviceKind::Block,
+                major: 3,
+                minor: 4,
+            },
+        ];
+        let mut output = Cursor::new(Vec::new());
+        super::super::stream::create_archive_from_readers_with_entries(
+            &mut output,
+            &mut [],
+            &changes,
+            &[],
+            super::super::common::EncodingOptions::default(),
+            None,
+        )
+        .unwrap();
+        fs::write(&archive, output.into_inner()).unwrap();
+
+        let expected = [
+            (
+                "link",
+                TocEntry::Symlink {
+                    target: "target".into(),
+                },
+            ),
+            (
+                "reparse",
+                TocEntry::WindowsReparsePoint {
+                    tag: crate::windows_reparse::SYMLINK_TAG,
+                    data: reparse_data,
+                    is_directory: false,
+                },
+            ),
+            ("pipe", TocEntry::NamedPipe),
+            ("socket", TocEntry::UnixSocket),
+            (
+                "character",
+                TocEntry::Device {
+                    kind: DeviceKind::Character,
+                    major: 1,
+                    minor: 2,
+                },
+            ),
+            (
+                "block",
+                TocEntry::Device {
+                    kind: DeviceKind::Block,
+                    major: 3,
+                    minor: 4,
+                },
+            ),
+        ];
+        let mut mount_data = crate::windows_reparse::payload_from_target(
+            crate::windows_reparse::MOUNT_POINT_TAG,
+            r"C:\\target",
+        )
+        .unwrap();
+        let mount_change = crate::TocChange::PutWindowsReparsePoint {
+            path: archive_entry_path("mount"),
+            tag: crate::windows_reparse::MOUNT_POINT_TAG,
+            data: mount_data.clone(),
+            is_directory: true,
+        };
+        let mut full_changes = changes.clone();
+        full_changes.push(mount_change);
+        let mut full_archive = Cursor::new(Vec::new());
+        super::super::stream::create_archive_from_readers_with_entries(
+            &mut full_archive,
+            &mut [],
+            &full_changes,
+            &[],
+            super::super::common::EncodingOptions::default(),
+            None,
+        )
+        .unwrap();
+        let full_archive_path = directory.path().join("special-full.zar");
+        fs::write(&full_archive_path, full_archive.into_inner()).unwrap();
+        let mut expected = expected.to_vec();
+        expected.push((
+            "mount",
+            TocEntry::WindowsReparsePoint {
+                tag: crate::windows_reparse::MOUNT_POINT_TAG,
+                data: std::mem::take(&mut mount_data),
+                is_directory: true,
+            },
+        ));
+        for extension in ["zip", "7z", "tar.gz", "tar.xz"] {
+            let external = directory.path().join(format!("special.{extension}"));
+            export_archive_with_progress(
+                full_archive_path.to_str().unwrap(),
+                &external,
+                ExportOptions::default(),
+                &PasswordSet::default(),
+                None,
+            )
+            .unwrap();
+            let imported = directory.path().join(format!("roundtrip-{extension}.zar"));
+            super::super::create::create_archive(
+                imported.to_str().unwrap(),
+                std::slice::from_ref(&external),
+            )
+            .unwrap();
+            let actual =
+                super::super::list::list_archive(imported.to_str().unwrap(), None, None).unwrap();
+            for (name, entry) in &expected {
+                let imported_path = archive_entry_path(name);
+                assert_eq!(
+                    actual.get(&imported_path),
+                    Some(entry),
+                    "entry {name} did not round trip through .{extension}"
+                );
+            }
+        }
+    }
+
     #[cfg(not(target_os = "wasi"))]
     #[test]
     fn parallel_zip_writer_preserves_entry_order_and_contents() {
@@ -1010,11 +1408,13 @@ mod tests {
             ExportEntry {
                 source,
                 archive_path: format!("{name}.txt"),
+                kind: ExportEntryKind::File,
+                payload: None,
                 is_directory: false,
                 size: 0,
                 #[cfg(unix)]
                 mode: 0o644,
-                read_only: false,
+                permissions: Some(0o644),
                 modified: None,
                 created: None,
                 accessed: None,

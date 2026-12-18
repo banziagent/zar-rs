@@ -74,6 +74,7 @@ impl TarImportMetadata {
 }
 
 type PaxRecord = (String, Vec<u8>);
+type TarPaxReparsePoint = (u32, Vec<u8>, bool);
 
 #[derive(Clone, Copy)]
 pub(super) enum ImportArchiveKind {
@@ -840,6 +841,72 @@ fn imported_symlink(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum ImportedUnixSpecialKind {
+    NamedPipe,
+    UnixSocket,
+    CharacterDevice,
+    BlockDevice,
+}
+
+fn unix_special_entry_kind(mode: u32) -> Option<ImportedUnixSpecialKind> {
+    match mode & 0o170000 {
+        0o010000 => Some(ImportedUnixSpecialKind::NamedPipe),
+        0o140000 => Some(ImportedUnixSpecialKind::UnixSocket),
+        0o020000 => Some(ImportedUnixSpecialKind::CharacterDevice),
+        0o060000 => Some(ImportedUnixSpecialKind::BlockDevice),
+        _ => None,
+    }
+}
+
+fn imported_unix_special_entry(
+    path: ArchivePath,
+    kind: ImportedUnixSpecialKind,
+    payload: &[u8],
+) -> Result<TreeEntry, Box<dyn std::error::Error>> {
+    let kind = match kind {
+        ImportedUnixSpecialKind::NamedPipe if payload.is_empty() => TreeEntryKind::NamedPipe,
+        ImportedUnixSpecialKind::UnixSocket if payload.is_empty() => TreeEntryKind::UnixSocket,
+        ImportedUnixSpecialKind::CharacterDevice | ImportedUnixSpecialKind::BlockDevice
+            if payload.len() == 8 =>
+        {
+            let major = u32::from_le_bytes(payload[..4].try_into().expect("fixed slice"));
+            let minor = u32::from_le_bytes(payload[4..].try_into().expect("fixed slice"));
+            TreeEntryKind::Device {
+                kind: if matches!(kind, ImportedUnixSpecialKind::CharacterDevice) {
+                    DeviceKind::Character
+                } else {
+                    DeviceKind::Block
+                },
+                major,
+                minor,
+            }
+        }
+        _ => return Err("invalid ZIP/7z Unix special-entry payload".into()),
+    };
+    Ok(imported_tree_entry(path, kind, 0))
+}
+
+fn import_zip_special_entry(
+    path: ArchivePath,
+    kind: ImportedUnixSpecialKind,
+    reader: &mut (impl Read + ?Sized),
+    size: u64,
+) -> Result<Option<TreeEntry>, Box<dyn std::error::Error>> {
+    let payload = read_imported_link_data(reader, size)?;
+    Ok(Some(imported_unix_special_entry(path, kind, &payload)?))
+}
+
+fn imported_7z_special_entry(
+    path: ArchivePath,
+    kind: ImportedUnixSpecialKind,
+    reader: &mut (impl Read + ?Sized),
+    size: u64,
+) -> Result<TreeEntry, Box<dyn std::error::Error>> {
+    let payload = read_imported_link_data(reader, size)?;
+    imported_unix_special_entry(path, kind, &payload)
+}
+
 #[cfg(test)]
 pub(super) fn extract_zip(
     source: &Path,
@@ -1005,13 +1072,19 @@ fn extract_zip_entry(
         let special = if is_symlink {
             imported_symlink(archive_path, &payload)?
         } else {
-            imported_reparse_point(
-                archive_path,
-                &payload,
-                windows_attributes & 0x10 != 0 || entry_is_directory,
-            )?
+            let is_directory = windows_attributes & 0x10 != 0 || entry_is_directory;
+            imported_reparse_point(archive_path, &payload, is_directory)?
         };
         return Ok(Some(special));
+    }
+
+    if entry.system() == zip::System::Unix
+        && !is_symlink
+        && !is_reparse_point
+        && !entry_is_directory
+        && let Some(kind) = unix_special_entry_kind(unix_mode)
+    {
+        return import_zip_special_entry(archive_path, kind, &mut entry, entry_size);
     }
 
     let destination_path = destination.join(archive_path.as_str());
@@ -1114,6 +1187,19 @@ pub(super) fn extract_7z_with_password(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
             })?;
             special_entries.push(special);
+            return Ok(true);
+        }
+
+        if entry.has_windows_attributes
+            && !entry.is_directory()
+            && !is_symlink
+            && let Some(kind) = unix_special_entry_kind(unix_mode)
+        {
+            special_entries.push(
+                imported_7z_special_entry(archive_path, kind, reader, entry.size()).map_err(
+                    |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()),
+                )?,
+            );
             return Ok(true);
         }
 
@@ -1221,6 +1307,10 @@ pub(super) fn extract_tar<R: Read>(
             return Err("TAR entry path is empty".into());
         }
         let special_kind = tar_special_entry_kind(&entry, pax_file_type, &effective_pax)?;
+        let reparse_point = tar_pax_reparse_point(
+            &effective_pax,
+            entry_type.is_dir() || pax_file_type == Some("directory"),
+        )?;
         let is_directory = entry_type.is_dir() || pax_file_type == Some("directory");
         let is_file = entry_type.is_file()
             || entry_type.is_contiguous()
@@ -1229,7 +1319,13 @@ pub(super) fn extract_tar<R: Read>(
         let is_hard_link = entry_type.is_hard_link();
         let archive_path = tar_archive_path(&entry_name, is_directory)?;
 
-        if special_kind.is_none() && !is_directory && !is_file && !is_symlink && !is_hard_link {
+        if special_kind.is_none()
+            && reparse_point.is_none()
+            && !is_directory
+            && !is_file
+            && !is_symlink
+            && !is_hard_link
+        {
             return Err(format!("unsupported TAR entry type: {entry_name:?}").into());
         }
 
@@ -1243,6 +1339,36 @@ pub(super) fn extract_tar<R: Read>(
             &mut unsupported_pax_fields,
         )?;
         let destination_path = destination.join(archive_path.as_str());
+
+        if let Some((tag, data, is_directory)) = reparse_point {
+            if entry.size() != 0 {
+                return Err(format!(
+                    "TAR reparse point {entry_name:?} has nonzero data size {}",
+                    entry.size()
+                )
+                .into());
+            }
+            let parent = destination_path
+                .parent()
+                .ok_or("TAR reparse point has no parent directory")?;
+            ensure_cached_directory(parent, &mut created_directories)?;
+            metadata.insert(archive_path.as_str().to_owned(), entry_metadata.clone());
+            special_entries.push(TreeEntry {
+                archive_path: archive_path.as_str().to_owned(),
+                source_path: destination_path,
+                kind: TreeEntryKind::WindowsReparsePoint {
+                    tag,
+                    data,
+                    is_directory,
+                },
+                size: 0,
+                modified_unix_millis: entry_metadata.modified_unix_millis,
+                created_unix_millis: entry_metadata.created_unix_millis,
+                accessed_unix_millis: entry_metadata.accessed_unix_millis,
+                archive_metadata: Some(entry_metadata),
+            });
+            continue;
+        }
 
         if entry_type.is_symlink() || pax_file_type == Some("symlink") {
             let target = match pax_path(&effective_pax, "linkpath")? {
@@ -1468,6 +1594,8 @@ fn is_supported_pax_field(key: &str) -> bool {
             | "atime"
             | "SCHILY.mode"
             | "LIBARCHIVE.creationtime"
+            | "ZAR.reparse_tag"
+            | "ZAR.reparse_data"
     )
 }
 
@@ -1503,6 +1631,38 @@ fn tar_special_entry_kind<R: Read>(
         .or(entry.header().device_minor()?)
         .ok_or("TAR device entry has no minor number")?;
     Ok(Some(TreeEntryKind::Device { kind, major, minor }))
+}
+
+fn tar_pax_reparse_point(
+    pax: &HashMap<String, Vec<u8>>,
+    entry_is_directory: bool,
+) -> Result<Option<TarPaxReparsePoint>, Box<dyn std::error::Error>> {
+    let Some(tag) = pax_path(pax, "ZAR.reparse_tag")? else {
+        if pax.contains_key("ZAR.reparse_data") {
+            return Err("TAR reparse data is missing its tag".into());
+        }
+        return Ok(None);
+    };
+    let tag = tag
+        .parse::<u32>()
+        .map_err(|error| format!("invalid TAR reparse tag: {error}"))?;
+    let encoded = pax_path(pax, "ZAR.reparse_data")?.ok_or("TAR reparse point has no data")?;
+    if !encoded.len().is_multiple_of(2) {
+        return Err("TAR reparse data has invalid hexadecimal encoding".into());
+    }
+    let mut data = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or("TAR reparse data has invalid hexadecimal encoding")?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or("TAR reparse data has invalid hexadecimal encoding")?;
+        data.push(((high << 4) | low) as u8);
+    }
+    crate::windows_reparse::validate(tag, &data)?;
+    let is_directory = entry_is_directory || tag == crate::windows_reparse::MOUNT_POINT_TAG;
+    Ok(Some((tag, data, is_directory)))
 }
 
 fn tar_pax_device_number(
