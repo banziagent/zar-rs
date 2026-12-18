@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +18,7 @@ FUZZ_DIR = ROOT / "fuzz"
 TARGET = "archive_and_frames"
 SEED_CORPUS = ROOT / "testdata" / "fuzz" / "zarlib_archive"
 DEFAULT_CORPUS = FUZZ_DIR / "corpus" / TARGET
+DEFAULT_REPORT = ROOT / "doc" / "fuzz-zarlib-report.md"
 
 
 def positive_int(value: str) -> int:
@@ -55,6 +59,12 @@ def parser() -> argparse.ArgumentParser:
         )
     )
     result.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="input corpus directory")
+    result.add_argument(
+        "--report",
+        type=Path,
+        default=DEFAULT_REPORT,
+        help="Markdown report path (default: doc/fuzz-zarlib-report.md)",
+    )
     result.add_argument("--toolchain", default="nightly", help="Rust toolchain for cargo-fuzz (default: nightly)")
     result.add_argument("--time-seconds", type=positive_int, default=60, help="campaign duration (default: 60)")
     result.add_argument("--runs", type=positive_int, help="execution count instead of --time-seconds")
@@ -88,9 +98,78 @@ def prepare_corpus(corpus: Path, seeds: Path | None = None) -> int:
     return copied
 
 
+def corpus_file_count(corpus: Path) -> int:
+    """Count corpus inputs, excluding any nested directories used by tooling."""
+    return sum(1 for path in corpus.rglob("*") if path.is_file()) if corpus.is_dir() else 0
+
+
+def write_report(
+    report_path: Path,
+    *,
+    command: list[str],
+    target: str,
+    corpus: Path,
+    corpus_before: int,
+    corpus_after: int,
+    elapsed_seconds: float,
+    returncode: int,
+    output: str,
+) -> None:
+    """Write a Markdown summary of a completed fuzz campaign."""
+    status = "PASS" if returncode == 0 else "FAIL"
+    iterations = re.findall(r"^#(\d+)\s", output, flags=re.MULTILINE)
+    iteration_result = f"{max(map(int, iterations)):,}" if iterations else "Not reported"
+    output_lines = output.splitlines()
+    output_excerpt = "\n".join(output_lines[-30:]) if output_lines else "(no output captured)"
+    test_result = (
+        "PASS — campaign completed without a reported crash"
+        if returncode == 0
+        else f"FAIL — campaign exited with status {returncode}; see output below"
+    )
+    report = f"""# zarlib fuzz campaign report
+
+- **Run date (UTC):** {datetime.now(timezone.utc).isoformat(timespec="seconds")}
+- **Status:** {status}
+- **Target:** `{target}`
+- **Duration:** {elapsed_seconds:.2f} seconds
+- **Exit code:** {returncode}
+- **Fuzzer executions:** {iteration_result}
+- **Corpus inputs:** {corpus_before} before the run; {corpus_after} after the run
+- **Corpus directory:** `{corpus}`
+
+## Tests and results
+
+| Test | Result |
+|---|---|
+| Container header parsing (`ContainerHeader::read_from`) | {test_result} |
+| Commit header parsing (`CommitHeader::read_fixed`) | {test_result} |
+| Header frame parsing and decompression | {test_result} |
+| Block frame parsing and decompression | {test_result} |
+| Archive listing with resource limits | {test_result} |
+| Archive extraction with resource limits | {test_result} |
+
+## Command
+
+```text
+{subprocess.list2cmdline(command)}
+```
+
+## Final fuzzer output
+
+The excerpt below contains the final 30 lines of captured output.
+
+```text
+{output_excerpt}
+```
+"""
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report, encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     corpus = args.corpus if args.corpus.is_absolute() else ROOT / args.corpus
+    report_path = args.report if args.report.is_absolute() else ROOT / args.report
     if not (FUZZ_DIR / "Cargo.toml").is_file():
         print(f"cargo-fuzz project not found: {FUZZ_DIR / 'Cargo.toml'}", file=sys.stderr)
         return 2
@@ -141,13 +220,45 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if copied:
         print(f"Copied {copied} tracked seed(s) into {corpus}", flush=True)
+    corpus_before = corpus_file_count(corpus)
     environment = os.environ.copy()
     environment["RUSTUP_TOOLCHAIN"] = args.toolchain
+    started = time.monotonic()
     try:
-        return subprocess.run(command, cwd=FUZZ_DIR, env=environment, check=False).returncode
+        result = subprocess.run(
+            command,
+            cwd=FUZZ_DIR,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
     except OSError as error:
         print(f"could not start cargo-fuzz: {error}", file=sys.stderr)
         return 2
+    elapsed = time.monotonic() - started
+    output = "\n".join(
+        part for part in (getattr(result, "stdout", ""), getattr(result, "stderr", "")) if part
+    )
+    if output:
+        print(output, end="" if output.endswith("\n") else "\n", flush=True)
+    try:
+        write_report(
+            report_path,
+            command=command,
+            target=TARGET,
+            corpus=corpus,
+            corpus_before=corpus_before,
+            corpus_after=corpus_file_count(corpus),
+            elapsed_seconds=elapsed,
+            returncode=result.returncode,
+            output=output,
+        )
+    except OSError as error:
+        print(f"could not write fuzz report {report_path}: {error}", file=sys.stderr)
+        return 2
+    print(f"Wrote fuzz campaign report to {report_path}", flush=True)
+    return result.returncode
 
 
 if __name__ == "__main__":
