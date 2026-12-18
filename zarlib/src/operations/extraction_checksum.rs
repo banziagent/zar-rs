@@ -73,7 +73,7 @@ fn classify_filesystem(name: &str) -> Option<bool> {
     }
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "windows", target_os = "macos", windows))]
 fn filesystem_recheck(name: &str) -> std::io::Result<bool> {
     classify_filesystem(name)
         .ok_or_else(|| std::io::Error::other(format!("unrecognized filesystem type {name}")))
@@ -267,6 +267,7 @@ mod tests {
             assert_eq!(classify_filesystem(name), Some(false), "{name}");
         }
         assert_eq!(classify_filesystem("unrecognized"), None);
+        #[cfg(any(target_os = "windows", target_os = "macos", windows))]
         assert!(filesystem_recheck("unrecognized").is_err());
         assert!(extraction_needs_checksum_recheck(Path::new("/nonexistent-zarg-archive")).is_err());
     }

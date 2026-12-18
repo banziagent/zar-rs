@@ -13,7 +13,16 @@ until a version is released.
 - Added a simple Android example app to browse, create, and extract ZAR archives using the Kotlin binding.
 - Added ZIP and 7z import support for symlinks and supported Windows reparse points, including password-protected source archives with per-input passwords.
 - Added export from ZAR archives to ZIP, 7z, TAR.GZ, and TAR.XZ in the CLI and GUI, with selectable compression and optional password protection for ZIP and 7z.
+- Added MacOS support in zarmount (using MacFUSE).
 - Created the compatibility matrix, covering supported foreign formats, their limitations, and documented OS targets.
+
+### Changed
+
+- Improved installer for MacOS.
+
+### Fixed
+
+- Fixed zarg crashes when a dialog is opened on MacOS.
 
 ## 0.21.0 - 2026-12-12
 
