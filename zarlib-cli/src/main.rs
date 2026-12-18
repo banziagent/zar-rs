@@ -2198,6 +2198,8 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             output,
             to,
             compression_level,
+            compression_method,
+            filter,
             password,
             password_stdin,
             password_for,
@@ -2227,6 +2229,8 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                 ExportOptions {
                     to: to.as_deref(),
                     compression_level,
+                    compression_method: compression_method.map(Into::into),
+                    seven_zip_filter: filter.map(Into::into),
                     password: output_password.as_ref().map(|password| password.as_str()),
                     overwrite,
                 },

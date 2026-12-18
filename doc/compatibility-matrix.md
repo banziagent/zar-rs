@@ -27,16 +27,16 @@ per-source passwords.
 
 ## External archive export
 
-The output format is selected from the destination filename suffix. Compression
-levels range from 0 (fastest) to 9 (best compression), with level 6 as the
-default.
+The container is selected from the destination filename suffix and its
+compression method is selected independently. The default methods are Deflate
+for ZIP, LZMA2 for 7-Zip, and Gzip for TAR. Compression levels range from 0
+(fastest) to 9 (best compression), with level 6 as the default.
 
 | Output format | Suffix | Compression | Password protection |
 | --- | --- | --- | --- |
-| ZIP | `.zip` | Stored at level 0; Deflate at levels 1–9 | Optional AES-256 encryption |
-| 7-Zip | `.7z` | LZMA2, levels 0–9 | Optional password encryption |
-| TAR.GZ | `.tar.gz` | Gzip, levels 0–9 | Not supported |
-| TAR.XZ | `.tar.xz` | XZ presets, levels 0–9 | Not supported |
+| ZIP | `.zip` | Deflate, Deflate64 (files limited to 64 MiB), BZip2, Zstandard, XZ, PPMd | Optional AES-256 encryption (not with Deflate64) |
+| 7-Zip | `.7z` | Copy, LZMA, LZMA2, PPMd, BZip2, Deflate, Brotli, LZ4, Zstandard; optional filters | Optional password encryption |
+| TAR | `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.lzma`, `.tar.zst` | Copy, Gzip, BZip2, XZ, LZMA, Zstandard | Not supported |
 
 Export includes regular files, directories, symbolic links, Windows reparse
 points, and Unix special entries. ZIP and 7-Zip record Unix special types and
@@ -44,7 +44,8 @@ device numbers as entry metadata; TAR uses native link, FIFO, and device
 records, with a ZAR PAX extension for Windows reparse points. Export does not
 create special nodes on the host filesystem. ZIP cannot preserve distinctions
 between Windows reparse points and symbolic links. Output passwords are
-supported only for ZIP and 7-Zip. See the [user guide](./user-guide.md) and
+supported only for ZIP and 7-Zip. Deflate64 import and export use ZIP method 9;
+ZIP LZMA decoding (method 14) is import-only. See the [user guide](./user-guide.md) and
 [`zarc` command reference](../zarlib-cli/README.md) for usage.
 
 ## Operating systems

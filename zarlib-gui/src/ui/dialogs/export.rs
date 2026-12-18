@@ -4,6 +4,8 @@ use zeroize::Zeroizing;
 pub(in crate::ui) struct ExportDialog {
     destination: String,
     format: operations::ExportFormat,
+    compression_method: operations::ExportCompressionMethod,
+    seven_zip_filter: Option<operations::SevenZipFilter>,
     compression_level: u8,
     password: Zeroizing<String>,
     browse_receiver: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
@@ -11,13 +13,16 @@ pub(in crate::ui) struct ExportDialog {
 
 impl ExportDialog {
     pub(in crate::ui) fn new(archive: &str) -> Self {
-        let destination = Path::new(archive)
-            .with_extension(operations::ExportFormat::Zip.extension())
+        let format = operations::ExportFormat::Zip;
+        let compression_method = operations::ExportCompressionMethod::default_for(format);
+        let destination = path_with_format(Path::new(archive), format, compression_method)
             .to_string_lossy()
             .into_owned();
         Self {
             destination,
-            format: operations::ExportFormat::Zip,
+            format,
+            compression_method,
+            seven_zip_filter: None,
             compression_level: 6,
             password: Zeroizing::new(String::new()),
             browse_receiver: None,
@@ -31,6 +36,17 @@ impl ExportDialog {
             != Some(self.format)
         {
             Some("The destination suffix must match the selected archive type.")
+        } else if !self.compression_method.is_supported_for(self.format) {
+            Some("The selected compression method is not supported by this archive type.")
+        } else if !self
+            .compression_method
+            .matches_output_path(self.format, Path::new(self.destination.trim()))
+        {
+            Some("The destination suffix must match the selected compression method.")
+        } else if self.seven_zip_filter.is_some()
+            && self.format != operations::ExportFormat::SevenZip
+        {
+            Some("Preprocessing filters are available only for 7-Zip archives.")
         } else if !self.password.is_empty() && !self.format.supports_password() {
             Some("Password encryption is available only for ZIP and 7-Zip archives.")
         } else {
@@ -43,18 +59,31 @@ impl ExportDialog {
     }
 }
 
-fn path_with_format(path: &Path, format: operations::ExportFormat) -> PathBuf {
+fn path_with_format(
+    path: &Path,
+    format: operations::ExportFormat,
+    method: operations::ExportCompressionMethod,
+) -> PathBuf {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("archive");
     let lowercase = filename.to_ascii_lowercase();
-    let stem = operations::ExportFormat::ALL
+    let suffixes = [
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.lzma",
+        ".tar.zst",
+        ".tar",
+        ".zip",
+        ".7z",
+    ];
+    let stem = suffixes
         .iter()
-        .find_map(|candidate| {
-            let suffix = format!(".{}", candidate.extension());
+        .find_map(|suffix| {
             lowercase
-                .ends_with(&suffix)
+                .ends_with(suffix)
                 .then(|| &filename[..filename.len() - suffix.len()])
         })
         .or_else(|| path.file_stem().and_then(|name| name.to_str()))
@@ -62,7 +91,7 @@ fn path_with_format(path: &Path, format: operations::ExportFormat) -> PathBuf {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new(""))
-        .join(format!("{stem}.{}", format.extension()))
+        .join(format!("{stem}{}", method.output_suffix(format)))
 }
 
 impl ZargApp {
@@ -71,7 +100,7 @@ impl ZargApp {
         let can_export_archive = self.can_export_archive() && !self.busy;
         let viewport_id = egui::ViewportId::from_hash_of("export-dialog");
         let size_key = "export";
-        let size = self.dialog_size(size_key, [600.0, 300.0]);
+        let size = self.dialog_size(size_key, [600.0, 390.0]);
         let Some(dialog) = self.export_dialog.as_mut() else {
             return;
         };
@@ -171,16 +200,71 @@ impl ZargApp {
                                         }
                                     });
                             });
-                            if format_changed && !dialog.destination.trim().is_empty() {
+                            if format_changed {
+                                dialog.compression_method =
+                                    operations::ExportCompressionMethod::default_for(dialog.format);
+                                if !dialog.destination.trim().is_empty() {
+                                    dialog.destination = path_with_format(
+                                        Path::new(dialog.destination.trim()),
+                                        dialog.format,
+                                        dialog.compression_method,
+                                    )
+                                    .to_string_lossy()
+                                    .into_owned();
+                                }
+                                if dialog.format != operations::ExportFormat::SevenZip {
+                                    dialog.seven_zip_filter = None;
+                                }
+                            }
+                            if format_changed && !dialog.format.supports_password() {
+                                dialog.password.clear();
+                            }
+                            let mut compression_changed = false;
+                            Self::render_combo_row(ui, "Compression method", |ui| {
+                                egui::ComboBox::from_id_salt("export-compression-method")
+                                    .selected_text(dialog.compression_method.label())
+                                    .show_ui(ui, |ui| {
+                                        for method in operations::ExportCompressionMethod::choices(
+                                            dialog.format,
+                                        ) {
+                                            compression_changed |= ui
+                                                .selectable_value(
+                                                    &mut dialog.compression_method,
+                                                    *method,
+                                                    method.label(),
+                                                )
+                                                .changed();
+                                        }
+                                    });
+                            });
+                            if compression_changed && !dialog.destination.trim().is_empty() {
                                 dialog.destination = path_with_format(
                                     Path::new(dialog.destination.trim()),
                                     dialog.format,
+                                    dialog.compression_method,
                                 )
                                 .to_string_lossy()
                                 .into_owned();
                             }
-                            if format_changed && !dialog.format.supports_password() {
-                                dialog.password.clear();
+                            if dialog.format == operations::ExportFormat::SevenZip {
+                                let mut selected_filter = dialog.seven_zip_filter;
+                                Self::render_combo_row(ui, "7z filter", |ui| {
+                                    egui::ComboBox::from_id_salt("export-7z-filter")
+                                        .selected_text(
+                                            selected_filter.map_or("None", |filter| filter.label()),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut selected_filter, None, "None");
+                                            for filter in operations::SevenZipFilter::ALL {
+                                                ui.selectable_value(
+                                                    &mut selected_filter,
+                                                    Some(filter),
+                                                    filter.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                                dialog.seven_zip_filter = selected_filter;
                             }
                             Self::render_combo_row(ui, "Compression level", |ui| {
                                 egui::ComboBox::from_id_salt("export-compression-level")
@@ -232,6 +316,8 @@ impl ZargApp {
             self.start_export(
                 PathBuf::from(dialog.destination),
                 dialog.compression_level,
+                dialog.compression_method,
+                dialog.seven_zip_filter,
                 dialog.password,
             );
         }
@@ -246,9 +332,10 @@ impl ZargApp {
         };
         match receiver.try_recv() {
             Ok(Some(path)) => {
-                dialog.destination = path_with_format(&path, dialog.format)
-                    .to_string_lossy()
-                    .into_owned();
+                dialog.destination =
+                    path_with_format(&path, dialog.format, dialog.compression_method)
+                        .to_string_lossy()
+                        .into_owned();
                 dialog.browse_receiver = None;
             }
             Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -268,6 +355,7 @@ impl ZargApp {
             return;
         }
         let format = dialog.format;
+        let method = dialog.compression_method;
         let current = PathBuf::from(dialog.destination.trim());
         let directory = current
             .parent()
@@ -278,7 +366,10 @@ impl ZargApp {
             .and_then(|name| name.to_str())
             .map(str::to_owned);
         let label = format.label().to_owned();
-        let extension = format.extension().to_owned();
+        let extension = method
+            .output_suffix(format)
+            .trim_start_matches('.')
+            .to_owned();
         let (sender, receiver) = std::sync::mpsc::channel();
         dialog.browse_receiver = Some(receiver);
         let context = context.clone();
@@ -305,20 +396,34 @@ mod tests {
         assert_eq!(
             path_with_format(
                 Path::new("backup.tar.gz"),
-                operations::ExportFormat::SevenZip
+                operations::ExportFormat::SevenZip,
+                operations::ExportCompressionMethod::Lzma2,
             ),
             PathBuf::from("backup.7z")
         );
         assert_eq!(
-            path_with_format(Path::new("backup.zip"), operations::ExportFormat::TarXz),
+            path_with_format(
+                Path::new("backup.zip"),
+                operations::ExportFormat::Tar,
+                operations::ExportCompressionMethod::Xz,
+            ),
             PathBuf::from("backup.tar.xz")
+        );
+        assert_eq!(
+            path_with_format(
+                Path::new("backup.tar.gz"),
+                operations::ExportFormat::Tar,
+                operations::ExportCompressionMethod::Lzma,
+            ),
+            PathBuf::from("backup.tar.lzma")
         );
     }
 
     #[test]
     fn tar_export_rejects_a_password() {
         let mut dialog = ExportDialog::new("archive.zar");
-        dialog.format = operations::ExportFormat::TarGzip;
+        dialog.format = operations::ExportFormat::Tar;
+        dialog.compression_method = operations::ExportCompressionMethod::Gzip;
         dialog.destination = "archive.tar.gz".to_owned();
         dialog.password.push_str("secret");
         assert!(dialog.validation_error().unwrap().contains("only for ZIP"));

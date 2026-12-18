@@ -7,6 +7,10 @@ until a version is released.
 
 ### Added
 
+- Export now supports selecting ZIP codecs (including Deflate64), 7-Zip codecs
+  and filters, and TAR compression methods from the CLI and GUI. ZIP imports add
+  Deflate64, BZip2, Zstandard, XZ, PPMd, and LZMA decoding; TAR LZMA exports
+  can be imported via `.tar.lzma`.
 - Export now preserves symbolic links, Windows reparse points, and Unix special
   entries (FIFOs, sockets, and character/block devices) in ZIP, 7z, TAR.GZ, and
   TAR.XZ archives.

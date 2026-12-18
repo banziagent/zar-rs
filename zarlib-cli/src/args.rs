@@ -10,6 +10,74 @@ pub(crate) enum ChecksumRecheck {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ExportCompressionMethodArg {
+    Deflate,
+    Deflate64,
+    Bzip2,
+    Zstandard,
+    Xz,
+    Ppmd,
+    Lzma,
+    Lzma2,
+    Brotli,
+    Lz4,
+    Copy,
+    Gzip,
+}
+
+impl From<ExportCompressionMethodArg> for zarlib::operations::ExportCompressionMethod {
+    fn from(method: ExportCompressionMethodArg) -> Self {
+        use zarlib::operations::ExportCompressionMethod as Method;
+        match method {
+            ExportCompressionMethodArg::Deflate => Method::Deflate,
+            ExportCompressionMethodArg::Deflate64 => Method::Deflate64,
+            ExportCompressionMethodArg::Bzip2 => Method::Bzip2,
+            ExportCompressionMethodArg::Zstandard => Method::Zstandard,
+            ExportCompressionMethodArg::Xz => Method::Xz,
+            ExportCompressionMethodArg::Ppmd => Method::Ppmd,
+            ExportCompressionMethodArg::Lzma => Method::Lzma,
+            ExportCompressionMethodArg::Lzma2 => Method::Lzma2,
+            ExportCompressionMethodArg::Brotli => Method::Brotli,
+            ExportCompressionMethodArg::Lz4 => Method::Lz4,
+            ExportCompressionMethodArg::Copy => Method::Copy,
+            ExportCompressionMethodArg::Gzip => Method::Gzip,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SevenZipFilterArg {
+    BcjX86,
+    BcjPpc,
+    BcjIa64,
+    BcjArm,
+    BcjArm64,
+    BcjArmThumb,
+    BcjSparc,
+    BcjRiscV,
+    Bcj2,
+    Delta,
+}
+
+impl From<SevenZipFilterArg> for zarlib::operations::SevenZipFilter {
+    fn from(filter: SevenZipFilterArg) -> Self {
+        use zarlib::operations::SevenZipFilter as Filter;
+        match filter {
+            SevenZipFilterArg::BcjX86 => Filter::BcjX86,
+            SevenZipFilterArg::BcjPpc => Filter::BcjPpc,
+            SevenZipFilterArg::BcjIa64 => Filter::BcjIa64,
+            SevenZipFilterArg::BcjArm => Filter::BcjArm,
+            SevenZipFilterArg::BcjArm64 => Filter::BcjArm64,
+            SevenZipFilterArg::BcjArmThumb => Filter::BcjArmThumb,
+            SevenZipFilterArg::BcjSparc => Filter::BcjSparc,
+            SevenZipFilterArg::BcjRiscV => Filter::BcjRiscV,
+            SevenZipFilterArg::Bcj2 => Filter::Bcj2,
+            SevenZipFilterArg::Delta => Filter::Delta,
+        }
+    }
+}
+
 #[cfg(feature = "mimalloc")]
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (mimalloc)");
 #[cfg(not(feature = "mimalloc"))]
@@ -1084,22 +1152,22 @@ pub(crate) enum Command {
         filelist: Vec<PathBuf>,
     },
     #[command(
-        about = "Export a ZAR archive to ZIP, 7z, TAR.GZ, or TAR.XZ",
-        long_about = "Export the archive state through the latest commit, or through --to when specified. The output format is selected from its filename suffix: .zip, .7z, .tar.gz, or .tar.xz. Symbolic links, Windows reparse points, and Unix special entries are preserved in the exported archive.
+        about = "Export a ZAR archive to ZIP, 7z, or TAR",
+        long_about = "Export the archive state through the latest commit, or through --to when specified. The container is selected from its suffix: .zip, .7z, or .tar.*. Symbolic links, Windows reparse points, and Unix special entries are preserved in the exported archive.
 
 USAGE EXAMPLES:
   zarc export archive.zar archive.zip
   zarc export archive.zar archive.7z --to 00000002
-  zarc export archive.zar archive.tar.gz --password
-    zarc export archive.zar archive.tar.xz --password-for 00000002
-    zarc export archive.zar encrypted.zip --compression-level 9 --output-password"
+  zarc export archive.zar archive.tar.gz --compression-method gzip
+  zarc export archive.zar archive.7z --compression-method lzma2 --filter bcj-x86
+  zarc export archive.zar encrypted.zip --compression-level 9 --output-password"
     )]
     Export {
         #[arg(value_name = "ARCHIVE", help = "ZAR archive to export")]
         archive: String,
         #[arg(
             value_name = "OUTPUT",
-            help = "Output file (.zip, .7z, .tar.gz, or .tar.xz)"
+            help = "Output file (.zip, .7z, or .tar, optionally compressed)"
         )]
         output: PathBuf,
         #[arg(
@@ -1116,6 +1184,14 @@ USAGE EXAMPLES:
             help = "Compression level from 0 (fastest) to 9 (best compression)"
         )]
         compression_level: u8,
+        #[arg(
+            long,
+            value_enum,
+            help = "Compression method; defaults to Deflate for ZIP, LZMA2 for 7z, Gzip for TAR"
+        )]
+        compression_method: Option<ExportCompressionMethodArg>,
+        #[arg(long, value_enum, help = "Optional 7z preprocessing filter")]
+        filter: Option<SevenZipFilterArg>,
         #[arg(
             long,
             help = "Prompt for a default password to unlock every encrypted commit"

@@ -7032,7 +7032,13 @@ fn export_includes_staged_changes_after_cached_add() {
     assert!(app.has_unsaved_changes);
     assert_eq!(app.commit_ids.last(), Some(&app.selected_commit));
 
-    app.start_export(output.clone(), 6, zeroize::Zeroizing::new(String::new()));
+    app.start_export(
+        output.clone(),
+        6,
+        operations::ExportCompressionMethod::Gzip,
+        None,
+        zeroize::Zeroizing::new(String::new()),
+    );
     wait_for_worker(&mut app);
     assert!(app.report.is_none(), "{:?}", app.report);
 

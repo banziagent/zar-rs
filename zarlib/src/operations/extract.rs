@@ -1179,6 +1179,11 @@ fn extract_external_archive(
             &temporary_root,
             &progress,
         )?),
+        ImportArchiveKind::TarLzma => Some(extract_tar(
+            lzma_rust2::LzmaReader::new_mem_limit(File::open(archive)?, u32::MAX, None)?,
+            &temporary_root,
+            &progress,
+        )?),
         ImportArchiveKind::TarZstd => Some(extract_tar(
             zstd::stream::read::Decoder::new(File::open(archive)?)?,
             &temporary_root,

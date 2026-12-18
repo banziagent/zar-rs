@@ -20,6 +20,7 @@ One-letter shortcuts are shown in the table.
 | Command | Shortcut |
 |---|---|
 | `create` | `c` |
+| `export` | - |
 | `add` | `a` |
 | `remove` | `r` |
 | `rename` (`move`) | - |
@@ -34,7 +35,9 @@ One-letter shortcuts are shown in the table.
 | `references` | - |
 | `list` | `l` |
 | `grep` | - |
+| `export` | - |
 | `extract` | `e` |
+| `export` | - |
 
 For example, `zarc a backup.zar new-file.txt` is equivalent to
 `zarc add backup.zar new-file.txt`. `check` uses `k` to keep `c` available for
@@ -94,6 +97,24 @@ instead of silently falling back to another file. Help and version output
 do not require a valid configuration file.
 
 ## Common workflows
+
+### Export an archive
+
+```sh
+zarc export backup.zar backup.zip --compression-method deflate64
+zarc export backup.zar backup.7z --compression-method lzma2 --filter bcj-x86
+zarc export backup.zar backup.tar.bz2 --compression-method bzip2 --compression-level 9
+```
+
+The output suffix selects the container; `--compression-method` selects the
+codec independently. Defaults are Deflate for ZIP, LZMA2 for 7-Zip, and Gzip
+ZIP export supports Deflate, Deflate64 (files up to 64 MiB), BZip2, Zstandard, XZ, and PPMd;
+ZIP LZMA decoding is import-only. Deflate64 output does not support password
+encryption. 7-Zip supports Copy, LZMA/LZMA2, PPMd, BZip2, Deflate, Brotli,
+LZ4, and Zstandard, with optional filters listed by `zarc export --help`. TAR
+supports uncompressed Copy, Gzip, BZip2, XZ, LZMA (`.tar.lzma`), and Zstandard.
+The compression level defaults to 6; output passwords are available for ZIP
+and 7-Zip.
 
 ### Name and describe commits
 
@@ -286,6 +307,25 @@ is rejected even with `--overwrite`. The command continues after an individual
 conversion failure, reports each failure, and returns exit code 1 if any
 conversion fails or no supported archives match. `--block-size` and
 `--compression-level` use the same options as `create`.
+
+### Export an archive
+
+```sh
+zarc export backup.zar backup.zip --compression-method deflate
+zarc export backup.zar backup.7z --compression-method lzma2 --filter bcj-x86
+zarc export backup.zar backup.tar.bz2 --compression-method bzip2 --compression-level 9
+```
+
+Export writes the selected archive state (latest by default, or `--to COMMIT_ID`).
+The output suffix selects the container (`.zip`, `.7z`, or TAR suffix), while
+`--compression-method` selects its codec. Defaults are Deflate for ZIP, LZMA2
+for 7-Zip, and Gzip for TAR. ZIP supports Deflate, Deflate64, BZip2, Zstandard,
+XZ, and PPMd export; ZIP LZMA is import-only. ZIP AES encryption cannot be
+combined with Deflate64. 7-Zip supports Copy, LZMA/LZMA2, PPMd, BZip2, Deflate,
+Brotli, LZ4, and Zstandard; `--filter` selects an optional 7-Zip filter.
+TAR supports Copy, Gzip, BZip2, XZ, LZMA (`.tar.lzma`), and Zstandard.
+Compression level defaults to 6; use `--output-password` to encrypt supported
+ZIP/7-Zip output.
 
 ### Append, remove, and compact commits
 

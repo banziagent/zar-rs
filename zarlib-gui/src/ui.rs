@@ -2450,6 +2450,8 @@ impl ZargApp {
         &mut self,
         output: PathBuf,
         compression_level: u8,
+        compression_method: operations::ExportCompressionMethod,
+        seven_zip_filter: Option<operations::SevenZipFilter>,
         output_password: zeroize::Zeroizing<String>,
     ) {
         if !self.can_export_archive() {
@@ -2502,6 +2504,8 @@ impl ZargApp {
                 operations::ExportOptions {
                     to: commit.as_deref(),
                     compression_level,
+                    compression_method: Some(compression_method),
+                    seven_zip_filter,
                     password,
                     overwrite: true,
                 },

@@ -678,6 +678,12 @@ desktop entry.
   their blocks; packed files use their shared block's ratio. Encrypted block
   ratios are unavailable unless the commit can be unlocked.
 - Create and Add can optionally store modification, creation, and access times.
+- Export the selected archive revision to ZIP, 7-Zip, or TAR. Select the
+  compression method independently of the container; 7-Zip exposes the filters
+  supported by sevenz-turbo. ZIP offers Deflate, Deflate64, BZip2, Zstandard,
+  XZ, and PPMd (Deflate64 files are limited to 64 MiB), with ZIP LZMA available for import only. TAR offers uncompressed,
+  Gzip, BZip2, XZ, LZMA, and Zstandard outputs. Password protection is available
+  only for ZIP and 7-Zip (not for Deflate64).
 - Sort archive contents by name, modification, creation, or access time,
   compressed size, uncompressed size, ratio, or type. Time-based sort options
   appear only when the displayed archive revision contains that timestamp.

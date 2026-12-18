@@ -10,7 +10,15 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-archive-export = ["sevenz-rust2/compress", "sevenz-rust2/util"]
+archive-export = [
+    "sevenz-turbo/compress",
+    "sevenz-turbo/util",
+    "lzma-rust2/encoder",
+    "dep:omnizip-codecs",
+    "dep:omnizip-deflate64",
+    "dep:crc32fast",
+    "sevenz-turbo/deflate",
+]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -24,24 +32,22 @@ zeroize.workspace = true
 rayon.workspace = true
 fancy-regex = "0.21.0"
 bzip2 = "0.6.1"
-lzma-rust2 = { version = "0.26", default-features = false, features = [
-    "std",
-    "xz",
-] }
-flate2 = { version = "1.1", default-features = false, features = [
-    "rust_backend",
-] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 sysinfo = "0.40"
 libc = "0.2"
 zstd = "0.14.3"
+omnizip-codecs = { version = "0.21.126", optional = true }
+omnizip-deflate64 = { version = "0.21.126", optional = true }
+crc32fast = { version = "1.5", optional = true }
 tempfile = "3"
 tar = { version = "0.4", default-features = false }
-sevenz-rust2 = { version = "0.28", default-features = false, features = [
+sevenz-turbo = { version = "0.31.5", default-features = false, features = [
     "aes256",
+    "native-crypto",
     "bzip2",
     "ppmd",
     "brotli",
-    "deflate",
     "lz4",
     "zstd",
 ] }
@@ -49,7 +55,13 @@ rars = { version = "0.13.0", default-features = false }
 libmkiso = { version = "0.1.5", default-features = false }
 zip = { version = "9", default-features = false, features = [
     "aes-crypto",
+    "bzip2",
     "deflate",
+    "deflate64",
+    "lzma",
+    "ppmd",
+    "xz",
+    "zstd",
 ] }
 
 [dev-dependencies]
@@ -60,8 +72,17 @@ rars = { version = "0.13.0", default-features = false, features = [
     "write",
     "encryption",
 ] }
-sevenz-rust2 = { version = "0.28", default-features = false, features = [
+sevenz-turbo = { version = "0.31.5", default-features = false, features = [
+    "aes256",
+    "native-crypto",
+    "bzip2",
+    "ppmd",
+    "brotli",
+    "deflate",
+    "lz4",
+    "zstd",
     "compress",
+    "util",
 ] }
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]

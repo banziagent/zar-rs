@@ -3,7 +3,7 @@ use super::pipeline::{TreeEntry, TreeEntryKind, archive_prefix, scan_tree};
 use crate::{ArchivePath, DeviceKind, EntryMetadata};
 use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
-use sevenz_rust2::{ArchiveReader, Password};
+use sevenz_turbo::{ArchiveReader, Password};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -86,6 +86,7 @@ pub(super) enum ImportArchiveKind {
     TarBzip2,
     TarGz,
     TarXz,
+    TarLzma,
     TarZstd,
     Bzip2,
     Gzip,
@@ -204,6 +205,11 @@ pub(super) fn scan_input_paths_in_folder_with_passwords(
                     &temporary_root,
                     &progress,
                 )?),
+                ImportArchiveKind::TarLzma => Some(extract_tar(
+                    lzma_rust2::LzmaReader::new_mem_limit(File::open(&source)?, u32::MAX, None)?,
+                    &temporary_root,
+                    &progress,
+                )?),
                 ImportArchiveKind::TarZstd => Some(extract_tar(
                     zstd::stream::read::Decoder::new(File::open(&source)?)?,
                     &temporary_root,
@@ -297,6 +303,9 @@ pub(super) fn import_archive_kind(path: &Path) -> Option<ImportArchiveKind> {
     }
     if filename.ends_with(".tar.zst") || filename.ends_with(".tzst") {
         return Some(ImportArchiveKind::TarZstd);
+    }
+    if filename.ends_with(".tar.lzma") {
+        return Some(ImportArchiveKind::TarLzma);
     }
     if filename.ends_with(".gz") {
         return Some(ImportArchiveKind::Gzip);
@@ -2315,10 +2324,10 @@ mod import_tests {
         let source = directory.path().join("input.7z");
         let output = directory.path().join("output");
         std::fs::create_dir(&output).unwrap();
-        let mut writer = sevenz_rust2::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
+        let mut writer = sevenz_turbo::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
         writer
             .push_archive_entry(
-                sevenz_rust2::ArchiveEntry::new_directory("empty"),
+                sevenz_turbo::ArchiveEntry::new_directory("empty"),
                 None::<&[u8]>,
             )
             .unwrap();
@@ -2326,8 +2335,8 @@ mod import_tests {
         extract_7z(&source, &output, &ProgressReporter(None)).unwrap();
         assert!(output.join("empty").is_dir());
 
-        let mut writer = sevenz_rust2::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
-        let mut entry = sevenz_rust2::ArchiveEntry::new_file("link");
+        let mut writer = sevenz_turbo::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
+        let mut entry = sevenz_turbo::ArchiveEntry::new_file("link");
         entry.has_windows_attributes = true;
         entry.windows_attributes = 0x400;
         writer
@@ -2345,8 +2354,8 @@ mod import_tests {
         ));
         assert!(!output.join("link").exists());
 
-        let mut writer = sevenz_rust2::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
-        let mut entry = sevenz_rust2::ArchiveEntry::new_file("deleted");
+        let mut writer = sevenz_turbo::ArchiveWriter::new(File::create(&source).unwrap()).unwrap();
+        let mut entry = sevenz_turbo::ArchiveEntry::new_file("deleted");
         entry.has_stream = false;
         entry.is_anti_item = true;
         writer.push_archive_entry(entry, None::<&[u8]>).unwrap();
@@ -2434,17 +2443,17 @@ mod import_tests {
 
         let sevenz_path = directory.path().join("secret.7z");
         let mut sevenz_writer =
-            sevenz_rust2::ArchiveWriter::new(File::create(&sevenz_path).unwrap()).unwrap();
+            sevenz_turbo::ArchiveWriter::new(File::create(&sevenz_path).unwrap()).unwrap();
         sevenz_writer.set_content_methods(vec![
-            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(
+            sevenz_turbo::encoder_options::AesEncoderOptions::new(sevenz_turbo::Password::new(
                 "7z-password",
             ))
             .into(),
-            sevenz_rust2::EncoderMethod::LZMA2.into(),
+            sevenz_turbo::EncoderMethod::LZMA2.into(),
         ]);
         sevenz_writer
             .push_archive_entry(
-                sevenz_rust2::ArchiveEntry::new_file("7z-secret.txt"),
+                sevenz_turbo::ArchiveEntry::new_file("7z-secret.txt"),
                 Some(&b"7z contents"[..]),
             )
             .unwrap();
@@ -2489,6 +2498,70 @@ mod import_tests {
             .unwrap()
             .to_string()
             .contains("password")
+        );
+    }
+
+    #[test]
+    fn imports_zip_deflate64_bzip2_zstd_xz_ppmd_and_lzma_methods() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("methods.zip");
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        let methods = [
+            (zip::CompressionMethod::Bzip2, 12),
+            (zip::CompressionMethod::Zstd, 93),
+            (zip::CompressionMethod::Xz, 95),
+            (zip::CompressionMethod::Ppmd, 98),
+        ];
+        let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+        for (method, method_code) in methods {
+            let name = format!("method-{method_code}.txt");
+            writer
+                .start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(method)
+                        .compression_level(Some(6)),
+                )
+                .unwrap();
+            writer.write_all(b"ZIP import codec test data").unwrap();
+        }
+        writer.finish().unwrap();
+
+        extract_zip(&archive_path, &output, &ProgressReporter(None)).unwrap();
+        for (_, method_code) in methods {
+            let name = format!("method-{method_code}.txt");
+            assert_eq!(
+                std::fs::read(output.join(name)).unwrap(),
+                b"ZIP import codec test data"
+            );
+        }
+
+        let input = directory.path().join("deflate64-input.txt");
+        let zar = directory.path().join("deflate64-source.zar");
+        let external = directory.path().join("deflate64.zip");
+        let extracted = directory.path().join("deflate64-output");
+        std::fs::write(&input, b"ZIP method 9 import data").unwrap();
+        super::super::create::create_archive(zar.to_str().unwrap(), std::slice::from_ref(&input))
+            .unwrap();
+        super::super::export::export_archive_with_progress(
+            zar.to_str().unwrap(),
+            &external,
+            super::super::export::ExportOptions {
+                compression_method: Some(super::super::export::ExportCompressionMethod::Deflate64),
+                ..Default::default()
+            },
+            &super::super::common::PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+        std::fs::create_dir(&extracted).unwrap();
+        extract_zip(&external, &extracted, &ProgressReporter(None)).unwrap();
+        assert_eq!(
+            std::fs::read(extracted.join("deflate64-input.txt")).unwrap(),
+            b"ZIP method 9 import data"
         );
     }
 

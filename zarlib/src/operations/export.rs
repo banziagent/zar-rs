@@ -8,8 +8,17 @@ use super::filters::FilterSet;
 #[cfg(not(target_os = "wasi"))]
 use super::worker_priority::{worker_pool, worker_priority};
 use crate::{DeviceKind, TocEntry};
+#[cfg(feature = "archive-export")]
+use omnizip_codecs::Codec;
 #[cfg(not(target_os = "wasi"))]
 use rayon::prelude::*;
+#[cfg(feature = "archive-export")]
+use sevenz_turbo::encoder_options::{
+    AesEncoderOptions, BrotliOptions, Bzip2Options, DeflateOptions, Lz4Options, Lzma2Options,
+    LzmaOptions, PpmdOptions, ZstandardOptions,
+};
+#[cfg(feature = "archive-export")]
+use sevenz_turbo::{EncoderConfiguration, EncoderMethod};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +30,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Bounds each active TAR file reader to one queued and one in-flight chunk.
 const EXPORT_READ_CHUNK_SIZE: usize = 256 * 1024;
 
+#[cfg(feature = "archive-export")]
+const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
+
 /// Supported external archive formats, selected from the output filename.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExportFormat {
@@ -29,21 +41,18 @@ pub enum ExportFormat {
     Zip,
     /// 7-Zip archive (`.7z`).
     SevenZip,
-    /// Gzip-compressed TAR archive (`.tar.gz`).
-    TarGzip,
-    /// XZ-compressed TAR archive (`.tar.xz`).
-    TarXz,
+    /// TAR archive with a selected compression method.
+    Tar,
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 4] = [Self::Zip, Self::SevenZip, Self::TarGzip, Self::TarXz];
+    pub const ALL: [Self; 3] = [Self::Zip, Self::SevenZip, Self::Tar];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Zip => "ZIP",
             Self::SevenZip => "7-Zip",
-            Self::TarGzip => "TAR.GZ",
-            Self::TarXz => "TAR.XZ",
+            Self::Tar => "TAR",
         }
     }
 
@@ -51,8 +60,7 @@ impl ExportFormat {
         match self {
             Self::Zip => "zip",
             Self::SevenZip => "7z",
-            Self::TarGzip => "tar.gz",
-            Self::TarXz => "tar.xz",
+            Self::Tar => "tar.gz",
         }
     }
 
@@ -67,18 +75,243 @@ impl ExportFormat {
             .and_then(|filename| filename.to_str())
             .ok_or("export path must have a valid filename")?;
         let filename = filename.to_ascii_lowercase();
-        if filename.ends_with(".tar.gz") {
-            Ok(Self::TarGzip)
-        } else if filename.ends_with(".tar.xz") {
-            Ok(Self::TarXz)
-        } else if filename.ends_with(".zip") {
+        if filename.ends_with(".zip") {
             Ok(Self::Zip)
         } else if filename.ends_with(".7z") {
             Ok(Self::SevenZip)
+        } else if [
+            ".tar",
+            ".tar.gz",
+            ".tgz",
+            ".tar.bz2",
+            ".tbz2",
+            ".tar.xz",
+            ".txz",
+            ".tar.lzma",
+            ".tar.zst",
+            ".tzst",
+        ]
+        .iter()
+        .any(|suffix| filename.ends_with(suffix))
+        {
+            Ok(Self::Tar)
         } else {
-            Err("export filename must end in .zip, .7z, .tar.gz, or .tar.xz".into())
+            Err("export filename must end in .zip, .7z, or a supported TAR suffix".into())
         }
     }
+}
+
+/// Archive compression method, selected independently of the container.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExportCompressionMethod {
+    #[default]
+    Deflate,
+    Deflate64,
+    Bzip2,
+    Zstandard,
+    Xz,
+    Ppmd,
+    Lzma,
+    Lzma2,
+    Brotli,
+    Lz4,
+    Copy,
+    Gzip,
+}
+
+impl ExportCompressionMethod {
+    pub const fn default_for(format: ExportFormat) -> Self {
+        match format {
+            ExportFormat::Zip => Self::Deflate,
+            ExportFormat::SevenZip => Self::Lzma2,
+            ExportFormat::Tar => Self::Gzip,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Deflate => "Deflate",
+            Self::Deflate64 => "Deflate64",
+            Self::Bzip2 => "BZip2",
+            Self::Zstandard => "Zstandard",
+            Self::Xz => "XZ",
+            Self::Ppmd => "PPMd",
+            Self::Lzma => "LZMA",
+            Self::Lzma2 => "LZMA2",
+            Self::Brotli => "Brotli",
+            Self::Lz4 => "LZ4",
+            Self::Copy => "Copy",
+            Self::Gzip => "Gzip",
+        }
+    }
+
+    pub const fn choices(format: ExportFormat) -> &'static [Self] {
+        match format {
+            ExportFormat::Zip => &[
+                Self::Deflate,
+                Self::Deflate64,
+                Self::Bzip2,
+                Self::Zstandard,
+                Self::Xz,
+                Self::Ppmd,
+            ],
+            ExportFormat::SevenZip => &[
+                Self::Copy,
+                Self::Lzma,
+                Self::Lzma2,
+                Self::Ppmd,
+                Self::Bzip2,
+                Self::Deflate,
+                Self::Brotli,
+                Self::Lz4,
+                Self::Zstandard,
+            ],
+            ExportFormat::Tar => &[
+                Self::Gzip,
+                Self::Bzip2,
+                Self::Xz,
+                Self::Lzma,
+                Self::Zstandard,
+                Self::Copy,
+            ],
+        }
+    }
+
+    pub fn is_supported_for(self, format: ExportFormat) -> bool {
+        let choices = Self::choices(format);
+        let mut index = 0;
+        while index < choices.len() {
+            if choices[index] == self {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    pub const fn output_suffix(self, format: ExportFormat) -> &'static str {
+        match format {
+            ExportFormat::Zip => ".zip",
+            ExportFormat::SevenZip => ".7z",
+            ExportFormat::Tar => match self {
+                Self::Copy => ".tar",
+                Self::Bzip2 => ".tar.bz2",
+                Self::Xz => ".tar.xz",
+                Self::Lzma => ".tar.lzma",
+                Self::Zstandard => ".tar.zst",
+                _ => ".tar.gz",
+            },
+        }
+    }
+
+    pub fn matches_output_path(self, format: ExportFormat, path: &Path) -> bool {
+        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let filename = filename.to_ascii_lowercase();
+        if format != ExportFormat::Tar {
+            return filename.ends_with(&self.output_suffix(format).to_ascii_lowercase());
+        }
+        let suffixes: &[&str] = match self {
+            Self::Copy => &[".tar"],
+            Self::Gzip => &[".tar.gz", ".tgz"],
+            Self::Bzip2 => &[".tar.bz2", ".tbz2"],
+            Self::Xz => &[".tar.xz", ".txz"],
+            Self::Lzma => &[".tar.lzma"],
+            Self::Zstandard => &[".tar.zst", ".tzst"],
+            _ => return false,
+        };
+        suffixes.iter().any(|suffix| filename.ends_with(suffix))
+    }
+}
+
+/// Optional preprocessing filter for 7z compression.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SevenZipFilter {
+    BcjX86,
+    BcjPpc,
+    BcjIa64,
+    BcjArm,
+    BcjArm64,
+    BcjArmThumb,
+    BcjSparc,
+    BcjRiscV,
+    Bcj2,
+    Delta,
+}
+
+impl SevenZipFilter {
+    pub const ALL: [Self; 10] = [
+        Self::BcjX86,
+        Self::BcjPpc,
+        Self::BcjIa64,
+        Self::BcjArm,
+        Self::BcjArm64,
+        Self::BcjArmThumb,
+        Self::BcjSparc,
+        Self::BcjRiscV,
+        Self::Bcj2,
+        Self::Delta,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BcjX86 => "BCJ x86",
+            Self::BcjPpc => "BCJ PowerPC",
+            Self::BcjIa64 => "BCJ IA-64",
+            Self::BcjArm => "BCJ ARM",
+            Self::BcjArm64 => "BCJ ARM64",
+            Self::BcjArmThumb => "BCJ ARM Thumb",
+            Self::BcjSparc => "BCJ SPARC",
+            Self::BcjRiscV => "BCJ RISC-V",
+            Self::Bcj2 => "BCJ2",
+            Self::Delta => "Delta",
+        }
+    }
+
+    const fn method(self) -> EncoderMethod {
+        match self {
+            Self::BcjX86 => EncoderMethod::BCJ_X86_FILTER,
+            Self::BcjPpc => EncoderMethod::BCJ_PPC_FILTER,
+            Self::BcjIa64 => EncoderMethod::BCJ_IA64_FILTER,
+            Self::BcjArm => EncoderMethod::BCJ_ARM_FILTER,
+            Self::BcjArm64 => EncoderMethod::BCJ_ARM64_FILTER,
+            Self::BcjArmThumb => EncoderMethod::BCJ_ARM_THUMB_FILTER,
+            Self::BcjSparc => EncoderMethod::BCJ_SPARC_FILTER,
+            Self::BcjRiscV => EncoderMethod::BCJ_RISCV_FILTER,
+            Self::Bcj2 => EncoderMethod::BCJ2_FILTER,
+            Self::Delta => EncoderMethod::DELTA_FILTER,
+        }
+    }
+
+    fn configuration(self) -> EncoderConfiguration {
+        if self == Self::Delta {
+            sevenz_turbo::encoder_options::DeltaOptions::default().into()
+        } else {
+            self.method().into()
+        }
+    }
+}
+
+#[cfg(feature = "archive-export")]
+fn seven_zip_compression(
+    method: ExportCompressionMethod,
+    level: u8,
+) -> Result<EncoderConfiguration, Box<dyn std::error::Error>> {
+    let level = u32::from(level);
+    let configuration = match method {
+        ExportCompressionMethod::Lzma => LzmaOptions::from_level(level).into(),
+        ExportCompressionMethod::Lzma2 => Lzma2Options::from_level(level).into(),
+        ExportCompressionMethod::Ppmd => PpmdOptions::from_level(level).into(),
+        ExportCompressionMethod::Bzip2 => Bzip2Options::from_level(level).into(),
+        ExportCompressionMethod::Brotli => BrotliOptions::from_quality_window(level, 22).into(),
+        ExportCompressionMethod::Lz4 => Lz4Options::default().into(),
+        ExportCompressionMethod::Zstandard => ZstandardOptions::from_level(level).into(),
+        ExportCompressionMethod::Deflate => DeflateOptions::from_level(level).into(),
+        ExportCompressionMethod::Copy => EncoderMethod::COPY.into(),
+        _ => return Err(format!("{} is not a 7z compression method", method.label()).into()),
+    };
+    Ok(configuration)
 }
 
 /// Options that control the archive state and destination behavior during export.
@@ -88,6 +321,10 @@ pub struct ExportOptions<'a> {
     pub to: Option<&'a str>,
     /// Compression level from 0 (fastest) to 9 (best compression).
     pub compression_level: u8,
+    /// Optional container-specific compression method.
+    pub compression_method: Option<ExportCompressionMethod>,
+    /// Optional 7z precompression filter.
+    pub seven_zip_filter: Option<SevenZipFilter>,
     /// Optional destination password; supported by ZIP and 7-Zip only.
     pub password: Option<&'a str>,
     /// Replace an existing destination file.
@@ -99,6 +336,8 @@ impl Default for ExportOptions<'_> {
         Self {
             to: None,
             compression_level: 6,
+            compression_method: None,
+            seven_zip_filter: None,
             password: None,
             overwrite: false,
         }
@@ -178,6 +417,21 @@ impl ExportEntry {
         0
     }
 
+    #[cfg(feature = "archive-export")]
+    fn zip_data_with_progress(&self, progress: Option<&dyn Progress>) -> io::Result<Vec<u8>> {
+        if let Some(payload) = &self.payload {
+            return Ok(payload.clone());
+        }
+        if let ExportEntryKind::Symlink(target) = &self.kind {
+            return Ok(target.as_bytes().to_vec());
+        }
+        let mut source = File::open(&self.source)?;
+        let mut reader = ProgressReader::new(&mut source, progress);
+        let mut data = Vec::with_capacity(self.size.min(usize::MAX as u64) as usize);
+        reader.read_to_end(&mut data)?;
+        Ok(data)
+    }
+
     fn unix_type_mode(&self) -> u32 {
         match self.kind {
             ExportEntryKind::Directory => 0o040000,
@@ -223,8 +477,12 @@ impl ExportEntry {
         (self.unix_mode() << 16) | self.windows_attributes()
     }
 
-    fn zip_options(&self, compression_level: u8) -> zip::write::SimpleFileOptions {
-        zip_file_options(compression_level)
+    fn zip_options(
+        &self,
+        compression_level: u8,
+        method: ExportCompressionMethod,
+    ) -> zip::write::SimpleFileOptions {
+        zip_file_options(compression_level, method)
             .system(zip::System::Unix)
             .external_attributes(self.zip_external_attributes())
     }
@@ -232,7 +490,7 @@ impl ExportEntry {
 
 /// Exports all supported entry types from a validated ZAR state.
 ///
-/// Output format is inferred from `output` and may be ZIP, 7z, TAR.GZ, or TAR.XZ.
+/// Output container is inferred from `output`; compression method is optional.
 /// Compression levels range from 0 (fastest) to 9 (best compression). Password
 /// encryption is available only for ZIP and 7z.
 /// The destination is only installed after the complete external archive is written.
@@ -244,14 +502,39 @@ pub fn export_archive_with_progress(
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let format = ExportFormat::from_path(output)?;
+    let compression_method = options
+        .compression_method
+        .unwrap_or_else(|| ExportCompressionMethod::default_for(format));
     if options.compression_level > 9 {
         return Err("export compression level must be between 0 and 9".into());
+    }
+    if !compression_method.is_supported_for(format) {
+        return Err(format!(
+            "{} compression is not supported for {} export",
+            compression_method.label(),
+            format.label()
+        )
+        .into());
+    }
+    if !compression_method.matches_output_path(format, output) {
+        return Err(format!(
+            "{} output must use the {} suffix",
+            compression_method.label(),
+            compression_method.output_suffix(format)
+        )
+        .into());
+    }
+    if options.seven_zip_filter.is_some() && format != ExportFormat::SevenZip {
+        return Err("7z filter is only valid for 7z export".into());
     }
     if options.password.is_some_and(str::is_empty) {
         return Err("export password must not be empty".into());
     }
     if options.password.is_some() && !format.supports_password() {
         return Err("password encryption is supported only for ZIP and 7-Zip exports".into());
+    }
+    if options.password.is_some() && compression_method == ExportCompressionMethod::Deflate64 {
+        return Err("Deflate64 ZIP export does not support password encryption".into());
     }
     validate_export_paths(archive, output, options.overwrite)?;
     let progress = super::common::ProgressReporter::new(progress);
@@ -359,8 +642,7 @@ pub fn export_archive_with_progress(
         match format {
             ExportFormat::Zip => "Writing ZIP archive",
             ExportFormat::SevenZip => "Writing 7-Zip archive",
-            ExportFormat::TarGzip => "Writing TAR.GZ archive",
-            ExportFormat::TarXz => "Writing TAR.XZ archive",
+            ExportFormat::Tar => "Writing TAR archive",
         },
         if format == ExportFormat::SevenZip {
             0
@@ -373,6 +655,7 @@ pub fn export_archive_with_progress(
             &temporary_output,
             &entries,
             options.compression_level,
+            compression_method,
             options.password,
             progress.0,
         )?,
@@ -380,18 +663,15 @@ pub fn export_archive_with_progress(
             &temporary_output,
             &entries,
             options.compression_level,
+            compression_method,
+            options.seven_zip_filter,
             options.password,
             progress.0,
         )?,
-        ExportFormat::TarGzip => write_tar_gzip(
+        ExportFormat::Tar => write_tar(
             &temporary_output,
             &entries,
-            options.compression_level,
-            progress.0,
-        )?,
-        ExportFormat::TarXz => write_tar_xz(
-            &temporary_output,
-            &entries,
+            compression_method,
             options.compression_level,
             progress.0,
         )?,
@@ -602,14 +882,22 @@ fn write_zip(
     output: &Path,
     entries: &[ExportEntry],
     compression_level: u8,
+    method: ExportCompressionMethod,
     password: Option<&str>,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if method == ExportCompressionMethod::Deflate64 {
+        if password.is_some() {
+            return Err("Deflate64 ZIP export does not support encryption".into());
+        }
+        return write_zip_deflate64(output, entries, compression_level, progress);
+    }
     #[cfg(not(target_os = "wasi"))]
     {
         let workers = export_worker_count(entries);
         let file_count = entries.iter().filter(|entry| entry.is_file()).count();
         if password.is_none()
+            && method == ExportCompressionMethod::Deflate
             && workers > 1
             && file_count > 1
             && entries.iter().all(|entry| {
@@ -624,30 +912,223 @@ fn write_zip(
                 output,
                 entries,
                 compression_level,
+                method,
                 password,
                 progress,
                 workers,
             );
         }
     }
-    write_zip_sequential(output, entries, compression_level, password, progress)
+    write_zip_sequential(
+        output,
+        entries,
+        compression_level,
+        method,
+        password,
+        progress,
+    )
 }
 
-fn zip_file_options(compression_level: u8) -> zip::write::SimpleFileOptions {
-    let method = if compression_level == 0 {
-        zip::CompressionMethod::Stored
+fn zip_file_options(
+    compression_level: u8,
+    method: ExportCompressionMethod,
+) -> zip::write::SimpleFileOptions {
+    let method = match method {
+        ExportCompressionMethod::Deflate if compression_level == 0 => {
+            zip::CompressionMethod::Stored
+        }
+        ExportCompressionMethod::Deflate => zip::CompressionMethod::Deflated,
+        ExportCompressionMethod::Deflate64 => zip::CompressionMethod::Deflate64,
+        ExportCompressionMethod::Bzip2 => zip::CompressionMethod::Bzip2,
+        ExportCompressionMethod::Zstandard => zip::CompressionMethod::Zstd,
+        ExportCompressionMethod::Xz => zip::CompressionMethod::Xz,
+        ExportCompressionMethod::Ppmd => zip::CompressionMethod::Ppmd,
+        _ => zip::CompressionMethod::Stored,
+    };
+    let level = if matches!(
+        method,
+        zip::CompressionMethod::Bzip2 | zip::CompressionMethod::Ppmd
+    ) {
+        compression_level.max(1)
     } else {
-        zip::CompressionMethod::Deflated
+        compression_level
     };
     zip::write::SimpleFileOptions::default()
         .compression_method(method)
-        .compression_level((compression_level > 0).then_some(i64::from(compression_level)))
+        .compression_level(
+            (level > 0 && method != zip::CompressionMethod::Stored).then_some(i64::from(level)),
+        )
+}
+
+fn write_zip_deflate64(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut writer = File::create(output)?;
+    let mut central_directory = Vec::new();
+    for entry in entries {
+        if progress.is_some_and(Progress::is_cancelled) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
+        }
+        if matches!(entry.kind, ExportEntryKind::Directory) {
+            let directory_name = format!("{}/", entry.archive_path.trim_end_matches('/'));
+            let name = directory_name.as_bytes();
+            let method = 0_u16;
+            let offset = writer.stream_position()?;
+            let local = local_file_header(name, method, 0, 0, 0)?;
+            writer.write_all(&local)?;
+            let central = central_file_header(
+                name,
+                method,
+                0,
+                0,
+                0,
+                offset,
+                entry.zip_external_attributes(),
+            )?;
+            central_directory.extend_from_slice(&central);
+            continue;
+        }
+        if entry.is_file() && entry.size > MAX_DEFLATE64_ENTRY_SIZE {
+            return Err(format!(
+                "Deflate64 export currently limits each file to {} MiB",
+                MAX_DEFLATE64_ENTRY_SIZE / (1024 * 1024)
+            )
+            .into());
+        }
+        let input = entry.zip_data_with_progress(progress)?;
+        let compressed = omnizip_deflate64::Deflate64Codec
+            .compress(
+                &input,
+                omnizip_codecs::CompressionLevel::new(compression_level),
+            )
+            .map_err(io::Error::other)?;
+        let name = entry.archive_path.as_bytes();
+        let offset = writer.stream_position()?;
+        let method = 9_u16;
+        let crc = crc32fast::hash(&input);
+        let compressed_len = u32::try_from(compressed.len())
+            .map_err(|_| io::Error::other("Deflate64 ZIP entry is too large"))?;
+        let input_len = u32::try_from(input.len())
+            .map_err(|_| io::Error::other("Deflate64 ZIP entry is too large"))?;
+        let local = local_file_header(name, method, crc, compressed_len, input_len)?;
+        writer.write_all(&local)?;
+        writer.write_all(&compressed)?;
+        let central = central_file_header(
+            name,
+            method,
+            crc,
+            compressed_len,
+            input_len,
+            offset,
+            entry.zip_external_attributes(),
+        )?;
+        central_directory.extend_from_slice(&central);
+    }
+    let central_offset = u32::try_from(writer.stream_position()?)
+        .map_err(|_| io::Error::other("Deflate64 ZIP archive exceeds 4 GiB"))?;
+    let central_size = u32::try_from(central_directory.len())
+        .map_err(|_| io::Error::other("Deflate64 ZIP archive exceeds 4 GiB"))?;
+    writer.write_all(&central_directory)?;
+    let entries_count = u16::try_from(entries.len())
+        .map_err(|_| io::Error::other("Deflate64 ZIP archive has too many entries"))?;
+    writer.write_all(&0x06054b50_u32.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?;
+    writer.write_all(&entries_count.to_le_bytes())?;
+    writer.write_all(&entries_count.to_le_bytes())?;
+    writer.write_all(&central_size.to_le_bytes())?;
+    writer.write_all(&central_offset.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?;
+    writer.sync_all()?;
+    Ok(())
+}
+
+fn local_file_header(
+    name: &[u8],
+    method: u16,
+    crc: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+) -> io::Result<Vec<u8>> {
+    let name_len = u16::try_from(name.len())
+        .map_err(|_| io::Error::other("Deflate64 ZIP filename is too long"))?;
+    let mut bytes = Vec::with_capacity(30 + name.len());
+    bytes.extend_from_slice(&0x04034b50_u32.to_le_bytes());
+    bytes.extend_from_slice(
+        &(if method == 9 {
+            21_u16
+        } else if method == 14 {
+            63_u16
+        } else {
+            20_u16
+        })
+        .to_le_bytes(),
+    );
+    bytes.extend_from_slice(&0x0800_u16.to_le_bytes());
+    bytes.extend_from_slice(&method.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes.extend_from_slice(&compressed_size.to_le_bytes());
+    bytes.extend_from_slice(&uncompressed_size.to_le_bytes());
+    bytes.extend_from_slice(&name_len.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(name);
+    Ok(bytes)
+}
+
+fn central_file_header(
+    name: &[u8],
+    method: u16,
+    crc: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    local_offset: u64,
+    external_attributes: u32,
+) -> io::Result<Vec<u8>> {
+    let name_len = u16::try_from(name.len())
+        .map_err(|_| io::Error::other("Deflate64 ZIP filename is too long"))?;
+    let local_offset = u32::try_from(local_offset)
+        .map_err(|_| io::Error::other("Deflate64 ZIP archive exceeds 4 GiB"))?;
+    let mut bytes = Vec::with_capacity(46 + name.len());
+    bytes.extend_from_slice(&0x02014b50_u32.to_le_bytes());
+    bytes.extend_from_slice(&0x031e_u16.to_le_bytes());
+    bytes.extend_from_slice(
+        &(if method == 9 {
+            21_u16
+        } else if method == 14 {
+            63_u16
+        } else {
+            20_u16
+        })
+        .to_le_bytes(),
+    );
+    bytes.extend_from_slice(&0x0800_u16.to_le_bytes());
+    bytes.extend_from_slice(&method.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes.extend_from_slice(&compressed_size.to_le_bytes());
+    bytes.extend_from_slice(&uncompressed_size.to_le_bytes());
+    bytes.extend_from_slice(&name_len.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&external_attributes.to_le_bytes());
+    bytes.extend_from_slice(&local_offset.to_le_bytes());
+    bytes.extend_from_slice(name);
+    Ok(bytes)
 }
 
 fn write_zip_sequential(
     output: &Path,
     entries: &[ExportEntry],
     compression_level: u8,
+    method: ExportCompressionMethod,
     password: Option<&str>,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -656,7 +1137,7 @@ fn write_zip_sequential(
         if progress.is_some_and(Progress::is_cancelled) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
         }
-        let options = entry.zip_options(compression_level);
+        let options = entry.zip_options(compression_level, method);
         if matches!(entry.kind, ExportEntryKind::Directory) {
             writer.add_directory(&entry.archive_path, options)?;
         } else {
@@ -694,6 +1175,7 @@ fn write_zip_parallel(
     output: &Path,
     entries: &[ExportEntry],
     compression_level: u8,
+    method: ExportCompressionMethod,
     password: Option<&str>,
     progress: Option<&dyn Progress>,
     workers: usize,
@@ -702,7 +1184,7 @@ fn write_zip_parallel(
     let spool_directory = tempfile::Builder::new()
         .prefix("zar-export-zip-entries-")
         .tempdir()?;
-    let options = zip_file_options(compression_level);
+    let options = zip_file_options(compression_level, method);
     let mut writer = zip::ZipWriter::new(File::create(output)?);
     for (batch_index, batch) in entries.chunks(workers).enumerate() {
         let first_entry = batch_index * workers;
@@ -723,7 +1205,7 @@ fn write_zip_parallel(
                     let spool = spool_directory
                         .path()
                         .join(format!("{}.zip", first_entry + index));
-                    write_zip_entry_spool(&spool, entry, options, password, progress)?;
+                    write_zip_entry_spool(&spool, entry, options, method, password, progress)?;
                     Ok(Some(spool))
                 })
                 .collect::<Result<Vec<_>, io::Error>>()
@@ -734,7 +1216,7 @@ fn write_zip_parallel(
                     io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into(),
                 );
             }
-            let options = entry.zip_options(compression_level);
+            let options = entry.zip_options(compression_level, method);
             if matches!(entry.kind, ExportEntryKind::Directory) {
                 writer.add_directory(&entry.archive_path, options)?;
             } else {
@@ -756,11 +1238,12 @@ fn write_zip_entry_spool(
     output: &Path,
     entry: &ExportEntry,
     options: zip::write::SimpleFileOptions,
+    method: ExportCompressionMethod,
     password: Option<&str>,
     progress: Option<&dyn Progress>,
 ) -> io::Result<()> {
     let mut writer = zip::ZipWriter::new(File::create(output)?);
-    let options = entry.zip_options(options.get_compression_level().unwrap_or(0) as u8);
+    let options = entry.zip_options(options.get_compression_level().unwrap_or(0) as u8, method);
     let options = password.map_or(options, |password| {
         options.with_aes_encryption(zip::AesMode::Aes256, password)
     });
@@ -784,6 +1267,8 @@ fn write_7z(
     output: &Path,
     entries: &[ExportEntry],
     compression_level: u8,
+    method: ExportCompressionMethod,
+    filter: Option<SevenZipFilter>,
     password: Option<&str>,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -791,24 +1276,27 @@ fn write_7z(
         inner: File::create(output)?,
         progress,
     };
-    let mut archive = sevenz_rust2::ArchiveWriter::new(writer)?;
-    let compression = sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2)
-        .with_options(
-            sevenz_rust2::encoder_options::Lzma2Options::from_level(u32::from(compression_level))
-                .into(),
-        );
-    let methods = match password {
-        Some(password) => {
-            vec![
-                sevenz_rust2::encoder_options::AesEncoderOptions::new(
-                    sevenz_rust2::Password::from(password),
-                )
-                .into(),
-                compression,
-            ]
+    let mut archive = sevenz_turbo::ArchiveWriter::new(writer)?;
+    let compression = seven_zip_compression(method, compression_level)?;
+    let mut methods = Vec::with_capacity(3);
+    if let Some(password) = password {
+        methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
+    }
+    if let Some(filter) = filter {
+        if filter == SevenZipFilter::Bcj2 && password.is_some() {
+            return Err("BCJ2 filter cannot be combined with 7z password encryption".into());
         }
-        None => vec![compression],
-    };
+        if filter == SevenZipFilter::Bcj2 && method == ExportCompressionMethod::Copy {
+            return Err("BCJ2 filter requires a compressing 7z method".into());
+        }
+        if filter != SevenZipFilter::Bcj2 {
+            methods.push(filter.configuration());
+        }
+    }
+    methods.push(compression);
+    if filter == Some(SevenZipFilter::Bcj2) {
+        methods.push(SevenZipFilter::Bcj2.configuration());
+    }
     archive.set_content_methods(methods);
     for entry in entries {
         if progress.is_some_and(Progress::is_cancelled) {
@@ -829,33 +1317,117 @@ fn write_7z(
     Ok(())
 }
 
-fn write_tar_gzip(
+enum TarWriter {
+    Gzip(flate2::write::GzEncoder<File>),
+    Bzip2(bzip2::write::BzEncoder<File>),
+    Xz(lzma_rust2::XzWriter<File>),
+    Zstandard(zstd::stream::write::Encoder<'static, File>),
+    Copy(File),
+}
+
+impl Write for TarWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Gzip(writer) => writer.write(bytes),
+            Self::Bzip2(writer) => writer.write(bytes),
+            Self::Xz(writer) => writer.write(bytes),
+            Self::Zstandard(writer) => writer.write(bytes),
+            Self::Copy(writer) => writer.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Gzip(writer) => writer.flush(),
+            Self::Bzip2(writer) => writer.flush(),
+            Self::Xz(writer) => writer.flush(),
+            Self::Zstandard(writer) => writer.flush(),
+            Self::Copy(writer) => writer.flush(),
+        }
+    }
+}
+
+impl TarWriter {
+    fn finish(self) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::Gzip(writer) => {
+                writer.finish()?;
+            }
+            Self::Bzip2(writer) => {
+                writer.finish()?;
+            }
+            Self::Xz(writer) => {
+                writer.finish()?;
+            }
+            Self::Zstandard(writer) => {
+                writer.finish()?;
+            }
+            Self::Copy(writer) => writer.sync_all()?,
+        }
+        Ok(())
+    }
+}
+
+fn write_tar_lzma(
     output: &Path,
     entries: &[ExportEntry],
     compression_level: u8,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let encoder = flate2::write::GzEncoder::new(
-        File::create(output)?,
-        flate2::Compression::new(u32::from(compression_level)),
-    );
-    let mut archive = tar::Builder::new(encoder);
-    append_tar_entries(&mut archive, entries, progress)?;
-    archive.into_inner()?.finish()?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary_tar = tempfile::Builder::new()
+        .prefix(".zar-export-tar-")
+        .tempfile_in(parent)?;
+    {
+        let mut archive = tar::Builder::new(temporary_tar.reopen()?);
+        append_tar_entries(&mut archive, entries, progress)?;
+        archive.into_inner()?;
+    }
+    let tar_size = temporary_tar.as_file().metadata()?.len();
+    let options = lzma_rust2::LzmaOptions::with_preset(u32::from(compression_level));
+    let mut encoder =
+        lzma_rust2::LzmaWriter::new_use_header(File::create(output)?, &options, Some(tar_size))?;
+    let mut tar_file = temporary_tar.reopen()?;
+    io::copy(&mut tar_file, &mut encoder)?;
+    encoder.finish()?;
     Ok(())
 }
 
-fn write_tar_xz(
+fn write_tar(
     output: &Path,
     entries: &[ExportEntry],
+    method: ExportCompressionMethod,
     compression_level: u8,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let encoder = lzma_rust2::XzWriter::new(
-        File::create(output)?,
-        lzma_rust2::XzOptions::with_preset(u32::from(compression_level)),
-    )?;
-    let mut archive = tar::Builder::new(encoder);
+    let file = File::create(output)?;
+    if method == ExportCompressionMethod::Lzma {
+        drop(file);
+        return write_tar_lzma(output, entries, compression_level, progress);
+    }
+    let writer = match method {
+        ExportCompressionMethod::Gzip => TarWriter::Gzip(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::new(u32::from(compression_level)),
+        )),
+        ExportCompressionMethod::Bzip2 => TarWriter::Bzip2(bzip2::write::BzEncoder::new(
+            file,
+            bzip2::Compression::new(u32::from(compression_level)),
+        )),
+        ExportCompressionMethod::Xz => TarWriter::Xz(lzma_rust2::XzWriter::new(
+            file,
+            lzma_rust2::XzOptions::with_preset(u32::from(compression_level)),
+        )?),
+        ExportCompressionMethod::Zstandard => TarWriter::Zstandard(
+            zstd::stream::write::Encoder::new(file, i32::from(compression_level))?,
+        ),
+        ExportCompressionMethod::Copy => TarWriter::Copy(file),
+        _ => return Err(format!("{} compression is not supported for TAR", method.label()).into()),
+    };
+    let mut archive = tar::Builder::new(writer);
     append_tar_entries(&mut archive, entries, progress)?;
     archive.into_inner()?.finish()?;
     Ok(())
@@ -1090,29 +1662,29 @@ fn export_mode(entry: &ExportEntry) -> u32 {
     }
 }
 
-fn export_7z_entry(entry: &ExportEntry) -> sevenz_rust2::ArchiveEntry {
+fn export_7z_entry(entry: &ExportEntry) -> sevenz_turbo::ArchiveEntry {
     let mut archive_entry = if matches!(entry.kind, ExportEntryKind::Directory) {
-        sevenz_rust2::ArchiveEntry::new_directory(&entry.archive_path)
+        sevenz_turbo::ArchiveEntry::new_directory(&entry.archive_path)
     } else {
-        sevenz_rust2::ArchiveEntry::new_file(&entry.archive_path)
+        sevenz_turbo::ArchiveEntry::new_file(&entry.archive_path)
     };
     if let Some(date) = entry
         .created
-        .and_then(|time| sevenz_rust2::NtTime::try_from(time).ok())
+        .and_then(|time| sevenz_turbo::NtTime::try_from(time).ok())
     {
         archive_entry.creation_date = date;
         archive_entry.has_creation_date = true;
     }
     if let Some(date) = entry
         .modified
-        .and_then(|time| sevenz_rust2::NtTime::try_from(time).ok())
+        .and_then(|time| sevenz_turbo::NtTime::try_from(time).ok())
     {
         archive_entry.last_modified_date = date;
         archive_entry.has_last_modified_date = true;
     }
     if let Some(date) = entry
         .accessed
-        .and_then(|time| sevenz_rust2::NtTime::try_from(time).ok())
+        .and_then(|time| sevenz_turbo::NtTime::try_from(time).ok())
     {
         archive_entry.access_date = date;
         archive_entry.has_access_date = true;
@@ -1218,12 +1790,24 @@ mod tests {
         )
         .unwrap();
 
-        for extension in ["zip", "7z", "tar.gz", "tar.xz"] {
+        for (extension, method) in [
+            ("zip", ExportCompressionMethod::Deflate),
+            ("7z", ExportCompressionMethod::Lzma2),
+            ("tar.gz", ExportCompressionMethod::Gzip),
+            ("tar.xz", ExportCompressionMethod::Xz),
+            ("tar.bz2", ExportCompressionMethod::Bzip2),
+            ("tar.zst", ExportCompressionMethod::Zstandard),
+            ("tar", ExportCompressionMethod::Copy),
+            ("tar.lzma", ExportCompressionMethod::Lzma),
+        ] {
             let output = directory.path().join(format!("export.{extension}"));
             export_archive_with_progress(
                 archive.to_str().unwrap(),
                 &output,
-                ExportOptions::default(),
+                ExportOptions {
+                    compression_method: Some(method),
+                    ..Default::default()
+                },
                 &PasswordSet::default(),
                 None,
             )
@@ -1244,6 +1828,262 @@ mod tests {
             .unwrap();
             assert_eq!(actual, original, "round trip failed for .{extension}");
         }
+    }
+
+    #[test]
+    fn tar_lzma_export_round_trips_using_lzma_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("export.tar.lzma");
+        let imported = directory.path().join("imported.zar");
+        fs::write(&source, b"TAR LZMA round-trip contents").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        export_archive_with_progress(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                compression_method: Some(ExportCompressionMethod::Lzma),
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+        super::super::create::create_archive(
+            imported.to_str().unwrap(),
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        let contents = super::super::extract::extract_archive_to_memory(
+            imported.to_str().unwrap(),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            contents.values().next().unwrap(),
+            b"TAR LZMA round-trip contents"
+        );
+    }
+
+    #[test]
+    fn zip_export_supported_codecs_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        fs::write(&source, b"ZIP codec round trip test data. ".repeat(100)).unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+
+        for method in [
+            ExportCompressionMethod::Deflate,
+            ExportCompressionMethod::Deflate64,
+            ExportCompressionMethod::Bzip2,
+            ExportCompressionMethod::Zstandard,
+            ExportCompressionMethod::Xz,
+            ExportCompressionMethod::Ppmd,
+        ] {
+            let external = directory
+                .path()
+                .join(format!("test-{}.zip", method.label()));
+            export_archive_with_progress(
+                archive.to_str().unwrap(),
+                &external,
+                ExportOptions {
+                    compression_method: Some(method),
+                    ..Default::default()
+                },
+                &PasswordSet::default(),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{method:?} export failed: {error}"));
+            let mut zip = zip::ZipArchive::new(File::open(&external).unwrap()).unwrap();
+            let filenames = zip
+                .file_names()
+                .map(|name| name.unwrap().into_owned())
+                .collect::<Vec<_>>();
+            let filename = filenames
+                .iter()
+                .find(|name| name.as_str() == "source.txt")
+                .unwrap();
+            assert_eq!(
+                zip.by_name(filename).unwrap().compression(),
+                match method {
+                    ExportCompressionMethod::Deflate => zip::CompressionMethod::Deflated,
+                    ExportCompressionMethod::Deflate64 => zip::CompressionMethod::Deflate64,
+                    ExportCompressionMethod::Bzip2 => zip::CompressionMethod::Bzip2,
+                    ExportCompressionMethod::Zstandard => zip::CompressionMethod::Zstd,
+                    ExportCompressionMethod::Xz => zip::CompressionMethod::Xz,
+                    ExportCompressionMethod::Ppmd => zip::CompressionMethod::Ppmd,
+                    _ => unreachable!(),
+                }
+            );
+            drop(zip);
+            let imported = directory
+                .path()
+                .join(format!("imported-{}.zar", method.label()));
+            super::super::create::create_archive(
+                imported.to_str().unwrap(),
+                std::slice::from_ref(&external),
+            )
+            .unwrap();
+            let contents = super::super::extract::extract_archive_to_memory(
+                imported.to_str().unwrap(),
+                None,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                contents.values().next().unwrap(),
+                &fs::read(&source).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn zip_lzma_method_14_imports() {
+        let directory = tempfile::tempdir().unwrap();
+        let zip_path = directory.path().join("lzma-method-14.zip");
+        let imported_zar = directory.path().join("lzma-method-14.zar");
+        let contents = b"ZIP LZMA method 14 import fixture";
+
+        let options = lzma_rust2::LzmaOptions::with_preset(1);
+        let mut compressed = Vec::new();
+        {
+            let mut encoder =
+                lzma_rust2::LzmaWriter::new_no_header(&mut compressed, &options, true).unwrap();
+            encoder.write_all(contents).unwrap();
+            encoder.finish().unwrap();
+        }
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&0x0409_u16.to_le_bytes());
+        packed.extend_from_slice(&5_u16.to_le_bytes());
+        packed.push(options.get_props());
+        packed.extend_from_slice(&options.dict_size.to_le_bytes());
+        packed.extend_from_slice(&compressed);
+
+        let name = b"lzma.txt";
+        let crc = crc32fast::hash(contents);
+        let packed_size = u32::try_from(packed.len()).unwrap();
+        let unpacked_size = u32::try_from(contents.len()).unwrap();
+        let mut file = File::create(&zip_path).unwrap();
+        let local = local_file_header(name, 14, crc, packed_size, unpacked_size).unwrap();
+        file.write_all(&local).unwrap();
+        file.write_all(&packed).unwrap();
+        let central_offset = file.stream_position().unwrap();
+        let central = central_file_header(
+            name,
+            14,
+            crc,
+            packed_size,
+            unpacked_size,
+            0,
+            (0o100644 << 16) | 0x20,
+        )
+        .unwrap();
+        file.write_all(&central).unwrap();
+        file.write_all(&0x06054b50_u32.to_le_bytes()).unwrap();
+        file.write_all(&0_u16.to_le_bytes()).unwrap();
+        file.write_all(&0_u16.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&u32::try_from(central.len()).unwrap().to_le_bytes())
+            .unwrap();
+        file.write_all(&u32::try_from(central_offset).unwrap().to_le_bytes())
+            .unwrap();
+        file.write_all(&0_u16.to_le_bytes()).unwrap();
+        file.sync_all().unwrap();
+
+        super::super::create::create_archive(
+            imported_zar.to_str().unwrap(),
+            std::slice::from_ref(&zip_path),
+        )
+        .unwrap();
+        let extracted_contents = super::super::extract::extract_archive_to_memory(
+            imported_zar.to_str().unwrap(),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(extracted_contents.values().next().unwrap(), contents);
+    }
+
+    #[test]
+    fn seven_zip_filters_are_optional_and_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("filtered.7z");
+        fs::write(&source, b"7z filter test content").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        for filter in SevenZipFilter::ALL {
+            export_archive_with_progress(
+                archive.to_str().unwrap(),
+                &output,
+                ExportOptions {
+                    seven_zip_filter: Some(filter),
+                    overwrite: true,
+                    ..Default::default()
+                },
+                &PasswordSet::default(),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{filter:?} filter failed: {error}"));
+            let extracted = directory
+                .path()
+                .join(format!("extracted-{}", filter.label()));
+            sevenz_turbo::decompress_file(&output, &extracted).unwrap();
+            assert_eq!(
+                fs::read(extracted.join("source.txt")).unwrap(),
+                b"7z filter test content"
+            );
+        }
+    }
+
+    #[test]
+    fn bcj2_filter_rejects_password_encryption() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("filtered.7z");
+        fs::write(&source, b"BCJ2 filter requires unencrypted 7z output").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        let error = export_archive_with_progress(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                seven_zip_filter: Some(SevenZipFilter::Bcj2),
+                password: Some("secret"),
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("BCJ2 filter cannot be combined"));
+        assert!(!output.exists());
     }
 
     #[test]
@@ -1369,12 +2209,24 @@ mod tests {
                 is_directory: true,
             },
         ));
-        for extension in ["zip", "7z", "tar.gz", "tar.xz"] {
+        for (extension, method) in [
+            ("zip", ExportCompressionMethod::Deflate),
+            ("7z", ExportCompressionMethod::Lzma2),
+            ("tar.gz", ExportCompressionMethod::Gzip),
+            ("tar.xz", ExportCompressionMethod::Xz),
+            ("tar.bz2", ExportCompressionMethod::Bzip2),
+            ("tar.zst", ExportCompressionMethod::Zstandard),
+            ("tar", ExportCompressionMethod::Copy),
+            ("tar.lzma", ExportCompressionMethod::Lzma),
+        ] {
             let external = directory.path().join(format!("special.{extension}"));
             export_archive_with_progress(
                 full_archive_path.to_str().unwrap(),
                 &external,
-                ExportOptions::default(),
+                ExportOptions {
+                    compression_method: Some(method),
+                    ..Default::default()
+                },
                 &PasswordSet::default(),
                 None,
             )
@@ -1422,7 +2274,16 @@ mod tests {
         });
         let output = directory.path().join("parallel.zip");
 
-        write_zip_parallel(&output, &entries, 6, None, None, 2).unwrap();
+        write_zip_parallel(
+            &output,
+            &entries,
+            6,
+            ExportCompressionMethod::Deflate,
+            None,
+            None,
+            2,
+        )
+        .unwrap();
 
         let mut archive = zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
         let names = archive
@@ -1442,9 +2303,33 @@ mod tests {
     fn output_format_is_selected_from_compound_suffix_case_insensitively() {
         assert_eq!(
             ExportFormat::from_path(Path::new("backup.TAR.XZ")).unwrap(),
-            ExportFormat::TarXz
+            ExportFormat::Tar
         );
         assert!(ExportFormat::from_path(Path::new("backup.rar")).is_err());
+    }
+
+    #[test]
+    fn export_method_defaults_and_suffixes_are_container_specific() {
+        assert_eq!(
+            ExportCompressionMethod::default_for(ExportFormat::Zip),
+            ExportCompressionMethod::Deflate
+        );
+        assert_eq!(
+            ExportCompressionMethod::default_for(ExportFormat::SevenZip),
+            ExportCompressionMethod::Lzma2
+        );
+        assert_eq!(
+            ExportCompressionMethod::default_for(ExportFormat::Tar),
+            ExportCompressionMethod::Gzip
+        );
+        assert!(
+            ExportCompressionMethod::Bzip2
+                .matches_output_path(ExportFormat::Tar, Path::new("backup.tar.bz2"))
+        );
+        assert!(
+            !ExportCompressionMethod::Xz
+                .matches_output_path(ExportFormat::Tar, Path::new("backup.tar.gz"))
+        );
     }
 
     #[test]
@@ -1459,7 +2344,12 @@ mod tests {
         )
         .unwrap();
 
-        for extension in ["zip", "7z", "tar.gz", "tar.xz"] {
+        for (extension, method) in [
+            ("zip", ExportCompressionMethod::Deflate),
+            ("7z", ExportCompressionMethod::Lzma2),
+            ("tar.gz", ExportCompressionMethod::Gzip),
+            ("tar.xz", ExportCompressionMethod::Xz),
+        ] {
             for compression_level in [0, 9] {
                 let output = directory
                     .path()
@@ -1469,6 +2359,7 @@ mod tests {
                     &output,
                     ExportOptions {
                         compression_level,
+                        compression_method: Some(method),
                         ..Default::default()
                     },
                     &PasswordSet::default(),
@@ -1519,6 +2410,11 @@ mod tests {
                 &output,
                 ExportOptions {
                     compression_level: 9,
+                    compression_method: Some(if extension == "zip" {
+                        ExportCompressionMethod::Deflate
+                    } else {
+                        ExportCompressionMethod::Lzma2
+                    }),
                     password: Some(password),
                     ..Default::default()
                 },
@@ -1543,10 +2439,10 @@ mod tests {
                     assert_eq!(contents, expected);
                 }
             } else {
-                sevenz_rust2::decompress_file_with_password(
+                sevenz_turbo::decompress_file_with_password(
                     &output,
                     &extracted,
-                    sevenz_rust2::Password::from(password),
+                    sevenz_turbo::Password::from(password),
                 )
                 .unwrap();
                 assert_eq!(
@@ -1560,13 +2456,17 @@ mod tests {
             }
         }
 
-        for extension in ["tar.gz", "tar.xz"] {
+        for (extension, method) in [
+            ("tar.gz", ExportCompressionMethod::Gzip),
+            ("tar.xz", ExportCompressionMethod::Xz),
+        ] {
             let output = directory.path().join(format!("unsupported.{extension}"));
             let error = export_archive_with_progress(
                 archive.to_str().unwrap(),
                 &output,
                 ExportOptions {
                     password: Some(password),
+                    compression_method: Some(method),
                     ..Default::default()
                 },
                 &PasswordSet::default(),
@@ -1595,7 +2495,10 @@ mod tests {
         let error = export_archive_with_progress(
             archive.to_str().unwrap(),
             &output,
-            ExportOptions::default(),
+            ExportOptions {
+                compression_method: Some(ExportCompressionMethod::Deflate),
+                ..Default::default()
+            },
             &PasswordSet::default(),
             None,
         )
@@ -1607,6 +2510,7 @@ mod tests {
             archive.to_str().unwrap(),
             &output,
             ExportOptions {
+                compression_method: Some(ExportCompressionMethod::Deflate),
                 overwrite: true,
                 ..Default::default()
             },

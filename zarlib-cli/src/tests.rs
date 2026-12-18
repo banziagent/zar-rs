@@ -108,11 +108,15 @@ fn export_options_parse_output_commit_passwords_and_overwrite() {
         "zarc",
         "export",
         "archive.zar",
-        "backup.tar.xz",
+        "backup.7z",
         "--to",
         "00000002",
         "--compression-level",
         "9",
+        "--compression-method",
+        "lzma2",
+        "--filter",
+        "bcj-x86",
         "--password-for",
         "00000001",
         "--output-password",
@@ -128,12 +132,14 @@ fn export_options_parse_output_commit_passwords_and_overwrite() {
             ref to,
             ref password_for,
             compression_level: 9,
+            compression_method: Some(crate::args::ExportCompressionMethodArg::Lzma2),
+            filter: Some(crate::args::SevenZipFilterArg::BcjX86),
             output_password: true,
             overwrite: true,
             no_progress: true,
             ..
         } if archive == "archive.zar"
-            && output == Path::new("backup.tar.xz")
+            && output == Path::new("backup.7z")
             && to.as_deref() == Some("00000002")
             && password_for == &["00000001"]
     ));

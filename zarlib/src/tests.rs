@@ -895,10 +895,10 @@ fn write_zstd(path: &std::path::Path, contents: &[u8]) {
 
 fn write_7z(path: &std::path::Path, entries: &[(&str, &[u8])]) {
     let mut archive =
-        sevenz_rust2::ArchiveWriter::new(std::fs::File::create(path).unwrap()).unwrap();
+        sevenz_turbo::ArchiveWriter::new(std::fs::File::create(path).unwrap()).unwrap();
     for (name, contents) in entries {
         archive
-            .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(name), Some(*contents))
+            .push_archive_entry(sevenz_turbo::ArchiveEntry::new_file(name), Some(*contents))
             .unwrap();
     }
     archive.finish().unwrap();
