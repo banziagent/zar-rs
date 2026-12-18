@@ -15,6 +15,25 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
+## Fuzz zarlib
+
+The `fuzz/` package is intentionally separate from the workspace. Install
+`cargo-fuzz` and a nightly Rust toolchain, then run a bounded campaign from the
+repository root:
+
+```sh
+cargo install cargo-fuzz
+rustup toolchain install nightly --component rust-src
+python3 scripts/fuzz_zarlib.py --runs 1000
+```
+
+The default campaign uses AddressSanitizer, a 10-second per-input timeout, and
+4 MiB maximum input size. Use `--time-seconds 300` for a time-bounded campaign,
+`--sanitizer none` for an unsanitized smoke run, and `--dry-run` to inspect the
+command. Tracked seeds live in `testdata/fuzz/zarlib_archive`; generated corpus
+entries and crash artifacts stay in ignored `fuzz/` directories. Minimize and
+review any crash before promoting its input into the tracked seed corpus.
+
 Run applications directly from the workspace:
 
 ```sh

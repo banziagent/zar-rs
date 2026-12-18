@@ -34,7 +34,7 @@ for ZIP, LZMA2 for 7-Zip, and Gzip for TAR. Compression levels range from 0
 
 | Output format | Suffix | Compression | Password protection |
 | --- | --- | --- | --- |
-| ZIP | `.zip` | Deflate, Deflate64 (files limited to 64 MiB), BZip2, Zstandard, XZ, PPMd | Optional AES-256 encryption (not with Deflate64) |
+| ZIP | `.zip` | Deflate, Deflate64 (files limited to 64 MiB; ZIP32 only), BZip2, Zstandard, XZ, PPMd | Optional AES-256 encryption (not with Deflate64) |
 | 7-Zip | `.7z` | Copy, LZMA, LZMA2, PPMd, BZip2, Deflate, Brotli, LZ4, Zstandard; optional filters | Optional password encryption |
 | TAR | `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.lzma`, `.tar.zst` | Copy, Gzip, BZip2, XZ, LZMA, Zstandard | Not supported |
 
