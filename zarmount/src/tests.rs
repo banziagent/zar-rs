@@ -38,6 +38,7 @@ fn prepared(path: &Path, to: Option<&str>) -> PreparedExtraction {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn macos_acl_defaults_to_all_before_version_27() {
     assert_eq!(macos_acl_for_version(26, false), fuser::SessionACL::All);
     assert_eq!(macos_acl_for_version(27, false), fuser::SessionACL::Owner);

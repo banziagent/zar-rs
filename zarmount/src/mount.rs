@@ -1,8 +1,10 @@
 use clap::Parser;
+#[cfg(target_os = "macos")]
+use fuser::SessionACL;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    Request, SessionACL,
+    Request,
 };
 use signal_hook::{
     consts::signal::{SIGHUP, SIGINT, SIGTERM},
@@ -70,6 +72,7 @@ pub(crate) enum AclOption {
     All,
 }
 
+#[cfg(target_os = "macos")]
 fn macos_acl_for_version(major_version: u32, allow_all: bool) -> SessionACL {
     if major_version < 27 || allow_all {
         SessionACL::All
