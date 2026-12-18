@@ -279,6 +279,25 @@ fn rejects_mountpoints_that_are_not_directories_or_contain_the_archive() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn rejects_nonempty_mountpoints() {
+    let (dir, archive, _) = fixture();
+    let mountpoint = dir.path().join("mount");
+    fs::create_dir(&mountpoint).unwrap();
+    fs::write(mountpoint.join("visible-before-mount"), b"keep visible").unwrap();
+    let error = run(Options {
+        archive,
+        mountpoint,
+        to: None,
+        password_file: None,
+        password_for: vec![],
+        acl: None,
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("mountpoint must be empty"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejects_archive_paths_that_are_not_utf8() {

@@ -50,7 +50,13 @@ class FileManagerContextTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake.chmod(0o755)
-            env = os.environ | {"TEST_LOG": str(root)}
+            uname = root / "uname"
+            uname.write_text("#!/bin/sh\necho Linux\n", encoding="utf-8")
+            uname.chmod(0o755)
+            env = os.environ | {
+                "TEST_LOG": str(root),
+                "PATH": f"{root}:{os.environ['PATH']}",
+            }
             paths = ["/tmp/first file.zar", "/tmp/Grüße.zar"]
             subprocess.run(
                 ["sh", str(helper), str(fake), str(fake), "create", *paths],
@@ -84,6 +90,73 @@ class FileManagerContextTests(unittest.TestCase):
                 subprocess.run(["sh", str(helper), str(fake), str(fake), "open"],
                                capture_output=True).returncode, 0
             )
+
+    def test_macos_mount_context_launches_unsandboxed_app_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tools = root / "tools"
+            tools.mkdir()
+            mountpoint = root / "mount"
+            mountpoint.mkdir()
+            zarmount = tools / "zarmount"
+            fake_uname = tools / "uname"
+            fake_uname.write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+            fake_uname.chmod(0o755)
+            fake_osascript = tools / "osascript"
+            fake_osascript.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in *'choose folder'*) printf '%s\\n' \"$TEST_MOUNTPOINT\";; esac\n",
+                encoding="utf-8",
+            )
+            fake_osascript.chmod(0o755)
+            fake_open = tools / "open"
+            zarmount.write_text(
+                "#!/bin/sh\nexit 0\n",
+                encoding="utf-8",
+            )
+            zarmount.chmod(0o755)
+            fake_open.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = -n ]; then\n"
+                "  printf '%s\\n' \"$@\" > \"$TEST_LOG/launcher.args\"\n"
+                "  for arg do\n"
+                "    case \"$arg\" in *.pid) printf '%s\\n' \"$PPID\" > \"$arg\";; esac\n"
+                "  done\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_open.chmod(0o755)
+            env = os.environ | {
+                "PATH": f"{tools}:{os.environ['PATH']}",
+                "TEST_LOG": str(root),
+                "TEST_MOUNTPOINT": str(mountpoint),
+                "TMPDIR": str(root),
+                "ZARG_APP": str(root / "Zarg.app"),
+            }
+            subprocess.run(
+                [
+                    "sh",
+                    str(run_packaging.ROOT / "packaging/context-action.sh"),
+                    str(zarmount),
+                    str(zarmount),
+                    "mount",
+                    "/tmp/archive with spaces.zar",
+                ],
+                env=env,
+                check=True,
+            )
+            launcher_args = (root / "launcher.args").read_text().splitlines()
+            self.assertEqual(
+                launcher_args[:5],
+                ["-n", "-g", "-j", "-a", str(root / "Zarg.app")],
+            )
+            self.assertEqual(
+                launcher_args[5:10],
+                ["--args", "--mount-helper", str(zarmount),
+                 "/tmp/archive with spaces.zar", str(mountpoint)],
+            )
+            self.assertTrue(launcher_args[10].startswith(str(root / "zarmount-context.")))
+            self.assertEqual(launcher_args[11], f"{launcher_args[10]}.pid")
 
     def test_nautilus_uses_complete_selection_from_environment(self):
         source = run_packaging.ROOT / "packaging/linux/nautilus-script.sh"
@@ -275,7 +348,7 @@ class FileManagerContextTests(unittest.TestCase):
                     self.assertTrue(parser[section]["Exec"].startswith("zarg-context "))
                     self.assertTrue(parser[section]["Exec"].endswith(" %F"))
 
-    def test_macos_workflows_include_all_actions_except_mount(self):
+    def test_macos_workflows_include_all_actions(self):
         script = (run_packaging.ROOT / "packaging/macos/build-packages.sh").read_text()
         function = "make_services() {\n" + script.split("make_services() {\n", 1)[1].split(
             "\n}\n\nbuild_dmg()", 1
@@ -285,6 +358,13 @@ class FileManagerContextTests(unittest.TestCase):
             tools = root / "tools"
             tools.mkdir()
             (tools / "plutil").symlink_to("/usr/bin/true")
+            uuidgen = tools / "uuidgen"
+            uuidgen.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' 00000000-0000-4000-8000-000000000001\n",
+                encoding="utf-8",
+            )
+            uuidgen.chmod(0o755)
             subprocess.run(
                 ["bash", "-e", "-c", function],
                 env=os.environ | {"WORK": str(root), "PATH": f"{tools}:{os.environ['PATH']}"},
@@ -292,29 +372,58 @@ class FileManagerContextTests(unittest.TestCase):
             )
             services = root / "Services"
             expected = {
-                "Open Archive": "open",
-                "Extract here": "extract-here",
-                "Extract to...": "extract-to",
-                "Extract to archive folder": "extract-to-folder",
-                "Test Archive": "test",
-                "Create Archive...": "create",
-                "Convert to ZAR": "convert-to-zar",
+                "Open Archive": ("open", "public.item"),
+                "Extract here": ("extract-here", "public.item"),
+                "Extract to...": ("extract-to", "public.item"),
+                "Extract to archive folder": ("extract-to-folder", "public.item"),
+                "Test Archive": ("test", "public.item"),
+                "Create Archive...": ("create", "public.item"),
+                "Convert to ZAR": ("convert-to-zar", "public.archive"),
+                "Mount Archive": ("mount", "io.github.brmmm3.zar-archive"),
             }
             self.assertEqual(len(list(services.glob("*.workflow"))), len(expected))
-            for title, action in expected.items():
+            for title, (action, file_type) in expected.items():
                 bundle = services / f"ZAR - {title}.workflow/Contents"
                 with (bundle / "Info.plist").open("rb") as file:
                     info = plistlib.load(file)
                 self.assertEqual(info["NSServices"][0]["NSMenuItem"]["default"], f"ZAR/{title}")
-                if action == "convert-to-zar":
-                    self.assertEqual(info["NSServices"][0]["NSSendFileTypes"], ["public.archive"])
-                else:
-                    self.assertNotIn("NSSendFileTypes", info["NSServices"][0])
+                self.assertEqual(info["NSServices"][0]["NSSendFileTypes"], [file_type])
+                self.assertNotIn("NSSendTypes", info["NSServices"][0])
+                self.assertEqual(
+                    info["NSServices"][0]["NSRequiredContext"]["NSApplicationIdentifier"],
+                    "com.apple.finder",
+                )
                 with (bundle / "document.wflow").open("rb") as file:
                     workflow = plistlib.load(file)
-                command = workflow["workflowActions"][0]["actionParameters"]["script"]
+                action_data = workflow["actions"][0]["action"]
+                self.assertEqual(action_data["BundleIdentifier"], "com.apple.RunShellScript")
+                self.assertEqual(
+                    action_data["AMAccepts"]["Types"],
+                    ["com.apple.cocoa.path"],
+                )
+                self.assertEqual(
+                    action_data["AMProvides"]["Types"],
+                    ["com.apple.cocoa.path"],
+                )
+                self.assertEqual(action_data["ActionParameters"]["inputMethod"], 1)
+                self.assertEqual(
+                    action_data["ActionBundlePath"],
+                    "/System/Library/Automator/Run Shell Script.action",
+                )
+                self.assertEqual(
+                    workflow["workflowMetaData"]["workflowTypeIdentifier"],
+                    "com.apple.Automator.servicesMenu",
+                )
+                self.assertEqual(
+                    workflow["workflowMetaData"]["serviceInputTypeIdentifier"],
+                    "com.apple.Automator.fileSystemObject",
+                )
+                self.assertEqual(workflow["workflowMetaData"]["serviceProcessesInput"], 0)
+                command = action_data["ActionParameters"]["COMMAND_STRING"]
+                self.assertIn('export ZARG_APP="/Applications/Zarg.app";', command)
                 self.assertIn("/Contents/Resources/zarg-context", command)
-                self.assertIn(f" - {action} ", command)
+                self.assertIn("/Contents/Resources/zarmount", command)
+                self.assertIn(f" {action} ", command)
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_macos_packaging_requires_all_four_binaries(self):
@@ -363,18 +472,53 @@ class FileManagerContextTests(unittest.TestCase):
         platform.system() == "Darwin" and shutil.which("swiftc"),
         "requires macOS and swiftc",
     )
-    def test_macos_launcher_compiles(self):
-        subprocess.run(
-            [
-                "swiftc",
-                "-typecheck",
-                "-parse-as-library",
-                "-framework",
-                "AppKit",
-                str(run_packaging.ROOT / "packaging/macos/zarg-launcher.swift"),
-            ],
-            check=True,
-        )
+    def test_macos_launcher_mount_mode_runs_zarmount_without_starting_zarg(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            macos = root / "Zarg.app/Contents/MacOS"
+            macos.mkdir(parents=True)
+            launcher = macos / "zarg-launcher"
+            subprocess.run(
+                [
+                    "swiftc",
+                    "-parse-as-library",
+                    "-framework",
+                    "AppKit",
+                    str(run_packaging.ROOT / "packaging/macos/zarg-launcher.swift"),
+                    "-o",
+                    str(launcher),
+                ],
+                check=True,
+            )
+            gui_marker = root / "gui-started"
+            gui = macos / "zarg"
+            gui.write_text('#!/bin/sh\ntouch "$TEST_GUI_MARKER"\n', encoding="utf-8")
+            gui.chmod(0o755)
+            zarmount = root / "zarmount"
+            zarmount.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\"\necho 'test mount failure' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            zarmount.chmod(0o755)
+            archive = root / "archive with spaces.zar"
+            mountpoint = root / "mount folder"
+            mountpoint.mkdir()
+            log = root / "mount.log"
+            log.touch()
+            pid_file = root / "mount.pid"
+            subprocess.run(
+                [str(launcher), "-psn_0_123", "--mount-helper", str(zarmount),
+                 str(archive), str(mountpoint), str(log), str(pid_file)],
+                env=os.environ | {"TEST_GUI_MARKER": str(gui_marker)},
+                check=True,
+                timeout=10,
+            )
+            self.assertFalse(gui_marker.exists())
+            self.assertGreater(int(pid_file.read_text()), 0)
+            self.assertEqual(
+                log.read_text().splitlines(),
+                ["--", str(archive), str(mountpoint), "test mount failure"],
+            )
 
     @unittest.skipUnless(
         platform.system() == "Darwin"
@@ -384,7 +528,7 @@ class FileManagerContextTests(unittest.TestCase):
         ),
         "requires macOS packaging tools",
     )
-    def test_macos_pkg_installs_launcher_in_zarg_app(self):
+    def test_macos_pkg_installs_binaries_and_finder_mount_action(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             binaries = root / "bin"
@@ -431,6 +575,15 @@ class FileManagerContextTests(unittest.TestCase):
                 path.name for path in expanded.rglob("*") if path.parent.name == "bin"
             }
             self.assertTrue({"zarc", "zarmcp", "zarmount"} <= installed_tools)
+            mount_info = next(
+                expanded.rglob("ZAR - Mount Archive.workflow/Contents/Info.plist")
+            )
+            with mount_info.open("rb") as file:
+                service = plistlib.load(file)
+            self.assertEqual(
+                service["NSServices"][0]["NSSendFileTypes"],
+                ["io.github.brmmm3.zar-archive"],
+            )
 
 
 class PackagingDispatchTests(unittest.TestCase):

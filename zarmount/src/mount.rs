@@ -144,6 +144,10 @@ fn session(
     if archive.starts_with(&mountpoint) {
         return Err("archive must not be inside the mountpoint".into());
     }
+    #[cfg(target_os = "macos")]
+    if fs::read_dir(&mountpoint)?.next().transpose()?.is_some() {
+        return Err("mountpoint must be empty".into());
+    }
     let archive_name = archive.to_str().ok_or("archive path must be UTF-8")?;
     let file_passwords = passwords(options)?;
     let passwords = supplied_passwords.unwrap_or(&file_passwords);

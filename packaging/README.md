@@ -270,23 +270,24 @@ Its desktop file is named after the app ID, while `zarg` sets the window app ID
 packaging/macos/build-packages.sh [dmg|pkg|all]
 ```
 
-Must run on macOS. Builds `Zarg.app` (with `zarc` bundled in
-`Contents/Resources`) and produces `zar-rs-<version>-macos-<arch>.dmg` and
-`.pkg`; the pkg also installs `zarc` to `/usr/local/bin` and Finder Quick
-Actions under `/Library/Services`. The DMG includes the same workflows in a
-`Finder Quick Actions` folder; copy them to `~/Library/Services` to install
-them for only the current user. The workflows invoke the app in `/Applications`
-and provide the same actions as Windows except Mount Archive. Create opens one
-window for the complete selection; the other actions run once per selected item.
-Finder's Convert to ZAR Quick Action is offered only for archive files, not
-folders; its other workflows remain offered for filesystem items regardless of
-extension.
+Must run on macOS. Builds `Zarg.app` (with `zarc`, `zarmcp`, and `zarmount`
+bundled in `Contents/Resources`) and produces `zar-rs-<version>-macos-<arch>.dmg`
+and `.pkg`; the pkg also installs `zarc`, `zarmcp`, and `zarmount` to
+`/usr/local/bin` and Finder Quick Actions under `/Library/Services`. The DMG
+includes the same workflows in a `Finder Quick Actions` folder; copy them to
+`~/Library/Services` to install them for only the current user. The workflows
+invoke the app in `/Applications`. Mount Archive is offered only for `.zar`
+files, prompts for an empty mountpoint folder, and opens that folder in Finder
+once macFUSE has mounted the archive, without opening the Zarg window. Create
+opens one window for the complete selection; the other actions
+run once per selected item. Finder's Convert to ZAR Quick Action is offered
+only for archive files, not folders; its other workflows remain offered for
+filesystem items regardless of extension.
 The app registers `.zar` as an alternate
 archive viewer without changing the default handler, using the icon derived
 from `application-x-zar.png`. A small AppKit launcher handles Finder's
 document-open event and forwards the archive path to the bundled `zarg` GUI.
-`zarmount` and its Finder mount action are not included because mounting is not
-supported on macOS. Packages are ad-hoc signed unless
+Packages are ad-hoc signed unless
 `CODESIGN_IDENTITY` (Developer ID Application) and
 `INSTALLER_IDENTITY` (Developer ID Installer) are set. Notarization is not
 included.

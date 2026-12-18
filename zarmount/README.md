@@ -27,6 +27,10 @@ logged-in user rather than with `sudo`. If the mount is still in use when
 unmounting, close applications accessing it and unmount with
 `umount /tmp/zar-mount`.
 
+The macOS installer also adds a Finder `Mount Archive` Quick Action for `.zar`
+files. It prompts for an empty mountpoint folder and opens the mounted folder
+in Finder; unmount it with `umount` when finished.
+
 Before macOS 27, zarmount automatically uses `SessionACL::All` because FSKit
 reports every request as root. On macOS 27 and later, it defaults to
 `SessionACL::Owner`; pass `--acl all` to allow requests from any user:
