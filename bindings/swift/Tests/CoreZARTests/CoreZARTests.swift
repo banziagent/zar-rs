@@ -346,4 +346,26 @@ final class CoreZARTests: XCTestCase {
             XCTAssertThrowsError(try JSONParser.parse(Array(invalid.utf8)), invalid)
         }
     }
+
+    func testExtractionResultDecodesUnixSocket() throws {
+        let response = JSONValue.object([
+            ("directories", .array([])),
+            ("dry_run", .bool(true)),
+            ("files", .array([
+                .object([
+                    ("path", .string("unix.sock")),
+                    ("type", .string("unix_socket")),
+                    ("size", .int(0)),
+                    ("block_indices", .array([])),
+                ]),
+            ])),
+        ])
+
+        let result = try ExtractionResult(json: JSONReader(response))
+
+        XCTAssertTrue(result.dryRun)
+        XCTAssertEqual(result.entries.count, 1)
+        XCTAssertEqual(result.entries[0].path, "unix.sock")
+        XCTAssertEqual(result.entries[0].kind, .unixSocket)
+    }
 }

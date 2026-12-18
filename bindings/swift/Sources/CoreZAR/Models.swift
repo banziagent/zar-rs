@@ -285,6 +285,7 @@ public struct ExtractionResult: Sendable, Hashable {
             case file
             case symlink(target: String)
             case namedPipe
+            case unixSocket
             case device(DeviceKind, major: UInt32, minor: UInt32)
         }
 
