@@ -2502,7 +2502,7 @@ mod import_tests {
     }
 
     #[test]
-    fn imports_zip_deflate64_bzip2_zstd_xz_ppmd_and_lzma_methods() {
+    fn imports_zip_bzip2_zstd_xz_ppmd_and_lzma_methods() {
         use std::io::Write;
 
         let directory = tempfile::tempdir().unwrap();
@@ -2538,7 +2538,12 @@ mod import_tests {
                 b"ZIP import codec test data"
             );
         }
+    }
 
+    #[cfg(feature = "archive-export")]
+    #[test]
+    fn imports_deflate64_zip_exported_by_zarlib() {
+        let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("deflate64-input.txt");
         let zar = directory.path().join("deflate64-source.zar");
         let external = directory.path().join("deflate64.zip");
