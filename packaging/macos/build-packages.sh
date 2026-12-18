@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Builds macOS packages for zarc and zarg: a .dmg with Zarg.app and a .pkg
-# installer (Zarg.app in /Applications, zarc in /usr/local/bin).
+# Builds macOS packages containing zarc, zarg, zarmcp and zarmount: a .dmg
+# with Zarg.app and a .pkg installer (Zarg.app in /Applications, CLI tools in
+# /usr/local/bin).
 #
 # Usage: packaging/macos/build-packages.sh [dmg|pkg|all]...
 #
 # Environment:
-#   BIN_DIR        directory holding zarc and zarg (default: target/release)
+#   BIN_DIR        directory holding zarc, zarg, zarmcp and zarmount
+#                  (default: target/release)
 #   SKIP_BUILD=1   do not run cargo
 #   DIST_DIR       package output and work directory (default: dist/)
 #   SOURCE_DATE_EPOCH  package timestamp (default: checked-out commit time)
@@ -51,9 +53,10 @@ APP="$WORK/Zarg.app"
 
 build_binaries() {
     if [ "${SKIP_BUILD:-0}" != 1 ]; then
-        (cd "$ROOT" && cargo build --release --bins --locked -p zarlib-cli -p zarlib-gui)
+        (cd "$ROOT" && cargo build --release --bins --locked \
+            -p zarlib-cli -p zarlib-gui -p zarmcp -p zarmount)
     fi
-    for b in zarc zarg; do
+    for b in zarc zarg zarmcp zarmount; do
         [ -x "$BIN_DIR/$b" ] || { echo "missing $BIN_DIR/$b" >&2; exit 1; }
     done
 }
@@ -93,6 +96,8 @@ make_app() {
         "$ROOT/packaging/macos/zarg-launcher.swift" \
         -o "$APP/Contents/MacOS/zarg-launcher"
     cp "$BIN_DIR/zarc" "$APP/Contents/Resources/zarc"
+    cp "$BIN_DIR/zarmcp" "$APP/Contents/Resources/zarmcp"
+    cp "$BIN_DIR/zarmount" "$APP/Contents/Resources/zarmount"
     install -m755 "$ROOT/packaging/context-action.sh" "$APP/Contents/Resources/zarg-context"
     cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$APP/Contents/Resources/"
     local font_licenses="$ROOT/packaging/third-party-licenses/egui-default-fonts-0.38.0"
@@ -105,10 +110,12 @@ make_app() {
     make_zar_icns
     if [ -n "${CODESIGN_IDENTITY:-}" ]; then
         codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
-            "$APP/Contents/Resources/zarc" "$APP/Contents/MacOS/zarg" "$APP"
+            "$APP/Contents/Resources/zarc" "$APP/Contents/Resources/zarmcp" \
+            "$APP/Contents/Resources/zarmount" "$APP/Contents/MacOS/zarg" "$APP"
     else
         codesign --force --sign - \
-            "$APP/Contents/Resources/zarc" "$APP/Contents/MacOS/zarg" "$APP"
+            "$APP/Contents/Resources/zarc" "$APP/Contents/Resources/zarmcp" \
+            "$APP/Contents/Resources/zarmount" "$APP/Contents/MacOS/zarg" "$APP"
     fi
 }
 
@@ -222,15 +229,19 @@ build_dmg() {
 }
 
 build_pkg() {
-    local root="$WORK/pkgroot" sign=()
+    local root="$WORK/pkgroot" sign=() b
     rm -rf "$root"
     mkdir -p "$root/Applications" "$root/usr/local/bin" "$root/Library/Services"
     cp -R "$APP" "$root/Applications/"
-    cp "$BIN_DIR/zarc" "$root/usr/local/bin/zarc"
+    for b in zarc zarmcp zarmount; do
+        install -m755 "$BIN_DIR/$b" "$root/usr/local/bin/$b"
+    done
     cp -R "$WORK/Services/." "$root/Library/Services/"
     if [ -n "${CODESIGN_IDENTITY:-}" ]; then
-        codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
-            "$root/usr/local/bin/zarc"
+        for b in zarc zarmcp zarmount; do
+            codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
+                "$root/usr/local/bin/$b"
+        done
     fi
     if [ -n "${INSTALLER_IDENTITY:-}" ]; then
         sign=(--sign "$INSTALLER_IDENTITY")

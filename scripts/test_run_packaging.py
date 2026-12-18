@@ -316,6 +316,35 @@ class FileManagerContextTests(unittest.TestCase):
                 self.assertIn("/Contents/Resources/zarg-context", command)
                 self.assertIn(f" - {action} ", command)
 
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_macos_packaging_requires_all_four_binaries(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binaries = root / "bin"
+            binaries.mkdir()
+            for name in ("zarc", "zarg", "zarmcp"):
+                binary = binaries / name
+                binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                binary.chmod(0o755)
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(run_packaging.ROOT / "packaging/macos/build-packages.sh"),
+                    "dmg",
+                ],
+                env=os.environ
+                | {
+                    "BIN_DIR": str(binaries),
+                    "DIST_DIR": str(root / "dist"),
+                    "SKIP_BUILD": "1",
+                    "SOURCE_DATE_EPOCH": "1",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"missing {binaries / 'zarmount'}", result.stderr)
+
     def test_macos_bundle_routes_zar_open_events_to_zarg(self):
         with (run_packaging.ROOT / "packaging/macos/Info.plist").open("rb") as file:
             info = plistlib.load(file)
@@ -360,7 +389,7 @@ class FileManagerContextTests(unittest.TestCase):
             root = Path(temp)
             binaries = root / "bin"
             binaries.mkdir()
-            for name in ("zarg", "zarc"):
+            for name in ("zarg", "zarc", "zarmcp", "zarmount"):
                 (binaries / name).symlink_to("/usr/bin/true")
 
             dist = root / "dist"
@@ -395,6 +424,13 @@ class FileManagerContextTests(unittest.TestCase):
             self.assertTrue(launcher.is_file())
             self.assertTrue(os.access(launcher, os.X_OK))
             self.assertTrue((app / "Contents/MacOS/zarg").is_file())
+            resources = app / "Contents/Resources"
+            for name in ("zarc", "zarmcp", "zarmount"):
+                self.assertTrue((resources / name).is_file())
+            installed_tools = {
+                path.name for path in expanded.rglob("*") if path.parent.name == "bin"
+            }
+            self.assertTrue({"zarc", "zarmcp", "zarmount"} <= installed_tools)
 
 
 class PackagingDispatchTests(unittest.TestCase):
@@ -429,6 +465,32 @@ class PackagingDispatchTests(unittest.TestCase):
                     members = set(archive.getnames())
                 self.assertEqual(f"zar-rs-{name}/zarmount" in members, include_mount)
                 self.assertIn(f"zar-rs-{name}/zarmcp", members)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_macos_ci_archives_include_all_packaged_binaries(self):
+        package = workflow_step("ci-macos.yml", "Package binaries")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                (root / name).write_text("test license", encoding="utf-8")
+            font_licenses = root / "packaging/third-party-licenses/egui-default-fonts-0.38.0"
+            font_licenses.mkdir(parents=True)
+            (font_licenses / "README.md").write_text("test license", encoding="utf-8")
+            binaries = root / "target/aarch64-apple-darwin/release"
+            binaries.mkdir(parents=True)
+            for name in ("zarc", "zarg", "zcopy", "zarmcp", "zarmount"):
+                (binaries / name).write_text(name, encoding="utf-8")
+            subprocess.run(
+                ["bash", "-e", "-c", package],
+                cwd=root,
+                env=os.environ
+                | {"TARGET": "aarch64-apple-darwin", "PLATFORM": "macos-aarch64"},
+                check=True,
+            )
+            with tarfile.open(root / "dist/zar-rs-macos-aarch64.tar.gz") as archive:
+                members = set(archive.getnames())
+            for name in ("zarc", "zarg", "zarmcp", "zarmount"):
+                self.assertIn(f"zar-rs-macos-aarch64/{name}", members)
 
     @unittest.skipUnless(platform.system() == "Linux" and shutil.which("bash"), "requires Linux and bash")
     def test_linux_packages_reuse_draft_release_binaries_only_when_required_files_exist(self):

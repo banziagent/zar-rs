@@ -2,12 +2,14 @@ use clap::Parser;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    Request,
+    Request, SessionACL,
 };
 use signal_hook::{
     consts::signal::{SIGHUP, SIGINT, SIGTERM},
     iterator::{Handle, Signals},
 };
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -54,6 +56,42 @@ pub struct Options {
     /// Commit-specific password file, as COMMIT_ID=PATH. May be repeated.
     #[arg(long, value_name = "COMMIT_ID=PATH")]
     pub(crate) password_for: Vec<String>,
+    /// Allow all users to access the mounted filesystem.
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_enum)]
+    pub(crate) acl: Option<AclOption>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(
+    clap::ValueEnum, serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq,
+)]
+pub(crate) enum AclOption {
+    All,
+}
+
+fn macos_acl_for_version(major_version: u32, allow_all: bool) -> SessionACL {
+    if major_version < 27 || allow_all {
+        SessionACL::All
+    } else {
+        SessionACL::Owner
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_major_version() -> Result<u32> {
+    let output = Command::new("sw_vers").arg("-productVersion").output()?;
+    if !output.status.success() {
+        return Err(format!("sw_vers -productVersion failed: {}", output.status).into());
+    }
+    let version = String::from_utf8(output.stdout)?;
+    let major = version
+        .trim()
+        .split('.')
+        .next()
+        .filter(|major| !major.is_empty())
+        .ok_or("sw_vers returned an empty macOS version")?;
+    Ok(major.parse()?)
 }
 
 fn password_file(path: &Path) -> Result<Vec<u8>> {
@@ -113,6 +151,11 @@ fn session(
         PreparedExtraction::new_complete(archive_name, options.to.as_deref(), passwords)?;
     let filesystem = ArchiveFs::new(prepared)?;
     let mut config = Config::default();
+    #[cfg(target_os = "macos")]
+    {
+        config.acl =
+            macos_acl_for_version(macos_major_version()?, options.acl == Some(AclOption::All));
+    }
     config.mount_options = vec![
         MountOption::RO,
         MountOption::NoDev,

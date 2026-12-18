@@ -38,6 +38,24 @@ fn prepared(path: &Path, to: Option<&str>) -> PreparedExtraction {
 }
 
 #[test]
+fn macos_acl_defaults_to_all_before_version_27() {
+    assert_eq!(macos_acl_for_version(26, false), fuser::SessionACL::All);
+    assert_eq!(macos_acl_for_version(27, false), fuser::SessionACL::Owner);
+    assert_eq!(macos_acl_for_version(27, true), fuser::SessionACL::All);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn parses_macos_acl_all_option() {
+    use clap::Parser;
+
+    let options =
+        Options::try_parse_from(["zarmount", "--acl", "all", "archive.zar", "/tmp/zar-mount"])
+            .unwrap();
+    assert_eq!(options.acl, Some(AclOption::All));
+}
+
+#[test]
 fn maps_directories_symlinks_and_reads_file_ranges() {
     let (_dir, archive, content) = fixture();
     let fs = ArchiveFs::new(prepared(&archive, None)).unwrap();
@@ -210,6 +228,8 @@ fn password_files_and_invalid_specs() {
         to: None,
         password_file: Some(password.clone()),
         password_for: vec![],
+        #[cfg(target_os = "macos")]
+        acl: None,
     };
     assert_eq!(
         passwords(&options).unwrap().password_for(&[0; 4]),
@@ -240,6 +260,8 @@ fn rejects_mountpoints_that_are_not_directories_or_contain_the_archive() {
         to: None,
         password_file: None,
         password_for: vec![],
+        #[cfg(target_os = "macos")]
+        acl: None,
     };
     let file = dir.path().join("not-a-directory");
     fs::write(&file, b"file").unwrap();
@@ -272,6 +294,8 @@ fn rejects_archive_paths_that_are_not_utf8() {
         to: None,
         password_file: None,
         password_for: vec![],
+        #[cfg(target_os = "macos")]
+        acl: None,
     })
     .unwrap_err();
     assert!(error.to_string().contains("archive path must be UTF-8"));

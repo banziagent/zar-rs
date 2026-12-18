@@ -248,6 +248,7 @@ jobs:
           mkdir -p "dist/zar-rs-$PLATFORM"
           cp "target/$TARGET/release/zarc" "target/$TARGET/release/zarg" \
             "target/$TARGET/release/zcopy" "target/$TARGET/release/zarmcp" \
+            "target/$TARGET/release/zarmount" \
             "dist/zar-rs-$PLATFORM/"
           cp LICENSE-MIT LICENSE-APACHE "dist/zar-rs-$PLATFORM/"
           mkdir -p "dist/zar-rs-$PLATFORM/licenses/third-party"

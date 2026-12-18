@@ -27,6 +27,14 @@ logged-in user rather than with `sudo`. If the mount is still in use when
 unmounting, close applications accessing it and unmount with
 `umount /tmp/zar-mount`.
 
+Before macOS 27, zarmount automatically uses `SessionACL::All` because FSKit
+reports every request as root. On macOS 27 and later, it defaults to
+`SessionACL::Owner`; pass `--acl all` to allow requests from any user:
+
+```sh
+zarmount --acl all archive.zar /tmp/zar-mount
+```
+
 ---
 
 ## Linux (FUSE)
