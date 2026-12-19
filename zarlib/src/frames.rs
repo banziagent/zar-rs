@@ -683,6 +683,32 @@ impl BlockFrame {
         max_output_size: usize,
         validate_checksum: bool,
     ) -> Result<Vec<u8>, FramingError> {
+        let compressed = self.decrypt_payload_with_checksum_validation(
+            commit_header,
+            key,
+            algorithm,
+            validate_checksum,
+        )?;
+        if self.flags & BLOCK_FLAG_UNCOMPRESSED != 0 {
+            if compressed.len() > max_output_size {
+                return Err(FramingError::InvalidSize);
+            }
+            return Ok(compressed);
+        }
+        decompress_zstd_limited(&compressed, max_output_size)
+    }
+
+    /// Authenticates and decrypts the payload without decompressing it.
+    ///
+    /// The result is the zstd frame, or the raw block when
+    /// `BLOCK_FLAG_UNCOMPRESSED` is set.
+    pub(crate) fn decrypt_payload_with_checksum_validation(
+        &self,
+        commit_header: &CommitHeader,
+        key: &[u8; crate::DEK_SIZE],
+        algorithm: crate::ContentAead,
+        validate_checksum: bool,
+    ) -> Result<Vec<u8>, FramingError> {
         self.validate_with_checksum(validate_checksum)?;
         if self.flags & BLOCK_FLAG_ENCRYPTED == 0 {
             return Err(FramingError::InvalidDescriptor);
@@ -694,18 +720,70 @@ impl BlockFrame {
         aad.extend_from_slice(&0_u16.to_le_bytes());
         aad.extend_from_slice(&self.block_index.to_le_bytes());
         aad.extend_from_slice(&nonce);
-        let compressed = crate::decrypt_content(algorithm, key, &nonce, &aad, &self.payload)?;
+        crate::decrypt_content(algorithm, key, &nonce, &aad, &self.payload)
+    }
+
+    /// Authenticates an encrypted block and returns its decoded size.
+    ///
+    /// The payload is fully authenticated and decrypted. Decompression is
+    /// skipped when the zstd frame header declares its content size; the write
+    /// phase still decodes the block and checks that size.
+    pub(crate) fn encrypted_decoded_size(
+        &self,
+        commit_header: &CommitHeader,
+        key: &[u8; crate::DEK_SIZE],
+        algorithm: crate::ContentAead,
+        max_output_size: usize,
+    ) -> Result<usize, FramingError> {
+        let decrypted = zeroize::Zeroizing::new(self.decrypt_payload_with_checksum_validation(
+            commit_header,
+            key,
+            algorithm,
+            true,
+        )?);
         if self.flags & BLOCK_FLAG_UNCOMPRESSED != 0 {
-            if compressed.len() > max_output_size {
+            if decrypted.len() > max_output_size {
                 return Err(FramingError::InvalidSize);
             }
-            return Ok(compressed);
+            return Ok(decrypted.len());
         }
-        decompress_zstd_limited(&compressed, max_output_size)
+        let single_frame = zstd::zstd_safe::find_frame_compressed_size(&decrypted)
+            .is_ok_and(|frame_size| frame_size == decrypted.len());
+        if single_frame
+            && let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(&decrypted)
+        {
+            let content_size =
+                usize::try_from(content_size).map_err(|_| FramingError::InvalidSize)?;
+            if content_size > max_output_size {
+                return Err(FramingError::InvalidSize);
+            }
+            return Ok(content_size);
+        }
+        Ok(decompress_zstd_limited(&decrypted, max_output_size)?.len())
     }
 
     pub fn uncompressed_at_most(&self, max_output_size: usize) -> Result<Vec<u8>, FramingError> {
         self.uncompressed_with_checksum_validation(max_output_size, true)
+    }
+
+    /// Like `uncompressed_with_checksum_validation`, but consumes the frame so
+    /// stored blocks are returned without copying their payload.
+    pub(crate) fn into_uncompressed_with_checksum_validation(
+        self,
+        max_output_size: usize,
+        validate_checksum: bool,
+    ) -> Result<Vec<u8>, FramingError> {
+        self.validate_with_checksum(validate_checksum)?;
+        if self.flags & BLOCK_FLAG_ENCRYPTED != 0 {
+            return Err(FramingError::UnsupportedEncryption);
+        }
+        if self.flags & BLOCK_FLAG_UNCOMPRESSED != 0 {
+            if self.payload.len() > max_output_size {
+                return Err(FramingError::InvalidSize);
+            }
+            return Ok(self.payload);
+        }
+        decompress_zstd_limited(&self.payload, max_output_size)
     }
 
     pub(crate) fn uncompressed_with_checksum_validation(
@@ -1123,6 +1201,39 @@ mod tests {
             decoded.uncompressed(9, 1024),
             Err(FramingError::InvalidSize)
         );
+    }
+
+    #[test]
+    fn encrypted_decoded_size_authenticates_without_changing_the_reported_size() {
+        let key = [9; crate::DEK_SIZE];
+        let algorithm = crate::ContentAead::ChaCha20Poly1305;
+        let commit_header = crate::CommitHeader::new(0, [5; 4], 64, 1).unwrap();
+        for original in [vec![b'a'; 4096], b"tiny".to_vec()] {
+            let frame = BlockFrame::from_uncompressed_encrypted(
+                3,
+                &original,
+                1,
+                &commit_header,
+                &key,
+                algorithm,
+            )
+            .unwrap();
+            assert_eq!(
+                frame
+                    .encrypted_decoded_size(&commit_header, &key, algorithm, 8192)
+                    .unwrap(),
+                original.len()
+            );
+            assert_eq!(
+                frame.encrypted_decoded_size(&commit_header, &key, algorithm, original.len() - 1),
+                Err(FramingError::InvalidSize)
+            );
+            let wrong_key = [10; crate::DEK_SIZE];
+            assert_eq!(
+                frame.encrypted_decoded_size(&commit_header, &wrong_key, algorithm, 8192),
+                Err(FramingError::AuthenticationFailed)
+            );
+        }
     }
 
     #[test]

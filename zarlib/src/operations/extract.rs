@@ -25,7 +25,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::Xxh3;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone)]
 pub struct ExtractedBlock {
@@ -2144,6 +2144,12 @@ fn extract_archive_impl(
                                     as Box<dyn std::error::Error + Send + Sync>);
                             }
                         };
+                        if group
+                            .first()
+                            .is_some_and(|(_, source)| source.blocks.len() == 1)
+                        {
+                            reader.clear_block_cache();
+                        }
                         for (target, source) in group {
                             extract_regular_file(
                                 reader,
@@ -2270,9 +2276,25 @@ fn extraction_worker_error(
     Box::new(ExtractionFailure::from_send_sync(error))
 }
 
+/// Decoded block held by a worker. Blocks decoded from encrypted data are
+/// wiped on drop. Plaintext blocks skip the wipe, which costs measurable time
+/// when very many small blocks pass through the cache.
+struct CachedBlock {
+    contents: Vec<u8>,
+    wipe: bool,
+}
+
+impl Drop for CachedBlock {
+    fn drop(&mut self) {
+        if self.wipe {
+            self.contents.zeroize();
+        }
+    }
+}
+
 struct ExtractionReader {
     archive: File,
-    block_cache: HashMap<u64, Zeroizing<Vec<u8>>>,
+    block_cache: HashMap<u64, CachedBlock>,
     block_cache_order: VecDeque<u64>,
     block_cache_bytes: usize,
     #[cfg(unix)]
@@ -2307,7 +2329,7 @@ impl ExtractionReader {
         {
             let parent = target.parent().unwrap_or(destination);
             if !self.directory_cache.contains_key(parent) {
-                let directory = open_parent_directory(destination, target, false)?;
+                let directory = open_parent_directory_for_creation(destination, target)?;
                 if self.directory_cache.len() == MAX_CACHED_EXTRACTION_DIRECTORIES
                     && let Some(oldest) = self.directory_cache_order.pop_front()
                 {
@@ -2331,7 +2353,19 @@ impl ExtractionReader {
         }
     }
 
-    fn cache_decoded_block(&mut self, offset: u64, contents: Vec<u8>) -> Result<(), Vec<u8>> {
+    /// Drops decoded blocks that no later file in this worker can reuse.
+    fn clear_block_cache(&mut self) {
+        self.block_cache.clear();
+        self.block_cache_order.clear();
+        self.block_cache_bytes = 0;
+    }
+
+    fn cache_decoded_block(
+        &mut self,
+        offset: u64,
+        contents: Vec<u8>,
+        wipe: bool,
+    ) -> Result<(), Vec<u8>> {
         if contents.len() > MAX_WORKER_EXTRACTION_CACHE_BYTES {
             return Err(contents);
         }
@@ -2340,12 +2374,13 @@ impl ExtractionReader {
                 break;
             };
             if let Some(evicted) = self.block_cache.remove(&oldest) {
-                self.block_cache_bytes -= evicted.len();
+                self.block_cache_bytes -= evicted.contents.len();
             }
         }
         self.block_cache_bytes += contents.len();
         self.block_cache_order.push_back(offset);
-        self.block_cache.insert(offset, Zeroizing::new(contents));
+        self.block_cache
+            .insert(offset, CachedBlock { contents, wipe });
         Ok(())
     }
 }
@@ -2382,14 +2417,15 @@ fn extract_regular_file(
                 block,
                 reader.validate_blocks,
             )?;
-            if let Err(contents) = reader.cache_decoded_block(block.offset, decoded) {
+            let wipe = block.dek.is_some();
+            if let Err(contents) = reader.cache_decoded_block(block.offset, decoded, wipe) {
                 uncached = Some(Zeroizing::new(contents));
             }
         }
         let contents: &[u8] = reader
             .block_cache
             .get(&block.offset)
-            .map(|contents| contents.as_slice())
+            .map(|cached| cached.contents.as_slice())
             .or(uncached.as_deref().map(Vec::as_slice))
             .expect("decoded block is available");
         if contents.len() != block.uncompressed_size {
@@ -2506,7 +2542,7 @@ fn decode_extraction_block_with_validation(
             false,
         )?
     } else {
-        frame.uncompressed_with_checksum_validation(
+        frame.into_uncompressed_with_checksum_validation(
             CommitValidationLimits::default().max_uncompressed_block_size,
             false,
         )?
@@ -2609,14 +2645,13 @@ fn validate_extraction_frame(
             ));
         };
         frame
-            .uncompressed_encrypted(
+            .encrypted_decoded_size(
                 commit_header,
                 key,
                 algorithm,
                 limits.max_uncompressed_block_size,
             )
             .map_err(ExtractionFailure::wrap)?
-            .len()
     } else if frame.flags & crate::BLOCK_FLAG_UNCOMPRESSED != 0 {
         if frame.payload.len() > limits.max_uncompressed_block_size {
             return Err(ExtractionFailure::wrap(crate::FramingError::InvalidSize));
@@ -5971,9 +6006,7 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("block changed"));
 
-        reader.block_cache.clear();
-        reader.block_cache_order.clear();
-        reader.block_cache_bytes = 0;
+        reader.clear_block_cache();
         let mut changed = source.clone();
         changed.blocks[0].block_index += 1;
         let error = extract_regular_file(
@@ -6018,9 +6051,7 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("decoded size mismatch"));
 
-        reader.block_cache.clear();
-        reader.block_cache_order.clear();
-        reader.block_cache_bytes = 0;
+        reader.clear_block_cache();
         let mut changed = source.clone();
         changed.entry.offset_in_block = Some(u32::MAX);
         let error = extract_regular_file(
@@ -6075,12 +6106,14 @@ mod tests {
             reader.validate_blocks,
         )
         .unwrap();
-        reader.cache_decoded_block(block.offset, decoded).unwrap();
+        reader
+            .cache_decoded_block(block.offset, decoded, false)
+            .unwrap();
         assert!(reader.block_cache.contains_key(&offset));
         assert_eq!(reader.block_cache.len(), 1);
         assert_eq!(reader.block_cache_bytes, b"shared block".len());
         assert_eq!(
-            reader.block_cache.get(&offset).unwrap().as_slice(),
+            reader.block_cache.get(&offset).unwrap().contents.as_slice(),
             b"shared block"
         );
     }
@@ -6118,7 +6151,9 @@ mod tests {
                 reader.validate_blocks,
             )
             .unwrap();
-            reader.cache_decoded_block(block.offset, decoded).unwrap();
+            reader
+                .cache_decoded_block(block.offset, decoded, false)
+                .unwrap();
         }
         assert!(!reader.block_cache.contains_key(&first_offset));
         assert!(reader.block_cache.contains_key(&second_offset));
