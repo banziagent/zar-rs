@@ -24,6 +24,8 @@ use sevenz_turbo::encoder_options::{
 use sevenz_turbo::{EncoderConfiguration, EncoderMethod};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+#[cfg(not(target_os = "wasi"))]
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "wasi"))]
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -35,6 +37,11 @@ const EXPORT_READ_CHUNK_SIZE: usize = 256 * 1024;
 
 #[cfg(feature = "archive-export")]
 const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
+
+#[cfg(feature = "archive-export")]
+const TAR_XZ_BLOCK_SIZE: u64 = 32 * 1024 * 1024;
+#[cfg(feature = "archive-export")]
+const TAR_XZ_MAX_WORKERS: usize = 64;
 
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_SOLID_FOLDER_SIZE: u64 = 1024 * 1024 * 1024;
@@ -408,6 +415,60 @@ fn seven_zip_folder_threads(
         .unwrap_or(thread_budget)
         .min(thread_budget)
         .max(1)
+}
+
+fn tar_xz_options(compression_level: u8, block_size: Option<u64>) -> lzma_rust2::XzOptions {
+    let mut options = lzma_rust2::XzOptions::with_preset(u32::from(compression_level));
+    options.set_block_size(block_size.and_then(NonZeroU64::new));
+    options
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn tar_xz_worker_count(compression_level: u8) -> usize {
+    tar_xz_worker_count_for(
+        compression_level,
+        available_memory_bytes(),
+        available_compression_workers(),
+    )
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn tar_xz_worker_count_for(
+    compression_level: u8,
+    available_memory: usize,
+    requested_workers: usize,
+) -> usize {
+    if compression_level == 0 {
+        return 1;
+    }
+    super::common::select_compression_workers(
+        TAR_XZ_BLOCK_SIZE as usize,
+        available_memory,
+        requested_workers,
+    )
+    .min(TAR_XZ_MAX_WORKERS)
+}
+
+#[cfg(target_os = "wasi")]
+fn tar_xz_writer(file: File, compression_level: u8) -> io::Result<TarWriter> {
+    let options = tar_xz_options(compression_level, None);
+    Ok(TarWriter::Xz(lzma_rust2::XzWriter::new(file, options)?))
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn tar_xz_writer(file: File, compression_level: u8) -> io::Result<TarWriter> {
+    let workers = tar_xz_worker_count(compression_level);
+    if workers > 1 {
+        let options = tar_xz_options(compression_level, Some(TAR_XZ_BLOCK_SIZE));
+        Ok(TarWriter::XzMt(lzma_rust2::XzWriterMt::new(
+            file,
+            options,
+            u32::try_from(workers).unwrap_or(TAR_XZ_MAX_WORKERS as u32),
+        )?))
+    } else {
+        let options = tar_xz_options(compression_level, None);
+        Ok(TarWriter::Xz(lzma_rust2::XzWriter::new(file, options)?))
+    }
 }
 
 #[cfg(feature = "archive-export")]
@@ -1916,6 +1977,8 @@ enum TarWriter {
     Gzip(flate2::write::GzEncoder<File>),
     Bzip2(bzip2::write::BzEncoder<File>),
     Xz(lzma_rust2::XzWriter<File>),
+    #[cfg(not(target_os = "wasi"))]
+    XzMt(lzma_rust2::XzWriterMt<File>),
     Zstandard(zstd::stream::write::Encoder<'static, File>),
     Copy(File),
 }
@@ -1926,6 +1989,8 @@ impl Write for TarWriter {
             Self::Gzip(writer) => writer.write(bytes),
             Self::Bzip2(writer) => writer.write(bytes),
             Self::Xz(writer) => writer.write(bytes),
+            #[cfg(not(target_os = "wasi"))]
+            Self::XzMt(writer) => writer.write(bytes),
             Self::Zstandard(writer) => writer.write(bytes),
             Self::Copy(writer) => writer.write(bytes),
         }
@@ -1936,6 +2001,8 @@ impl Write for TarWriter {
             Self::Gzip(writer) => writer.flush(),
             Self::Bzip2(writer) => writer.flush(),
             Self::Xz(writer) => writer.flush(),
+            #[cfg(not(target_os = "wasi"))]
+            Self::XzMt(writer) => writer.flush(),
             Self::Zstandard(writer) => writer.flush(),
             Self::Copy(writer) => writer.flush(),
         }
@@ -1952,6 +2019,10 @@ impl TarWriter {
                 writer.finish()?;
             }
             Self::Xz(writer) => {
+                writer.finish()?;
+            }
+            #[cfg(not(target_os = "wasi"))]
+            Self::XzMt(writer) => {
                 writer.finish()?;
             }
             Self::Zstandard(writer) => {
@@ -2012,10 +2083,7 @@ fn write_tar(
             file,
             bzip2::Compression::new(u32::from(compression_level)),
         )),
-        ExportCompressionMethod::Xz => TarWriter::Xz(lzma_rust2::XzWriter::new(
-            file,
-            lzma_rust2::XzOptions::with_preset(u32::from(compression_level)),
-        )?),
+        ExportCompressionMethod::Xz => tar_xz_writer(file, compression_level)?,
         ExportCompressionMethod::Zstandard => TarWriter::Zstandard(
             zstd::stream::write::Encoder::new(file, i32::from(compression_level))?,
         ),
@@ -2411,6 +2479,20 @@ mod tests {
                 "round trip failed for .{extension}"
             );
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn tar_xz_worker_budget_is_parallel_but_memory_bounded() {
+        assert_eq!(tar_xz_worker_count_for(0, usize::MAX, 16), 1);
+        let workers = tar_xz_worker_count_for(6, 8 * 1024 * 1024 * 1024, 16);
+        assert!(
+            workers > 1,
+            "TAR.XZ should use multiple workers on a multicore host"
+        );
+        assert!(workers <= TAR_XZ_MAX_WORKERS);
+        assert_eq!(tar_xz_worker_count_for(6, 1, 16), 1);
+        assert!(tar_xz_worker_count_for(6, 512 * 1024 * 1024, 16) < 16);
     }
 
     #[test]
