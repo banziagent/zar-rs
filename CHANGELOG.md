@@ -36,6 +36,7 @@ until a version is released.
 ### Optimized
 
 - Accelerated direct 7z creation with LZMA2 parallelism up to the available CPU budget, memory-capped worker counts, batched independent files, and bounded solid folders.
+- Parallelized TAR.XZ output with bounded XZ block workers on native targets.
 
 ### Fixed
 
