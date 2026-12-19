@@ -57,6 +57,33 @@ Use the **zarg GUI** to try compression settings on an existing archive, the
 **comparison script** to compare archive formats, or the **streaming test** to
 measure transfers over a rate-limited Linux loopback.
 
+### Quick native-tool extraction and creation benchmark
+
+For a smaller comparison focused on the bundled precompiled kernel archive,
+run:
+
+```sh
+python scripts/benchmark_extract_create.py
+```
+
+The script uses `testdata/linux-6.18.67-built.zar` by default and writes
+`doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. It measures
+creation of ZIP, 7z, TAR.GZ, TAR.XZ, and ZAR; and extraction of those formats
+using their command-line tools plus `zarc`'s import/extract path. If `rar` is
+installed, it also prepares a RAR archive and measures extraction with
+`unrar`/`rar` and `zarc`. RAR creation is deliberately outside the timed
+creation comparison. The script validates regular-file paths and sizes after
+each extraction, supports `--iterations`, `--archive`, `--zarc`, and `--report`,
+and marks unavailable format/tool combinations as skipped in the report.
+
+Before preparing the source tree or running any benchmark, it checks for
+`zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`. If any are missing, it prints
+the complete missing-tool list and exits with an error. `unrar` is optional;
+when absent, the installed `rar` binary's `x` command is used for extraction.
+
+For example, use `python scripts/benchmark_extract_create.py --iterations 3`
+to collect three wall-clock samples per case.
+
 ### Test streaming bandwidth on Linux
 
 From the repository root, run:
