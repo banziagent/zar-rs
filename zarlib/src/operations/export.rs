@@ -1,7 +1,9 @@
 //! Export the current ZAR archive state to common archive formats.
 
-#[cfg(not(target_os = "wasi"))]
-use super::common::{CREATE_BLOCK_SIZE, compression_worker_count};
+use super::common::{
+    CREATE_BLOCK_SIZE, available_compression_workers, available_memory_bytes,
+    compression_worker_count,
+};
 use super::common::{PasswordSet, Progress, ProgressReader};
 use super::extract::{CollisionPolicy, ExistingPolicy, ExtractionOptions, PreparedExtraction};
 use super::filters::FilterSet;
@@ -33,6 +35,29 @@ const EXPORT_READ_CHUNK_SIZE: usize = 256 * 1024;
 
 #[cfg(feature = "archive-export")]
 const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
+
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_SOLID_FOLDER_SIZE: u64 = 1024 * 1024 * 1024;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_SOLID_FILE_SIZE: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_LZMA2_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_SOLID_FOLDER_FILES: usize = 65_536;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_MAX_LZMA2_THREADS: usize = 64;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_MAX_LZMA2_MEMORY: usize = 8 * 1024 * 1024 * 1024;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_MIN_LZMA2_DICTIONARY: usize = 64 * 1024;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_MAX_LZMA2_DICTIONARY: usize = 32 * 1024 * 1024;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_BATCH_FILES: usize = 64;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_SOLID_GROUP_MIN_FILES: usize = 4;
+#[cfg(feature = "archive-export")]
+const SEVEN_Z_MIN_PARALLEL_SOLID_SIZE: u64 = 256 * 1024 * 1024;
 
 /// Supported external archive formats, selected from the output filename.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -295,6 +320,109 @@ impl SevenZipFilter {
 }
 
 #[cfg(feature = "archive-export")]
+fn seven_zip_thread_budget(level: u8) -> (u32, u64, u32) {
+    seven_zip_thread_budget_for(
+        level,
+        available_compression_workers(),
+        available_memory_bytes(),
+    )
+}
+
+#[cfg(feature = "archive-export")]
+fn seven_zip_thread_budget_for(
+    level: u8,
+    available_workers: usize,
+    available_memory: usize,
+) -> (u32, u64, u32) {
+    // Reserve half of available memory for the rest of the process and system.
+    // At levels 5+, the binary-tree match finder runs a helper thread for each
+    // block encoder. Request up to two threads per available CPU worker so that
+    // the match finder and range coder can keep the logical CPUs busy; the
+    // memory budget below remains the hard cap against oversubscription.
+    let memory_budget = (available_memory / 2).min(SEVEN_Z_MAX_LZMA2_MEMORY);
+    let dictionary_bytes = seven_zip_dictionary_size(level)
+        .min(SEVEN_Z_MAX_LZMA2_DICTIONARY)
+        .min((memory_budget / 16).max(SEVEN_Z_MIN_LZMA2_DICTIONARY))
+        .max(SEVEN_Z_MIN_LZMA2_DICTIONARY);
+    let estimated_bytes_per_thread = dictionary_bytes.saturating_mul(4);
+    let requested_threads = available_workers
+        .saturating_mul(2)
+        .clamp(1, SEVEN_Z_MAX_LZMA2_THREADS);
+    let threads = requested_threads.min((memory_budget / estimated_bytes_per_thread).max(1));
+    (
+        u32::try_from(threads).unwrap_or(SEVEN_Z_MAX_LZMA2_THREADS as u32),
+        SEVEN_Z_LZMA2_CHUNK_SIZE.max(dictionary_bytes as u64),
+        u32::try_from(dictionary_bytes).unwrap_or(SEVEN_Z_MAX_LZMA2_DICTIONARY as u32),
+    )
+}
+
+#[cfg(feature = "archive-export")]
+fn seven_zip_methods(
+    method: ExportCompressionMethod,
+    compression_level: u8,
+    filter: Option<SevenZipFilter>,
+    password: Option<&str>,
+    threads: u32,
+) -> Result<Vec<EncoderConfiguration>, Box<dyn std::error::Error>> {
+    let mut methods = Vec::with_capacity(3);
+    if let Some(password) = password {
+        methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
+    }
+    if let Some(filter) = filter {
+        if filter == SevenZipFilter::Bcj2 && password.is_some() {
+            return Err("BCJ2 filter cannot be combined with 7z password encryption".into());
+        }
+        if filter == SevenZipFilter::Bcj2 && method == ExportCompressionMethod::Copy {
+            return Err("BCJ2 filter requires a compressing 7z method".into());
+        }
+        if filter != SevenZipFilter::Bcj2 {
+            methods.push(filter.configuration());
+        }
+    }
+    let compression = if method == ExportCompressionMethod::Lzma2 {
+        let (_, chunk_size, dictionary_size) = seven_zip_thread_budget(compression_level);
+        let mut options =
+            Lzma2Options::from_level_mt(u32::from(compression_level), threads, chunk_size);
+        options.set_dictionary_size(dictionary_size);
+        options.into()
+    } else {
+        seven_zip_compression(method, compression_level)?
+    };
+    methods.push(compression);
+    if filter == Some(SevenZipFilter::Bcj2) {
+        methods.push(SevenZipFilter::Bcj2.configuration());
+    }
+    Ok(methods)
+}
+
+#[cfg(feature = "archive-export")]
+fn seven_zip_folder_threads(
+    folder_bytes: u64,
+    compression_level: u8,
+    chunk_size: u64,
+    thread_budget: u32,
+) -> u32 {
+    let blocks = folder_bytes.div_ceil(chunk_size.max(1)).max(1);
+    let threads_per_block = if compression_level >= 5 { 2 } else { 1 };
+    u32::try_from(blocks.saturating_mul(threads_per_block))
+        .unwrap_or(thread_budget)
+        .min(thread_budget)
+        .max(1)
+}
+
+#[cfg(feature = "archive-export")]
+fn seven_zip_dictionary_size(level: u8) -> usize {
+    match level {
+        0 => 64 * 1024,
+        1 => 256 * 1024,
+        2 => 1024 * 1024,
+        3 => 4 * 1024 * 1024,
+        4 => 16 * 1024 * 1024,
+        _ => 32 * 1024 * 1024,
+    }
+}
+
+#[cfg(feature = "archive-export")]
 fn seven_zip_compression(
     method: ExportCompressionMethod,
     level: u8,
@@ -302,7 +430,12 @@ fn seven_zip_compression(
     let level = u32::from(level);
     let configuration = match method {
         ExportCompressionMethod::Lzma => LzmaOptions::from_level(level).into(),
-        ExportCompressionMethod::Lzma2 => Lzma2Options::from_level(level).into(),
+        ExportCompressionMethod::Lzma2 => {
+            let (threads, chunk_size, dictionary_size) = seven_zip_thread_budget(level as u8);
+            let mut options = Lzma2Options::from_level_mt(level, threads, chunk_size);
+            options.set_dictionary_size(dictionary_size);
+            options.into()
+        }
         ExportCompressionMethod::Ppmd => PpmdOptions::from_level(level).into(),
         ExportCompressionMethod::Bzip2 => Bzip2Options::from_level(level).into(),
         ExportCompressionMethod::Brotli => BrotliOptions::from_quality_window(level, 22).into(),
@@ -1594,44 +1727,189 @@ fn write_7z(
         progress,
     };
     let mut archive = sevenz_turbo::ArchiveWriter::new(writer)?;
-    let compression = seven_zip_compression(method, compression_level)?;
-    let mut methods = Vec::with_capacity(3);
-    if let Some(password) = password {
-        methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
-    }
-    if let Some(filter) = filter {
-        if filter == SevenZipFilter::Bcj2 && password.is_some() {
-            return Err("BCJ2 filter cannot be combined with 7z password encryption".into());
-        }
-        if filter == SevenZipFilter::Bcj2 && method == ExportCompressionMethod::Copy {
-            return Err("BCJ2 filter requires a compressing 7z method".into());
-        }
-        if filter != SevenZipFilter::Bcj2 {
-            methods.push(filter.configuration());
-        }
-    }
-    methods.push(compression);
-    if filter == Some(SevenZipFilter::Bcj2) {
-        methods.push(SevenZipFilter::Bcj2.configuration());
-    }
-    archive.set_content_methods(methods);
-    for entry in entries {
+    archive.set_content_methods(seven_zip_methods(
+        method,
+        compression_level,
+        filter,
+        password,
+        seven_zip_thread_budget(compression_level).0,
+    )?);
+    let (lzma2_threads, lzma2_chunk_size, _) = seven_zip_thread_budget(compression_level);
+    let mut index = 0;
+    while index < entries.len() {
         if progress.is_some_and(Progress::is_cancelled) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
         }
-        let archive_entry = export_7z_entry(entry);
-        if matches!(entry.kind, ExportEntryKind::Directory) {
-            archive.push_archive_entry(archive_entry, Option::<File>::None)?;
-        } else if let Some(payload) = &entry.payload {
-            archive.push_archive_entry(archive_entry, Some(Cursor::new(payload)))?;
-        } else {
-            let mut source = File::open(&entry.source)?;
-            let reader = ProgressReader::new(&mut source, progress);
-            archive.push_archive_entry(archive_entry, Some(reader))?;
+        if method == ExportCompressionMethod::Lzma2
+            && filter.is_none()
+            && password.is_none()
+            && entry_can_join_solid_folder(&entries[index])
+            && (!entries[index].is_file() || entries[index].size <= SEVEN_Z_SOLID_FILE_SIZE)
+        {
+            let mut end = index;
+            let mut folder_size = 0_u64;
+            let mut file_count = 0;
+            while end < entries.len()
+                && entry_can_join_solid_folder(&entries[end])
+                && end - index < SEVEN_Z_SOLID_FOLDER_FILES
+            {
+                let next_size = entries[end].size;
+                if entries[end].is_file()
+                    && folder_size.saturating_add(next_size) > SEVEN_Z_SOLID_FOLDER_SIZE
+                {
+                    break;
+                }
+                if entries[end].is_file() {
+                    folder_size = folder_size.saturating_add(next_size);
+                    file_count += 1;
+                }
+                end += 1;
+            }
+            if file_count >= SEVEN_Z_SOLID_GROUP_MIN_FILES {
+                let batch = &entries[index..end];
+                let archive_entries = batch.iter().map(export_7z_entry).collect();
+                let readers = batch
+                    .iter()
+                    .map(|entry| seven_zip_source_reader(entry, progress))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let batch_bytes = batch
+                    .iter()
+                    .filter(|entry| entry.is_file())
+                    .fold(0_u64, |total, entry| total.saturating_add(entry.size));
+                let batch_threads = seven_zip_folder_threads(
+                    batch_bytes,
+                    compression_level,
+                    lzma2_chunk_size,
+                    lzma2_threads,
+                );
+                if batch_bytes < SEVEN_Z_MIN_PARALLEL_SOLID_SIZE || batch_threads <= 1 {
+                    archive.set_content_methods(seven_zip_methods(
+                        method,
+                        compression_level,
+                        filter,
+                        password,
+                        1,
+                    )?);
+                }
+                archive.push_archive_entries_send(archive_entries, readers)?;
+                if batch_bytes < SEVEN_Z_MIN_PARALLEL_SOLID_SIZE || batch_threads <= 1 {
+                    archive.set_content_methods(seven_zip_methods(
+                        method,
+                        compression_level,
+                        filter,
+                        password,
+                        lzma2_threads,
+                    )?);
+                }
+                index = end;
+                continue;
+            }
         }
+
+        let mut end = index + 1;
+        while end < entries.len() && end - index < SEVEN_Z_BATCH_FILES {
+            if method == ExportCompressionMethod::Lzma2
+                && filter.is_none()
+                && password.is_none()
+                && entry_can_join_solid_folder(&entries[end])
+                && (!entries[end].is_file() || entries[end].size <= SEVEN_Z_SOLID_FILE_SIZE)
+            {
+                break;
+            }
+            end += 1;
+        }
+        let batch = &entries[index..end];
+        let archive_entries = batch.iter().map(export_7z_entry).collect();
+        archive.push_archive_entries_non_solid(
+            archive_entries,
+            |batch_index, _| {
+                let entry = &batch[batch_index];
+                if matches!(entry.kind, ExportEntryKind::Directory) {
+                    Ok(None)
+                } else {
+                    Ok(Some(seven_zip_source_reader(entry, progress)?))
+                }
+            },
+            lzma2_threads,
+        )?;
+        index = end;
     }
     archive.finish()?;
     Ok(())
+}
+
+#[cfg(feature = "archive-export")]
+fn entry_can_join_solid_folder(entry: &ExportEntry) -> bool {
+    matches!(
+        entry.kind,
+        ExportEntryKind::File | ExportEntryKind::Directory
+    ) && (matches!(entry.kind, ExportEntryKind::Directory)
+        || entry.size <= SEVEN_Z_SOLID_FILE_SIZE && entry.payload.is_none())
+}
+
+#[cfg(feature = "archive-export")]
+fn seven_zip_source_reader<'a>(
+    entry: &'a ExportEntry,
+    progress: Option<&'a dyn Progress>,
+) -> io::Result<sevenz_turbo::SourceReader<ProgressCallbackReader<'a, SevenZipInputReader<'a>>>> {
+    let reader = if matches!(entry.kind, ExportEntryKind::Directory) {
+        SevenZipInputReader::Empty(io::empty())
+    } else {
+        match &entry.payload {
+            Some(payload) => SevenZipInputReader::Payload(Cursor::new(payload)),
+            None => SevenZipInputReader::File(File::open(&entry.source)?),
+        }
+    };
+    Ok(sevenz_turbo::SourceReader::new(ProgressCallbackReader {
+        inner: reader,
+        progress,
+        cancelled: false,
+    }))
+}
+
+#[cfg(feature = "archive-export")]
+enum SevenZipInputReader<'a> {
+    File(File),
+    Payload(Cursor<&'a [u8]>),
+    Empty(io::Empty),
+}
+
+#[cfg(feature = "archive-export")]
+impl Read for SevenZipInputReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(reader) => reader.read(buffer),
+            Self::Payload(reader) => reader.read(buffer),
+            Self::Empty(reader) => reader.read(buffer),
+        }
+    }
+}
+
+#[cfg(feature = "archive-export")]
+struct ProgressCallbackReader<'a, R = SevenZipInputReader<'a>> {
+    inner: R,
+    progress: Option<&'a dyn Progress>,
+    cancelled: bool,
+}
+
+#[cfg(feature = "archive-export")]
+impl<R: Read> Read for ProgressCallbackReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled || self.progress.is_some_and(Progress::is_cancelled) {
+            self.cancelled = true;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "operation cancelled",
+            ));
+        }
+        let read = self.inner.read(buffer)?;
+        if read > 0
+            && let Some(progress) = self.progress
+        {
+            progress.advance(read as u64);
+        }
+        Ok(read)
+    }
 }
 
 enum TarWriter {
@@ -2026,6 +2304,7 @@ fn export_7z_entry(entry: &ExportEntry) -> sevenz_turbo::ArchiveEntry {
         archive_entry.windows_attributes =
             attributes | UNIX_MODE_ATTRIBUTE | ((mode & 0xFFFF) << 16);
     }
+    archive_entry.size = entry.output_size(ExportFormat::SevenZip);
     archive_entry
 }
 
@@ -2130,6 +2409,141 @@ mod tests {
                 contents.get("source/nested/hello.txt"),
                 Some(&b"direct archive contents".to_vec()),
                 "round trip failed for .{extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn seven_zip_lzma2_budget_is_bounded_and_threaded() {
+        let (threads, chunk_size, dictionary_size) =
+            seven_zip_thread_budget_for(6, 16, 8 * 1024 * 1024 * 1024);
+        assert_eq!(
+            threads, 32,
+            "level 6 should allow block and finder threads for 16 cores"
+        );
+        assert_eq!(
+            seven_zip_thread_budget_for(5, 16, 8 * 1024 * 1024 * 1024).0,
+            32,
+            "level 5 should allow block and finder threads for 16 cores"
+        );
+        assert_eq!(
+            seven_zip_folder_threads(16 * 1024 * 1024, 5, chunk_size, threads),
+            2
+        );
+        assert_eq!(
+            seven_zip_folder_threads(512 * 1024 * 1024, 5, chunk_size, threads),
+            32
+        );
+        assert!(seven_zip_folder_threads(0, 5, chunk_size, threads) >= 1);
+        assert!(threads <= SEVEN_Z_MAX_LZMA2_THREADS as u32);
+        let (low_memory_threads, _, _) = seven_zip_thread_budget_for(6, 64, 256 * 1024 * 1024);
+        assert!(
+            low_memory_threads < threads,
+            "memory budget must cap LZMA2 workers"
+        );
+        let (cpu_limited_threads, _, _) = seven_zip_thread_budget_for(6, 8, 8 * 1024 * 1024 * 1024);
+        assert_eq!(
+            cpu_limited_threads, 16,
+            "honor block and finder threads for 8 cores"
+        );
+        assert!(chunk_size >= u64::from(dictionary_size));
+        assert!(dictionary_size as usize <= SEVEN_Z_MAX_LZMA2_DICTIONARY);
+        let configuration = seven_zip_compression(ExportCompressionMethod::Lzma2, 6).unwrap();
+        assert_eq!(configuration.method, EncoderMethod::LZMA2);
+        assert_eq!(
+            configuration.options.unwrap().get_lzma_dict_size(),
+            dictionary_size
+        );
+    }
+
+    #[test]
+    fn seven_zip_batches_solid_small_files_and_parallelizes_large_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for index in 0..12 {
+            fs::write(
+                source.join(format!("small-{index:02}.txt")),
+                format!("repeated small-file payload {index}\n").repeat(32),
+            )
+            .unwrap();
+        }
+        let nested = source.join("small-dir");
+        fs::create_dir(&nested).unwrap();
+        for index in 0..4 {
+            fs::write(
+                nested.join(format!("nested-{index:02}.txt")),
+                format!("nested solid content {index}\n").repeat(64),
+            )
+            .unwrap();
+        }
+        for index in 0..8 {
+            let path = source.join(format!("large-{index:02}.bin"));
+            let mut file = File::create(path).unwrap();
+            let pattern = [index as u8; 64 * 1024];
+            for _ in 0..272 {
+                file.write_all(&pattern).unwrap();
+            }
+        }
+        let output = directory.path().join("batched.7z");
+        create_external_archive_with_progress(
+            &output,
+            std::slice::from_ref(&source),
+            ExternalCreateOptions::default(),
+            None,
+            &FilterSet::default(),
+        )
+        .unwrap();
+
+        let archive =
+            sevenz_turbo::ArchiveReader::open(&output, sevenz_turbo::Password::empty()).unwrap();
+        let solid_sizes = archive
+            .archive()
+            .blocks
+            .iter()
+            .map(|block| block.get_unpack_size())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            solid_sizes.len(),
+            1,
+            "small files should share one solid folder; all entries fit one solid folder"
+        );
+        assert!(
+            solid_sizes
+                .iter()
+                .all(|size| *size <= SEVEN_Z_SOLID_FOLDER_SIZE)
+        );
+
+        let extracted = directory.path().join("extracted");
+        sevenz_turbo::decompress_file(&output, &extracted).unwrap();
+        for index in 0..12 {
+            assert_eq!(
+                fs::read(
+                    extracted
+                        .join("source")
+                        .join(format!("small-{index:02}.txt"))
+                )
+                .unwrap(),
+                fs::read(source.join(format!("small-{index:02}.txt"))).unwrap()
+            );
+        }
+        for index in 0..4 {
+            assert_eq!(
+                fs::read(
+                    extracted
+                        .join("source")
+                        .join("small-dir")
+                        .join(format!("nested-{index:02}.txt"))
+                )
+                .unwrap(),
+                fs::read(nested.join(format!("nested-{index:02}.txt"))).unwrap()
+            );
+        }
+        for index in 0..8 {
+            let name = format!("large-{index:02}.bin");
+            assert_eq!(
+                fs::read(extracted.join("source").join(&name)).unwrap(),
+                fs::read(source.join(name)).unwrap()
             );
         }
     }

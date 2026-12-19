@@ -25,10 +25,17 @@ until a version is released.
 - Update all bindings to be on par with zarlib.
 - Add API documentation to all bindings.
 - Add some fuzz testing for zarlib.
+- Added direct creation of ZIP, 7z, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ archives from source paths with `zarc create`, without an intermediate ZAR archive.
+- Extended the extraction/creation benchmark to compare native tools with `zarc create` for every supported direct archive output type.
+
 
 ### Changed
 
 - Improved installer for MacOS.
+
+### Optimized
+
+- Accelerated direct 7z creation with LZMA2 parallelism up to the available CPU budget, memory-capped worker counts, batched independent files, and bounded solid folders.
 
 ### Fixed
 
