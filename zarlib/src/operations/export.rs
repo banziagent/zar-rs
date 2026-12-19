@@ -11,6 +11,12 @@ use super::pipeline::{TreeEntry, TreeEntryKind, archive_prefix, filter_tree_entr
 #[cfg(not(target_os = "wasi"))]
 use super::worker_priority::{worker_pool, worker_priority};
 use crate::{DeviceKind, TocEntry};
+#[cfg(all(feature = "archive-export", not(target_os = "wasi")))]
+use gzp::ZWriter;
+#[cfg(all(feature = "archive-export", not(target_os = "wasi")))]
+use gzp::deflate::Gzip;
+#[cfg(all(feature = "archive-export", not(target_os = "wasi")))]
+use gzp::par::compress::{ParCompress, ParCompressBuilder};
 #[cfg(feature = "archive-export")]
 use omnizip_codecs::Codec;
 #[cfg(not(target_os = "wasi"))]
@@ -42,6 +48,8 @@ const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
 const TAR_XZ_BLOCK_SIZE: u64 = 32 * 1024 * 1024;
 #[cfg(feature = "archive-export")]
 const TAR_XZ_MAX_WORKERS: usize = 64;
+#[cfg(feature = "archive-export")]
+const TAR_GZIP_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_SOLID_FOLDER_SIZE: u64 = 1024 * 1024 * 1024;
@@ -415,6 +423,60 @@ fn seven_zip_folder_threads(
         .unwrap_or(thread_budget)
         .min(thread_budget)
         .max(1)
+}
+
+fn tar_gzip_worker_count(compression_level: u8) -> usize {
+    tar_gzip_worker_count_for(
+        compression_level,
+        available_memory_bytes(),
+        available_compression_workers(),
+    )
+}
+
+fn tar_gzip_worker_count_for(
+    compression_level: u8,
+    available_memory: usize,
+    requested_workers: usize,
+) -> usize {
+    if compression_level == 0 {
+        return 1;
+    }
+    super::common::select_compression_workers(
+        TAR_GZIP_BLOCK_SIZE,
+        available_memory,
+        requested_workers,
+    )
+    .min(TAR_XZ_MAX_WORKERS)
+}
+
+fn tar_gzip_writer(file: File, compression_level: u8) -> io::Result<TarWriter> {
+    let workers = tar_gzip_worker_count(compression_level);
+    #[cfg(target_os = "wasi")]
+    {
+        let _ = workers;
+        Ok(TarWriter::Gzip(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::new(u32::from(compression_level)),
+        )))
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        if workers > 1 {
+            let compressor = ParCompressBuilder::<Gzip>::new()
+                .compression_level(gzp::Compression::new(u32::from(compression_level)))
+                .buffer_size(gzp::BUFSIZE.saturating_mul(8))
+                .map_err(io::Error::other)?
+                .num_threads(workers)
+                .map_err(io::Error::other)?
+                .from_writer(file);
+            Ok(TarWriter::GzipMt(compressor))
+        } else {
+            Ok(TarWriter::Gzip(flate2::write::GzEncoder::new(
+                file,
+                flate2::Compression::new(u32::from(compression_level)),
+            )))
+        }
+    }
 }
 
 fn tar_xz_options(compression_level: u8, block_size: Option<u64>) -> lzma_rust2::XzOptions {
@@ -1975,6 +2037,8 @@ impl<R: Read> Read for ProgressCallbackReader<'_, R> {
 
 enum TarWriter {
     Gzip(flate2::write::GzEncoder<File>),
+    #[cfg(not(target_os = "wasi"))]
+    GzipMt(ParCompress<'static, Gzip, File>),
     Bzip2(bzip2::write::BzEncoder<File>),
     Xz(lzma_rust2::XzWriter<File>),
     #[cfg(not(target_os = "wasi"))]
@@ -1987,6 +2051,8 @@ impl Write for TarWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
             Self::Gzip(writer) => writer.write(bytes),
+            #[cfg(not(target_os = "wasi"))]
+            Self::GzipMt(writer) => writer.write(bytes),
             Self::Bzip2(writer) => writer.write(bytes),
             Self::Xz(writer) => writer.write(bytes),
             #[cfg(not(target_os = "wasi"))]
@@ -1999,6 +2065,8 @@ impl Write for TarWriter {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Gzip(writer) => writer.flush(),
+            #[cfg(not(target_os = "wasi"))]
+            Self::GzipMt(writer) => writer.flush(),
             Self::Bzip2(writer) => writer.flush(),
             Self::Xz(writer) => writer.flush(),
             #[cfg(not(target_os = "wasi"))]
@@ -2014,6 +2082,10 @@ impl TarWriter {
         match self {
             Self::Gzip(writer) => {
                 writer.finish()?;
+            }
+            #[cfg(not(target_os = "wasi"))]
+            Self::GzipMt(mut writer) => {
+                writer.finish().map_err(io::Error::other)?;
             }
             Self::Bzip2(writer) => {
                 writer.finish()?;
@@ -2075,10 +2147,7 @@ fn write_tar(
         return write_tar_lzma(output, entries, compression_level, progress);
     }
     let writer = match method {
-        ExportCompressionMethod::Gzip => TarWriter::Gzip(flate2::write::GzEncoder::new(
-            file,
-            flate2::Compression::new(u32::from(compression_level)),
-        )),
+        ExportCompressionMethod::Gzip => tar_gzip_writer(file, compression_level)?,
         ExportCompressionMethod::Bzip2 => TarWriter::Bzip2(bzip2::write::BzEncoder::new(
             file,
             bzip2::Compression::new(u32::from(compression_level)),
@@ -2479,6 +2548,56 @@ mod tests {
                 "round trip failed for .{extension}"
             );
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn tar_gzip_worker_budget_is_parallel_but_memory_bounded() {
+        assert_eq!(tar_gzip_worker_count_for(0, usize::MAX, 16), 1);
+        let workers = tar_gzip_worker_count_for(6, 8 * 1024 * 1024 * 1024, 16);
+        assert!(workers > 1);
+        assert!(workers <= TAR_XZ_MAX_WORKERS);
+        assert_eq!(tar_gzip_worker_count_for(6, 1, 16), 1);
+        assert!(tar_gzip_worker_count_for(6, 512 * 1024 * 1024, 16) < 16);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn tar_gzip_parallel_members_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let contents = vec![b'G'; 10 * 1024 * 1024];
+        fs::write(source.join("payload.bin"), &contents).unwrap();
+        let output = directory.path().join("parallel.tar.gz");
+        create_external_archive_with_progress(
+            &output,
+            std::slice::from_ref(&source),
+            ExternalCreateOptions {
+                compression_method: Some(ExportCompressionMethod::Gzip),
+                ..Default::default()
+            },
+            None,
+            &FilterSet::default(),
+        )
+        .unwrap();
+
+        let mut decoded = Vec::new();
+        flate2::read::MultiGzDecoder::new(File::open(&output).unwrap())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let mut archive = tar::Archive::new(decoded.as_slice());
+        let mut payload = Vec::new();
+        archive
+            .entries()
+            .unwrap()
+            .find_map(|entry| {
+                let mut entry = entry.unwrap();
+                (entry.path().unwrap().as_ref() == Path::new("source/payload.bin"))
+                    .then(|| entry.read_to_end(&mut payload).unwrap())
+            })
+            .expect("payload entry exists");
+        assert_eq!(payload, contents);
     }
 
     #[cfg(not(target_os = "wasi"))]

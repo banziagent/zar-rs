@@ -17,7 +17,9 @@ archive-export = [
     "dep:omnizip-codecs",
     "dep:omnizip-deflate64",
     "dep:crc32fast",
+    "dep:gzp",
     "sevenz-turbo/deflate",
+    "gzp/deflate",
 ]
 
 [dependencies]
@@ -87,6 +89,7 @@ sevenz-turbo = { version = "0.31.5", default-features = false, features = [
 ] }
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
+gzp = { version = "2.0.4", default-features = false, features = ["deflate_rust"], optional = true }
 crossbeam-channel = "0.5"
 memmap2 = "0.9"
 rapidgzip-core = "0.3.2"
