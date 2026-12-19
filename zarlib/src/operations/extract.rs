@@ -12,7 +12,7 @@ use crate::{
 };
 #[cfg(not(target_os = "wasi"))]
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -138,6 +138,9 @@ pub type ExtractionSources = BTreeMap<ArchivePath, ExtractedSource>;
 pub type ArchivedEntryMetadata = BTreeMap<ArchivePath, EntryMetadata>;
 pub type LoadedExtractionState = (Toc, ExtractionSources, ArchivedEntryMetadata);
 type DecodedBlockCache = Option<(u64, Zeroizing<Vec<u8>>)>;
+const MAX_WORKER_EXTRACTION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_CACHED_EXTRACTION_DIRECTORIES: usize = 32;
 
 /// Validated extraction state for an archive that has not changed.
 pub struct PreparedExtraction {
@@ -1778,9 +1781,9 @@ fn extract_archive_impl(
     )?;
     let mut planned_files: Vec<(PathBuf, ExtractedSource)> = Vec::new();
     let mut planned_directories = Vec::new();
-    let mut collision_indices = BTreeMap::<String, (usize, String)>::new();
+    let mut collision_indices = HashMap::<String, (usize, String)>::with_capacity(toc.len());
     let mut replace_all_collisions = None;
-    let mut reserved_paths: std::collections::BTreeSet<String> = toc
+    let mut reserved_paths: HashSet<String> = toc
         .iter()
         .map(|(path, _)| extraction_collision_key(path.as_str(), case_sensitive))
         .collect();
@@ -2141,7 +2144,6 @@ fn extract_archive_impl(
                                     as Box<dyn std::error::Error + Send + Sync>);
                             }
                         };
-                        reader.block_cache = None;
                         for (target, source) in group {
                             extract_regular_file(
                                 reader,
@@ -2270,7 +2272,13 @@ fn extraction_worker_error(
 
 struct ExtractionReader {
     archive: File,
-    block_cache: Option<(u64, Vec<u8>)>,
+    block_cache: HashMap<u64, Zeroizing<Vec<u8>>>,
+    block_cache_order: VecDeque<u64>,
+    block_cache_bytes: usize,
+    #[cfg(unix)]
+    directory_cache: HashMap<PathBuf, File>,
+    #[cfg(unix)]
+    directory_cache_order: VecDeque<PathBuf>,
     validate_blocks: bool,
 }
 
@@ -2278,9 +2286,67 @@ impl ExtractionReader {
     fn open(archive: &str, validate_blocks: bool) -> io::Result<Self> {
         Ok(Self {
             archive: File::open(archive)?,
-            block_cache: None,
+            block_cache: HashMap::new(),
+            block_cache_order: VecDeque::new(),
+            block_cache_bytes: 0,
+            #[cfg(unix)]
+            directory_cache: HashMap::new(),
+            #[cfg(unix)]
+            directory_cache_order: VecDeque::new(),
             validate_blocks,
         })
+    }
+
+    fn create_output_file(
+        &mut self,
+        destination: &Path,
+        target: &Path,
+        policy: ExistingPolicy,
+    ) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            let parent = target.parent().unwrap_or(destination);
+            if !self.directory_cache.contains_key(parent) {
+                let directory = open_parent_directory(destination, target, false)?;
+                if self.directory_cache.len() == MAX_CACHED_EXTRACTION_DIRECTORIES
+                    && let Some(oldest) = self.directory_cache_order.pop_front()
+                {
+                    self.directory_cache.remove(&oldest);
+                }
+                self.directory_cache_order.push_back(parent.to_path_buf());
+                self.directory_cache.insert(parent.to_path_buf(), directory);
+            }
+            let directory = self
+                .directory_cache
+                .get(parent)
+                .expect("parent directory was cached");
+            let name = target
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing filename"))?;
+            create_extraction_file_at(directory, name, policy)
+        }
+        #[cfg(not(unix))]
+        {
+            create_extraction_file(destination, target, policy)
+        }
+    }
+
+    fn cache_decoded_block(&mut self, offset: u64, contents: Vec<u8>) -> Result<(), Vec<u8>> {
+        if contents.len() > MAX_WORKER_EXTRACTION_CACHE_BYTES {
+            return Err(contents);
+        }
+        while self.block_cache_bytes + contents.len() > MAX_WORKER_EXTRACTION_CACHE_BYTES {
+            let Some(oldest) = self.block_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.block_cache.remove(&oldest) {
+                self.block_cache_bytes -= evicted.len();
+            }
+        }
+        self.block_cache_bytes += contents.len();
+        self.block_cache_order.push_back(offset);
+        self.block_cache.insert(offset, Zeroizing::new(contents));
+        Ok(())
     }
 }
 
@@ -2295,7 +2361,7 @@ fn extract_regular_file(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let progress = ProgressReporter::new(callback);
     progress.check_cancelled()?;
-    let mut output = match create_extraction_file(destination, target, existing_policy) {
+    let mut output = match reader.create_output_file(destination, target, existing_policy) {
         Ok(output) => output,
         Err(error)
             if existing_policy == ExistingPolicy::Skip
@@ -2309,23 +2375,23 @@ fn extract_regular_file(
     let mut checksum = Xxh3::new();
     for block in &source.blocks {
         progress.check_cancelled()?;
-        let uncached;
-        let contents = if source.blocks.len() == 1 {
-            cached_extraction_block(&mut reader.block_cache, block.offset, || {
-                decode_extraction_block_with_validation(
-                    &mut reader.archive,
-                    block,
-                    reader.validate_blocks,
-                )
-            })?
-        } else {
-            uncached = decode_extraction_block_with_validation(
+        let mut uncached = None;
+        if !reader.block_cache.contains_key(&block.offset) {
+            let decoded = decode_extraction_block_with_validation(
                 &mut reader.archive,
                 block,
                 reader.validate_blocks,
             )?;
-            &uncached
-        };
+            if let Err(contents) = reader.cache_decoded_block(block.offset, decoded) {
+                uncached = Some(Zeroizing::new(contents));
+            }
+        }
+        let contents: &[u8] = reader
+            .block_cache
+            .get(&block.offset)
+            .map(|contents| contents.as_slice())
+            .or(uncached.as_deref().map(Vec::as_slice))
+            .expect("decoded block is available");
         if contents.len() != block.uncompressed_size {
             return Err(Box::new(ExtractionFailure::new(
                 "archive block changed after extraction validation",
@@ -2358,7 +2424,6 @@ fn extract_regular_file(
             target.display()
         ))));
     }
-    output.set_len(written)?;
     if restore_metadata {
         apply_metadata(&output, source.metadata.as_ref(), target, callback)
             .map_err(ExtractionFailure::from_error)?;
@@ -2367,20 +2432,6 @@ fn extract_regular_file(
     drop(output);
     progress.inc(1);
     Ok(())
-}
-
-fn cached_extraction_block(
-    cache: &mut Option<(u64, Vec<u8>)>,
-    offset: u64,
-    decode: impl FnOnce() -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>,
-) -> Result<&[u8], Box<dyn std::error::Error + Send + Sync>> {
-    if cache
-        .as_ref()
-        .is_none_or(|(cached_offset, _)| *cached_offset != offset)
-    {
-        *cache = Some((offset, decode()?));
-    }
-    Ok(&cache.as_ref().expect("decoded block is cached").1)
 }
 
 fn entry_block_range(
@@ -4507,7 +4558,7 @@ pub fn validate_interactive_policies(
 
 fn next_renamed_path(
     path: &Path,
-    reserved_paths: &mut std::collections::BTreeSet<String>,
+    reserved_paths: &mut HashSet<String>,
     case_sensitive: bool,
 ) -> PathBuf {
     let parent = path.parent().unwrap_or(Path::new("."));
@@ -5031,6 +5082,15 @@ pub fn create_extraction_file(
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing output filename"))?;
+    create_extraction_file_at(&parent, name, policy)
+}
+
+#[cfg(unix)]
+fn create_extraction_file_at(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    policy: ExistingPolicy,
+) -> io::Result<File> {
     let name = CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains NUL"))?;
     let mut flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
@@ -5218,7 +5278,6 @@ fn reject_symlink_components_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use std::fs::OpenOptions;
 
     #[cfg(unix)]
@@ -5912,7 +5971,9 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("block changed"));
 
-        reader.block_cache = None;
+        reader.block_cache.clear();
+        reader.block_cache_order.clear();
+        reader.block_cache_bytes = 0;
         let mut changed = source.clone();
         changed.blocks[0].block_index += 1;
         let error = extract_regular_file(
@@ -5957,7 +6018,9 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("decoded size mismatch"));
 
-        reader.block_cache = None;
+        reader.block_cache.clear();
+        reader.block_cache_order.clear();
+        reader.block_cache_bytes = 0;
         let mut changed = source.clone();
         changed.entry.offset_in_block = Some(u32::MAX);
         let error = extract_regular_file(
@@ -5987,26 +6050,79 @@ mod tests {
     }
 
     #[test]
-    fn packed_block_cache_decodes_once_per_offset() {
-        let mut cache = None;
-        let calls = Cell::new(0);
-        let decode = || {
-            calls.set(calls.get() + 1);
-            Ok(vec![calls.get()])
+    fn extraction_reader_caches_decoded_blocks_by_offset() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("archive.zar");
+        let mut archive = File::create(&archive_path).unwrap();
+        let frame = BlockFrame::from_stored(7, b"shared block").unwrap();
+        let offset = archive.stream_position().unwrap();
+        frame.write_to(&mut archive).unwrap();
+        archive.flush().unwrap();
+
+        let block = ExtractedBlock {
+            offset,
+            block_index: 7,
+            encoded_size: frame.encoded_size().unwrap() as u64,
+            uncompressed_size: b"shared block".len(),
+            commit_header: CommitHeader::new(0, [1; 4], 0, 64).unwrap(),
+            algorithm: None,
+            dek: None,
         };
+        let mut reader = ExtractionReader::open(archive_path.to_str().unwrap(), true).unwrap();
+        let decoded = decode_extraction_block_with_validation(
+            &mut reader.archive,
+            &block,
+            reader.validate_blocks,
+        )
+        .unwrap();
+        reader.cache_decoded_block(block.offset, decoded).unwrap();
+        assert!(reader.block_cache.contains_key(&offset));
+        assert_eq!(reader.block_cache.len(), 1);
+        assert_eq!(reader.block_cache_bytes, b"shared block".len());
         assert_eq!(
-            cached_extraction_block(&mut cache, 10, decode).unwrap(),
-            [1]
+            reader.block_cache.get(&offset).unwrap().as_slice(),
+            b"shared block"
         );
-        assert_eq!(
-            cached_extraction_block(&mut cache, 10, decode).unwrap(),
-            [1]
-        );
-        assert_eq!(
-            cached_extraction_block(&mut cache, 20, decode).unwrap(),
-            [2]
-        );
-        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn extraction_reader_evicts_blocks_to_respect_worker_cache_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("archive.zar");
+        let contents = vec![b'x'; 20 * 1024 * 1024];
+        let first_frame = BlockFrame::from_stored(8, &contents).unwrap();
+        let second_frame = BlockFrame::from_stored(9, &contents).unwrap();
+        let mut archive = File::create(&archive_path).unwrap();
+        let first_offset = archive.stream_position().unwrap();
+        first_frame.write_to(&mut archive).unwrap();
+        let second_offset = archive.stream_position().unwrap();
+        second_frame.write_to(&mut archive).unwrap();
+        archive.flush().unwrap();
+
+        let make_block = |offset, block_index, frame: &BlockFrame| ExtractedBlock {
+            offset,
+            block_index,
+            encoded_size: frame.encoded_size().unwrap() as u64,
+            uncompressed_size: contents.len(),
+            commit_header: CommitHeader::new(0, [2; 4], 0, 64).unwrap(),
+            algorithm: None,
+            dek: None,
+        };
+        let first = make_block(first_offset, 8, &first_frame);
+        let second = make_block(second_offset, 9, &second_frame);
+        let mut reader = ExtractionReader::open(archive_path.to_str().unwrap(), true).unwrap();
+        for block in [&first, &second] {
+            let decoded = decode_extraction_block_with_validation(
+                &mut reader.archive,
+                block,
+                reader.validate_blocks,
+            )
+            .unwrap();
+            reader.cache_decoded_block(block.offset, decoded).unwrap();
+        }
+        assert!(!reader.block_cache.contains_key(&first_offset));
+        assert!(reader.block_cache.contains_key(&second_offset));
+        assert!(reader.block_cache_bytes <= MAX_WORKER_EXTRACTION_CACHE_BYTES);
     }
 
     #[test]
