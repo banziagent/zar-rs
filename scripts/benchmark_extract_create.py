@@ -40,16 +40,14 @@ DEFAULT_REPORT = (
 )
 MIB = 1024 * 1024
 SUPPORTED_FORMATS = ("zip", "7z", "tar", "tar.gz", "tar.xz")
-ZARC_DIRECT_CREATE_FORMATS = ("zip", "7z", "tar", "tar.gz", "tgz", "tar.xz", "txz")
+ZARC_DIRECT_CREATE_FORMATS = ("zip", "7z", "tar", "tar.gz", "tar.xz")
 # Match native benchmark settings: zip -6, 7z -mx=5, and gzip/xz preset 6.
 # Uncompressed TAR has no compression level.
 ZARC_COMPRESSION_LEVELS = {
     "zip": 6,
     "7z": 5,
     "tar.gz": 6,
-    "tgz": 6,
     "tar.xz": 6,
-    "txz": 6,
 }
 HEARTBEAT_INTERVAL_SECONDS = 15
 
@@ -237,9 +235,9 @@ def create_command(
         ], parent
     if fmt == "tar":
         return [tools["tar"], "-cf", str(archive), "-C", str(parent), name], None
-    if fmt in ("tar.gz", "tgz"):
+    if fmt == "tar.gz":
         return [tools["tar"], "-czf", str(archive), "-C", str(parent), name], None
-    if fmt in ("tar.xz", "txz"):
+    if fmt == "tar.xz":
         return [tools["tar"], "-cJf", str(archive), "-C", str(parent), name], None
     if fmt == "zar":
         return [
@@ -282,8 +280,8 @@ def extraction_command(
         return [tools["unzip"], "-q", "-o", str(archive), "-d", str(destination)], None
     if fmt == "7z":
         return [tools["7z"], "x", "-bd", "-y", f"-o{destination}", str(archive)], None
-    if fmt in ("tar", "tar.gz", "tgz", "tar.xz", "txz"):
-        flag = "-xf" if fmt == "tar" else "-xzf" if fmt in ("tar.gz", "tgz") else "-xJf"
+    if fmt in ("tar", "tar.gz", "tar.xz"):
+        flag = "-xf" if fmt == "tar" else "-xzf" if fmt == "tar.gz" else "-xJf"
         return [tools["tar"], flag, str(archive), "-C", str(destination)], None
     if fmt == "rar":
         rar = tools.get("unrar") or tools["rar"]
@@ -308,9 +306,7 @@ def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
         "7z": ("7z", "7z"),
         "tar": ("tar", "tar"),
         "tar.gz": ("tar", "tar"),
-        "tgz": ("tar", "tar"),
         "tar.xz": ("tar", "tar"),
-        "txz": ("tar", "tar"),
         "zar": ("zarc", "zarc"),
     }
     if fmt == "rar":
