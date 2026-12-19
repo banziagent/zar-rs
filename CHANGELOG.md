@@ -27,6 +27,7 @@ until a version is released.
 - Add some fuzz testing for zarlib.
 - Added direct creation of ZIP, 7z, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ archives from source paths with `zarc create`, without an intermediate ZAR archive.
 - Extended the extraction/creation benchmark to compare native tools with `zarc create` for every supported direct archive output type.
+- Added password-protected single-volume RAR reading across the Rust importer, `zarc` direct extraction and create/add/convert workflows, and zarg source archive forms; supports encrypted members and headers.
 
 
 ### Changed
