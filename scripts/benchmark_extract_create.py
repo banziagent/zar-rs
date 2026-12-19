@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,7 @@ if not DEFAULT_ZARC.is_file():
 DEFAULT_REPORT = ROOT / "doc" / "benchmarks" / "benchmark-extract-create-linux-6.18.67-built.md"
 MIB = 1024 * 1024
 SUPPORTED_FORMATS = ("zip", "7z", "tar.gz", "tar.xz")
+HEARTBEAT_INTERVAL_SECONDS = 15
 
 
 @dataclass
@@ -52,17 +54,56 @@ class Result:
         return statistics.median(self.seconds) if self.seconds else None
 
 
-def run(command: Sequence[str], *, cwd: Path | None = None, timeout: float = 7200) -> None:
-    completed = subprocess.run(
-        list(map(str, command)),
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        check=False,
-        timeout=timeout,
-    )
+def report_progress(phase: str, current: int, total: int, message: str) -> None:
+    """Print a flushed progress update that remains visible during captured commands."""
+    print(f"[{phase} {current}/{total}] {message}", file=sys.stderr, flush=True)
+
+
+def _start_heartbeat(task: str | None) -> tuple[threading.Event, threading.Thread | None]:
+    stop = threading.Event()
+    if task is None:
+        return stop, None
+
+    started = time.monotonic()
+
+    def heartbeat() -> None:
+        while not stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            elapsed = time.monotonic() - started
+            print(f"  still running: {task} ({elapsed:.0f} s elapsed)", file=sys.stderr, flush=True)
+
+    thread = threading.Thread(target=heartbeat, name="benchmark-progress", daemon=True)
+    thread.start()
+    return stop, thread
+
+
+def _stop_heartbeat(heartbeat: tuple[threading.Event, threading.Thread | None]) -> None:
+    stop, thread = heartbeat
+    stop.set()
+    if thread is not None:
+        thread.join()
+
+
+def run(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 7200,
+    task: str | None = None,
+) -> None:
+    heartbeat = _start_heartbeat(task)
+    try:
+        completed = subprocess.run(
+            list(map(str, command)),
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+    finally:
+        _stop_heartbeat(heartbeat)
     if completed.returncode:
         output = completed.stdout[-4000:]
         raise RuntimeError(
@@ -70,11 +111,12 @@ def run(command: Sequence[str], *, cwd: Path | None = None, timeout: float = 720
         )
 
 
-def manifest(root: Path) -> dict[str, int]:
+def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
     """Return regular-file paths and sizes without following directory symlinks."""
     if not root.is_dir():
         raise ValueError(f"source tree is not a directory: {root}")
     files: dict[str, int] = {}
+    started = time.monotonic()
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(directory)
         dirnames[:] = sorted(name for name in dirnames if not (current / name).is_symlink())
@@ -84,11 +126,18 @@ def manifest(root: Path) -> dict[str, int]:
                 continue
             if path.is_file():
                 files[path.relative_to(root).as_posix()] = path.stat().st_size
+                if progress_task and len(files) % 10000 == 0:
+                    elapsed = time.monotonic() - started
+                    print(
+                        f"  {progress_task}: scanned {len(files):,} files ({elapsed:.0f} s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     return files
 
 
-def verify_tree(root: Path, expected: dict[str, int]) -> None:
-    actual = manifest(root)
+def verify_tree(root: Path, expected: dict[str, int], *, progress_task: str | None = None) -> None:
+    actual = manifest(root, progress_task=progress_task)
     missing = sorted(expected.keys() - actual.keys())
     extra = sorted(actual.keys() - expected.keys())
     changed = sorted(path for path in expected.keys() & actual.keys() if expected[path] != actual[path])
@@ -170,16 +219,22 @@ def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
     return selected
 
 
-def run_7z_extract(command: list[str], *, expected_link_warnings: int) -> None:
-    completed = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        check=False,
-        timeout=7200,
-    )
+def run_7z_extract(
+    command: list[str], *, expected_link_warnings: int, task: str | None = None
+) -> None:
+    heartbeat = _start_heartbeat(task)
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=7200,
+        )
+    finally:
+        _stop_heartbeat(heartbeat)
     if completed.returncode == 0:
         return
     warnings = [
@@ -332,23 +387,40 @@ def benchmark(
         work = Path(temporary)
         source_extract = work / "source"
         source_extract.mkdir()
-        run([tools["zarc"], "extract", "--no-config", "--no-progress", "--output", str(source_extract), str(archive)])
+        report_progress("setup", 1, 3, f"extract source ZAR: {archive.name}")
+        run(
+            [tools["zarc"], "extract", "--no-config", "--no-progress", "--output", str(source_extract), str(archive)],
+            task=f"extracting source archive {archive.name}",
+        )
         source = source_root(source_extract)
-        expected = manifest(source)
+        report_progress("setup", 2, 3, "scan source tree and build verification manifest")
+        expected = manifest(source, progress_task="building source manifest")
         expected_link_warnings = count_symlinks(source)
         if not expected:
             raise RuntimeError("source ZAR extracted no regular files")
+        print(
+            f"  source ready: {len(expected):,} regular files, "
+            f"{sum(expected.values()) / MIB:.1f} MiB, {expected_link_warnings:,} symlinks",
+            file=sys.stderr,
+            flush=True,
+        )
 
         archive_root = work / "generated"
         archive_root.mkdir()
         rar_path = archive_root / "source.rar"
         rar_ready = False
         if "rar" in tools:
+            report_progress("setup", 3, 3, "prepare untimed RAR fixture")
             try:
                 create_rar_fixture(source, rar_path, tools)
                 rar_ready = True
+                print(f"  RAR fixture ready: {rar_path.stat().st_size / MIB:.1f} MiB", file=sys.stderr, flush=True)
             except (RuntimeError, subprocess.TimeoutExpired) as error:
-                extract_results.append(Result("extract", "rar", "rar/unrar + zarc", status="failed", detail=f"RAR fixture: {error}"))
+                result = Result("extract", "rar", "rar/unrar + zarc", status="failed", detail=f"RAR fixture: {error}")
+                extract_results.append(result)
+                print(f"  result: RAR fixture FAILED: {error}", file=sys.stderr, flush=True)
+        else:
+            report_progress("setup", 3, 3, "skip RAR fixture (rar utility unavailable)")
 
         created_archives: dict[str, Path] = {}
         create_specs = [
@@ -358,23 +430,34 @@ def benchmark(
             ("tar.xz", "tar", ["tar"]),
             ("zar", "zarc", ["zarc"]),
         ]
-        for fmt, tool_name, required in create_specs:
+        for create_index, (fmt, tool_name, required) in enumerate(create_specs, start=1):
             result = Result("create", fmt, tool_name)
             missing = [name for name in required if name not in tools]
             if missing:
                 result.status = "skipped"
                 result.detail = "missing: " + ", ".join(missing)
                 create_results.append(result)
+                report_progress("create", create_index, len(create_specs), f"{fmt}: SKIPPED ({result.detail})")
                 continue
+            report_progress(
+                "create", create_index, len(create_specs),
+                f"{fmt} with {tool_name} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
+            )
             suffix = {"zip": ".zip", "7z": ".7z", "tar.gz": ".tar.gz", "tar.xz": ".tar.xz", "zar": ".zar"}[fmt]
             output = archive_root / f"source{suffix}"
             try:
-                for _ in range(repetitions):
+                for iteration in range(repetitions):
+                    report_progress(
+                        "create", create_index, len(create_specs),
+                        f"{fmt} iteration {iteration + 1}/{repetitions}: running {tool_name}",
+                    )
                     output.unlink(missing_ok=True)
                     command, cwd = create_command(fmt, output, source, tools)
                     start = time.perf_counter()
-                    run(command, cwd=cwd)
-                    result.seconds.append(time.perf_counter() - start)
+                    run(command, cwd=cwd, task=f"creating {fmt} archive ({iteration + 1}/{repetitions})")
+                    elapsed = time.perf_counter() - start
+                    result.seconds.append(elapsed)
+                    report_progress("create", create_index, len(create_specs), f"{fmt} iteration {iteration + 1}: {elapsed:.3f} s")
                 result.status = "ok"
                 result.archive_bytes = output.stat().st_size
                 created_archives[fmt] = output
@@ -382,6 +465,12 @@ def benchmark(
                 result.status = "failed"
                 result.detail = str(error)
             create_results.append(result)
+            summary = f"{result.status.upper()}"
+            if result.median is not None:
+                summary += f", median {result.median:.3f} s, archive {result.archive_bytes / MIB:.1f} MiB"
+            if result.detail:
+                summary += f": {result.detail.splitlines()[0]}"
+            report_progress("create", create_index, len(create_specs), f"{fmt} result: {summary}")
 
         extraction_inputs: list[tuple[str, Path, list[tuple[str, str]]]] = []
         for fmt, output in created_archives.items():
@@ -389,11 +478,22 @@ def benchmark(
         if rar_ready:
             extraction_inputs.append(("rar", rar_path, extraction_tools("rar", tools)))
 
+        total_extractors = sum(len(extractors) for _, _, extractors in extraction_inputs)
+        extraction_index = 0
         for fmt, input_archive, extractors in extraction_inputs:
             for executable, label in extractors:
+                extraction_index += 1
                 result = Result("extract", fmt, label, archive_bytes=input_archive.stat().st_size)
+                report_progress(
+                    "extract", extraction_index, total_extractors,
+                    f"{fmt} with {label} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
+                )
                 try:
                     for iteration in range(repetitions):
+                        report_progress(
+                            "extract", extraction_index, total_extractors,
+                            f"{fmt}/{label} iteration {iteration + 1}/{repetitions}: extracting",
+                        )
                         destination = work / "extract" / f"{fmt}-{label.replace('/', '-')}-{iteration}"
                         shutil.rmtree(destination, ignore_errors=True)
                         destination.mkdir(parents=True)
@@ -406,29 +506,63 @@ def benchmark(
                             if fmt == "rar" and label != "zarc":
                                 command = [executable, "x", "-idq", str(input_archive), f"{destination}{os.sep}"]
                         start = time.perf_counter()
+                        task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
                         if fmt == "7z" and label == "7z":
-                            run_7z_extract(command, expected_link_warnings=expected_link_warnings)
+                            run_7z_extract(
+                                command,
+                                expected_link_warnings=expected_link_warnings,
+                                task=task,
+                            )
                         else:
-                            run(command, cwd=cwd)
-                        result.seconds.append(time.perf_counter() - start)
-                        verify_tree(source_root(destination), expected)
+                            run(command, cwd=cwd, task=task)
+                        elapsed = time.perf_counter() - start
+                        result.seconds.append(elapsed)
+                        report_progress(
+                            "extract", extraction_index, total_extractors,
+                            f"{fmt}/{label} iteration {iteration + 1}: {elapsed:.3f} s; verifying files",
+                        )
+                        verify_tree(
+                            source_root(destination),
+                            expected,
+                            progress_task=f"verifying {fmt}/{label}",
+                        )
+                        print(
+                            f"  verified {len(expected):,} files ({sum(expected.values()) / MIB:.1f} MiB)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         shutil.rmtree(destination)
                     result.status = "ok"
                 except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
                     result.status = "failed"
                     result.detail = str(error)
                 extract_results.append(result)
+                summary = f"{result.status.upper()}"
+                if result.median is not None:
+                    summary += f", median {result.median:.3f} s"
+                if result.detail:
+                    summary += f": {result.detail.splitlines()[0]}"
+                report_progress("extract", extraction_index, total_extractors, f"{fmt}/{label} result: {summary}")
 
         if not rar_ready and not any(item.archive_format == "rar" for item in extract_results):
             extract_results.append(Result("extract", "rar", "rar/unrar + zarc", status="skipped", detail="RAR utility unavailable"))
+            report_progress("extract", total_extractors, total_extractors, "rar: SKIPPED (RAR utility unavailable)")
 
+        report_progress("report", 1, 1, f"write results to {report}")
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(
             markdown_report(archive, source, expected, create_results, extract_results, tools, repetitions),
             encoding="utf-8",
         )
-    print(f"Wrote benchmark report: {report}", flush=True)
-    return int(any(result.status == "failed" for result in create_results + extract_results))
+    failures = sum(result.status == "failed" for result in create_results + extract_results)
+    successes = sum(result.status == "ok" for result in create_results + extract_results)
+    skipped = sum(result.status == "skipped" for result in create_results + extract_results)
+    print(
+        f"Benchmark complete: {successes} passed, {failures} failed, {skipped} skipped. "
+        f"Report: {report}",
+        flush=True,
+    )
+    return int(failures > 0)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +14,37 @@ from scripts import benchmark_extract_create as benchmark
 
 
 class BenchmarkExtractCreateTests(unittest.TestCase):
+    def test_progress_is_flushed_to_stderr(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            benchmark.report_progress("extract", 2, 5, "zip with unzip")
+        self.assertEqual(output.getvalue(), "[extract 2/5] zip with unzip\n")
+
+    def test_run_emits_heartbeat_while_subprocess_is_running(self) -> None:
+        finished = threading.Event()
+
+        def slow_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            time.sleep(0.02)
+            self.assertFalse(finished.is_set())
+            return subprocess.CompletedProcess(["tool"], 0, "")
+
+        output = io.StringIO()
+        with (
+            patch.object(benchmark, "HEARTBEAT_INTERVAL_SECONDS", 0.001),
+            patch.object(benchmark.subprocess, "run", side_effect=slow_run),
+            contextlib.redirect_stderr(output),
+        ):
+            benchmark.run(["tool"], task="slow test task")
+            finished.set()
+        self.assertIn("still running: slow test task", output.getvalue())
+
+    def test_run_reports_failure_output_and_accepts_progress_task(self) -> None:
+        failed = subprocess.CompletedProcess(["tool"], 1, "diagnostic output")
+        with patch.object(benchmark.subprocess, "run", return_value=failed) as run:
+            with self.assertRaisesRegex(RuntimeError, "diagnostic output"):
+                benchmark.run(["tool"], task="testing progress")
+        self.assertEqual(run.call_args.kwargs["stdout"], subprocess.PIPE)
+
     def test_manifest_and_single_archive_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
