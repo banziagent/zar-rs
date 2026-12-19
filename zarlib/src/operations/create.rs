@@ -495,13 +495,16 @@ fn publish_new_archive(source: &Path, destination: &Path) -> io::Result<()> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let destination_c = CString::new(destination.as_os_str().as_bytes())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        // Call the syscall directly because musl does not export renameat2 as
+        // a libc function.
         let result = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 source_c.as_ptr(),
                 libc::AT_FDCWD,
                 destination_c.as_ptr(),
-                libc::RENAME_NOREPLACE as _,
+                libc::RENAME_NOREPLACE,
             )
         };
         if result == 0 {
