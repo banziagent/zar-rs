@@ -157,8 +157,8 @@ fn parse_from_env_inner() -> Result<Cli, clap::Error> {
 pub(crate) enum Command {
     #[command(
         alias = "c",
-        about = "Create a new ZAR archive from files and directories",
-        long_about = "Create a new single-commit ZAR archive from specified files and directories.\n\n\
+        about = "Create an archive from files and directories",
+        long_about = "Create a new single-commit ZAR archive from specified files and directories. When ARCHIVE ends in .zip, .7z, .tar, .tar.gz/.tgz, or .tar.xz/.txz, create that format directly without an intermediate ZAR archive.\n\n\
             The pipeline scans all input paths, groups files into empty, tiny (1-8 bytes), small, \
             and big files, detects hard links by filesystem inode/identity to reuse block indices, \
             deduplicates identical contents using xxhash3 and content comparison, compresses data \
@@ -168,6 +168,10 @@ pub(crate) enum Command {
             Protected ZIP/7z inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
             USAGE EXAMPLES:\n  \
               zarc create archive.zar docs/ src/ file.txt\n  \
+              zarc create backup.zip docs/ src/\n  \
+              zarc create backup.7z --compression-method lzma2 docs/\n  \
+              zarc create backup.tar.gz docs/\n  \
+              zarc create backup.tar.xz docs/\n  \
               zarc create converted.zar downloaded.zip\n  \
               zarc create converted.zar downloaded.7z\n  \
               zarc create --import-password-for downloaded.7z converted.zar downloaded.7z\n  \
@@ -190,7 +194,7 @@ pub(crate) enum Command {
     Create {
         #[arg(
             value_name = "ARCHIVE",
-            help = "Target archive file path to create (.zar)"
+            help = "Target archive file path (.zar, .zip, .7z, .tar, .tar.gz, .tgz, .tar.xz, or .txz)"
         )]
         archive: String,
         #[arg(
@@ -297,9 +301,21 @@ pub(crate) enum Command {
         #[arg(
             long,
             value_name = "LEVEL",
-            help = "Zstandard compression level from -7 (fastest) to 22 (highest, default: 3)"
+            help = "Zstandard compression level from -7 (fastest) to 22 (highest, default: 3); direct external creation accepts 0 through 9"
         )]
         compression_level: Option<String>,
+        #[arg(
+            long,
+            value_enum,
+            help = "Direct external archive compression method (format inferred from output suffix)"
+        )]
+        compression_method: Option<ExportCompressionMethodArg>,
+        #[arg(
+            long,
+            value_enum,
+            help = "Optional 7z preprocessing filter when creating .7z directly"
+        )]
+        filter: Option<SevenZipFilterArg>,
     },
 
     #[command(

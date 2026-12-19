@@ -5,6 +5,7 @@ use super::common::{CREATE_BLOCK_SIZE, compression_worker_count};
 use super::common::{PasswordSet, Progress, ProgressReader};
 use super::extract::{CollisionPolicy, ExistingPolicy, ExtractionOptions, PreparedExtraction};
 use super::filters::FilterSet;
+use super::pipeline::{TreeEntry, TreeEntryKind, archive_prefix, filter_tree_entries, scan_tree};
 #[cfg(not(target_os = "wasi"))]
 use super::worker_priority::{worker_pool, worker_priority};
 use crate::{DeviceKind, TocEntry};
@@ -344,6 +345,33 @@ impl Default for ExportOptions<'_> {
     }
 }
 
+/// Options for directly creating an external archive from filesystem paths.
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalCreateOptions<'a> {
+    /// Compression level from 0 (fastest) through 9 (best compression).
+    pub compression_level: u8,
+    /// Optional container-specific compression method.
+    pub compression_method: Option<ExportCompressionMethod>,
+    /// Optional 7z preprocessing filter.
+    pub seven_zip_filter: Option<SevenZipFilter>,
+    /// Optional destination password; supported by ZIP and 7z only.
+    pub password: Option<&'a str>,
+    /// Replace an existing destination file.
+    pub overwrite: bool,
+}
+
+impl Default for ExternalCreateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            compression_level: 6,
+            compression_method: None,
+            seven_zip_filter: None,
+            password: None,
+            overwrite: false,
+        }
+    }
+}
+
 struct ExportEntry {
     source: PathBuf,
     archive_path: String,
@@ -488,23 +516,137 @@ impl ExportEntry {
     }
 }
 
-/// Exports all supported entry types from a validated ZAR state.
-///
-/// Output container is inferred from `output`; compression method is optional.
-/// Compression levels range from 0 (fastest) to 9 (best compression). Password
-/// encryption is available only for ZIP and 7z.
-/// The destination is only installed after the complete external archive is written.
-pub fn export_archive_with_progress(
-    archive: &str,
+/// Creates an external archive from source paths using format defaults.
+pub fn create_external_archive(
     output: &Path,
-    options: ExportOptions<'_>,
-    passwords: &PasswordSet,
+    paths: &[PathBuf],
+) -> Result<(), Box<dyn std::error::Error>> {
+    create_external_archive_with_progress(
+        output,
+        paths,
+        ExternalCreateOptions::default(),
+        None,
+        &FilterSet::default(),
+    )
+}
+
+/// Creates a ZIP, 7z, or TAR-family archive directly from source paths.
+///
+/// Unlike exporting a ZAR archive, this scans source files and writes them into
+/// the selected external container without staging an intermediate ZAR archive.
+/// The output format and default compression method are inferred from `output`.
+pub fn create_external_archive_with_progress(
+    output: &Path,
+    paths: &[PathBuf],
+    options: ExternalCreateOptions<'_>,
     progress: Option<&dyn Progress>,
+    filters: &FilterSet,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let format = ExportFormat::from_path(output)?;
     let compression_method = options
         .compression_method
-        .unwrap_or_else(|| ExportCompressionMethod::default_for(format));
+        .unwrap_or_else(|| default_compression_for_path(format, output));
+    validate_export_options(format, output, options, compression_method)?;
+    validate_external_output_path(output, options.overwrite)?;
+    let progress = super::common::ProgressReporter::new(progress);
+    progress.check_cancelled()?;
+
+    let cwd = std::env::current_dir()?;
+    if paths.is_empty() {
+        return Err("at least one source path is required".into());
+    }
+    validate_external_output_sources(output, paths, &cwd)?;
+    let mut tree_entries = Vec::new();
+    for path in paths {
+        let path = if path.is_absolute() {
+            path.clone()
+        } else {
+            cwd.join(path)
+        };
+        let prefix = archive_prefix(&path, &cwd)?;
+        tree_entries.extend(scan_tree(&path, &prefix)?);
+    }
+    let tree_entries = filter_tree_entries(tree_entries, filters);
+    let entries = external_entries_from_tree(tree_entries)?;
+    let output_size = entries.iter().try_fold(0_u64, |total, entry| {
+        total
+            .checked_add(entry.output_size(format))
+            .ok_or_else(|| io::Error::other("export size exceeds supported range"))
+    })?;
+
+    let output_parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !output_parent.is_dir() {
+        return Err(format!(
+            "output parent is not a directory: {}",
+            output_parent.display()
+        )
+        .into());
+    }
+    let temporary_output = tempfile::Builder::new()
+        .prefix(".zar-create-external-")
+        .tempfile_in(output_parent)?
+        .into_temp_path();
+    progress.start_phase(
+        match format {
+            ExportFormat::Zip => "Writing ZIP archive",
+            ExportFormat::SevenZip => "Writing 7-Zip archive",
+            ExportFormat::Tar => "Writing TAR archive",
+        },
+        if format == ExportFormat::SevenZip {
+            0
+        } else {
+            output_size
+        },
+    );
+    match format {
+        ExportFormat::Zip => write_zip(
+            &temporary_output,
+            &entries,
+            options.compression_level,
+            compression_method,
+            options.password,
+            progress.0,
+        )?,
+        ExportFormat::SevenZip => write_7z(
+            &temporary_output,
+            &entries,
+            options.compression_level,
+            compression_method,
+            options.seven_zip_filter,
+            options.password,
+            progress.0,
+        )?,
+        ExportFormat::Tar => write_tar(
+            &temporary_output,
+            &entries,
+            compression_method,
+            options.compression_level,
+            progress.0,
+        )?,
+    }
+    progress.check_cancelled()?;
+    if options.overwrite {
+        temporary_output.persist(output)?;
+    } else {
+        temporary_output.persist_noclobber(output)?;
+    }
+    Ok(())
+}
+
+/// Validates options shared by direct create and ZAR export.
+///
+/// Compression levels range from 0 (fastest) to 9 (best compression). Password
+/// encryption is available only for ZIP and 7z.
+/// The destination is only installed after the complete external archive is written.
+fn validate_export_options(
+    format: ExportFormat,
+    output: &Path,
+    options: ExternalCreateOptions<'_>,
+    compression_method: ExportCompressionMethod,
+) -> Result<(), Box<dyn std::error::Error>> {
     if options.compression_level > 9 {
         return Err("export compression level must be between 0 and 9".into());
     }
@@ -536,6 +678,181 @@ pub fn export_archive_with_progress(
     if options.password.is_some() && compression_method == ExportCompressionMethod::Deflate64 {
         return Err("Deflate64 ZIP export does not support password encryption".into());
     }
+    Ok(())
+}
+
+fn default_compression_for_path(format: ExportFormat, output: &Path) -> ExportCompressionMethod {
+    if format == ExportFormat::Tar {
+        let filename = output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if filename.ends_with(".tar.xz") || filename.ends_with(".txz") {
+            return ExportCompressionMethod::Xz;
+        }
+        if filename.ends_with(".tar") {
+            return ExportCompressionMethod::Copy;
+        }
+    }
+    ExportCompressionMethod::default_for(format)
+}
+
+fn validate_external_output_sources(
+    output: &Path,
+    paths: &[PathBuf],
+    cwd: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output_parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let output_parent = fs::canonicalize(output_parent)?;
+    let output_path = output_parent.join(output.file_name().ok_or("output path must name a file")?);
+    let output_path = if output_path.exists() {
+        fs::canonicalize(output_path)?
+    } else {
+        output_path
+    };
+    for path in paths {
+        let source = if path.is_absolute() {
+            path.clone()
+        } else {
+            cwd.join(path)
+        };
+        let source = fs::canonicalize(source)?;
+        if paths_equal(&source, &output_path) {
+            return Err("archive output must not overwrite a source path".into());
+        }
+        if source.is_dir() && output_path.starts_with(&source) {
+            return Err("archive output must not be inside a source directory".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_external_output_path(
+    output: &Path,
+    overwrite: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    let output = parent.join(output.file_name().ok_or("output path must name a file")?);
+    if output.is_dir() {
+        return Err("output destination is a directory".into());
+    }
+    if !overwrite && output.exists() {
+        return Err(format!("output destination already exists: {}", output.display()).into());
+    }
+    Ok(())
+}
+
+fn external_entries_from_tree(
+    tree_entries: Vec<TreeEntry>,
+) -> Result<Vec<ExportEntry>, Box<dyn std::error::Error>> {
+    let mut entries = Vec::with_capacity(tree_entries.len());
+    let mut seen_paths = std::collections::HashSet::with_capacity(tree_entries.len());
+    for entry in tree_entries {
+        if entry.archive_path.contains('\\') {
+            return Err(format!(
+                "source path cannot be represented in an archive: {}",
+                entry.source_path.display()
+            )
+            .into());
+        }
+        if !seen_paths.insert(entry.archive_path.clone()) {
+            return Err(format!("duplicate archive path: {}", entry.archive_path).into());
+        }
+        let source_metadata = fs::symlink_metadata(&entry.source_path)?;
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::MetadataExt;
+            Some(source_metadata.mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let permissions = None;
+        let kind = match entry.kind {
+            TreeEntryKind::Directory => ExportEntryKind::Directory,
+            TreeEntryKind::File => ExportEntryKind::File,
+            TreeEntryKind::Symlink { target } => ExportEntryKind::Symlink(target),
+            TreeEntryKind::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            } => ExportEntryKind::WindowsReparsePoint {
+                tag,
+                data,
+                is_directory,
+            },
+            TreeEntryKind::NamedPipe => ExportEntryKind::NamedPipe,
+            TreeEntryKind::UnixSocket => ExportEntryKind::UnixSocket,
+            TreeEntryKind::Device { kind, major, minor } => {
+                ExportEntryKind::Device { kind, major, minor }
+            }
+            TreeEntryKind::Unsupported => {
+                return Err(
+                    format!("unsupported source entry: {}", entry.source_path.display()).into(),
+                );
+            }
+        };
+        entries.push(ExportEntry {
+            source: entry.source_path,
+            archive_path: entry.archive_path,
+            is_directory: matches!(
+                kind,
+                ExportEntryKind::Directory
+                    | ExportEntryKind::WindowsReparsePoint {
+                        is_directory: true,
+                        ..
+                    }
+            ),
+            size: entry.size,
+            #[cfg(unix)]
+            mode: permissions.unwrap_or(0),
+            permissions,
+            modified: entry
+                .modified_unix_millis
+                .and_then(super::common::unix_millis_to_system_time),
+            created: entry
+                .created_unix_millis
+                .and_then(super::common::unix_millis_to_system_time),
+            accessed: entry
+                .accessed_unix_millis
+                .and_then(super::common::unix_millis_to_system_time),
+            payload: ExportEntry::embedded_data(&kind)?,
+            kind,
+        });
+    }
+    entries.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
+    Ok(entries)
+}
+
+pub fn export_archive_with_progress(
+    archive: &str,
+    output: &Path,
+    options: ExportOptions<'_>,
+    passwords: &PasswordSet,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let format = ExportFormat::from_path(output)?;
+    let compression_method = options
+        .compression_method
+        .unwrap_or_else(|| ExportCompressionMethod::default_for(format));
+    validate_export_options(
+        format,
+        output,
+        ExternalCreateOptions {
+            compression_level: options.compression_level,
+            compression_method: Some(compression_method),
+            seven_zip_filter: options.seven_zip_filter,
+            password: options.password,
+            overwrite: options.overwrite,
+        },
+        compression_method,
+    )?;
     validate_export_paths(archive, output, options.overwrite)?;
     let progress = super::common::ProgressReporter::new(progress);
     progress.check_cancelled()?;
@@ -1766,6 +2083,91 @@ impl<W: Seek> Seek for ProgressWriter<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_create_outputs_external_formats_without_zar_intermediate() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("empty.txt"), []).unwrap();
+        fs::write(source.join("nested/hello.txt"), b"direct archive contents").unwrap();
+        fs::create_dir(source.join("empty-directory")).unwrap();
+
+        for (extension, method) in [
+            ("zip", ExportCompressionMethod::Deflate),
+            ("7z", ExportCompressionMethod::Lzma2),
+            ("tar", ExportCompressionMethod::Copy),
+            ("tar.gz", ExportCompressionMethod::Gzip),
+            ("tar.xz", ExportCompressionMethod::Xz),
+        ] {
+            let output = directory.path().join(format!("direct.{extension}"));
+            create_external_archive_with_progress(
+                &output,
+                std::slice::from_ref(&source),
+                ExternalCreateOptions {
+                    compression_method: Some(method),
+                    ..Default::default()
+                },
+                None,
+                &FilterSet::default(),
+            )
+            .unwrap_or_else(|error| panic!("direct .{extension} create failed: {error}"));
+            let imported = directory.path().join(format!("roundtrip-{extension}.zar"));
+            super::super::create::create_archive(
+                imported.to_str().unwrap(),
+                std::slice::from_ref(&output),
+            )
+            .unwrap();
+            let contents = super::super::extract::extract_archive_to_memory(
+                imported.to_str().unwrap(),
+                None,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                contents.get("source/nested/hello.txt"),
+                Some(&b"direct archive contents".to_vec()),
+                "round trip failed for .{extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_create_rejects_output_inside_source_and_preserves_existing_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file.txt"), b"contents").unwrap();
+        let nested_output = source.join("inside.zip");
+        assert!(
+            create_external_archive_with_progress(
+                &nested_output,
+                std::slice::from_ref(&source),
+                ExternalCreateOptions::default(),
+                None,
+                &FilterSet::default(),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("inside a source directory")
+        );
+
+        let output = directory.path().join("existing.zip");
+        fs::write(&output, b"preserve me").unwrap();
+        assert!(
+            create_external_archive_with_progress(
+                &output,
+                std::slice::from_ref(&source),
+                ExternalCreateOptions::default(),
+                None,
+                &FilterSet::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(output).unwrap(), b"preserve me");
+    }
 
     #[test]
     fn exported_formats_can_be_imported_without_changing_contents() {

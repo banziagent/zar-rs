@@ -5,14 +5,14 @@ mod config;
 mod grep_shell;
 use args::{Cli, Command};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(test)]
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{collections::HashMap, fs::File};
 use zarlib::operations::*;
 #[cfg(test)]
 use zarlib::*;
@@ -1350,6 +1350,22 @@ fn format_duration(duration: std::time::Duration) -> String {
     }
 }
 
+fn direct_create_format(path: &str) -> Option<ExportFormat> {
+    let filename = Path::new(path).file_name()?.to_str()?.to_ascii_lowercase();
+    if filename.ends_with(".zip") {
+        Some(ExportFormat::Zip)
+    } else if filename.ends_with(".7z") {
+        Some(ExportFormat::SevenZip)
+    } else if [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz"]
+        .iter()
+        .any(|suffix| filename.ends_with(suffix))
+    {
+        Some(ExportFormat::Tar)
+    } else {
+        None
+    }
+}
+
 fn format_compression_ratio(compressed: u64, uncompressed: u64) -> String {
     if uncompressed == 0 {
         "n/a".to_owned()
@@ -1401,6 +1417,8 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             encryption_scope,
             block_size,
             compression_level,
+            compression_method,
+            filter,
         } => {
             let options =
                 cli_encoding_options(block_size.as_deref(), compression_level.as_deref())?;
@@ -1411,7 +1429,86 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                 &exclude_folders,
                 &filelist,
             )?;
+            let direct_format = direct_create_format(&archive);
+            if direct_format.is_some()
+                && (metadata
+                    || modification_time
+                    || creation_time
+                    || access_time
+                    || user
+                    || commit_name.is_some()
+                    || commit_description.is_some()
+                    || special_files
+                    || strict
+                    || verbose
+                    || block_size.is_some()
+                    || !import_password_for.is_empty()
+                    || aead != "aes-256-gcm"
+                    || encryption_scope != "header-and-data"
+                    || encrypt && direct_format == Some(ExportFormat::Tar))
+            {
+                return Err(
+                    "ZAR-only create options cannot be used when creating ZIP, 7z, or TAR directly"
+                        .into(),
+                );
+            }
+            if direct_format.is_some() && compression_level.is_some() {
+                let level = parse_cli_compression_level(compression_level.as_deref().unwrap())?;
+                if !(0..=9).contains(&level) {
+                    return Err(
+                        "direct external archive compression level must be between 0 and 9".into(),
+                    );
+                }
+            }
+            if direct_format.is_none() && (compression_method.is_some() || filter.is_some()) {
+                return Err(
+                    "--compression-method and --filter are only valid for direct external archives"
+                        .into(),
+                );
+            }
             let progress_callback = CliProgress::new(!no_progress);
+            if let Some(format) = direct_format {
+                if password_stdin && format == ExportFormat::Tar {
+                    return Err("TAR archives do not support password encryption".into());
+                }
+                let output_password = if password_stdin {
+                    Some(Zeroizing::new(read_password_stdin()?))
+                } else if encrypt {
+                    Some(Zeroizing::new(prompt_password(
+                        "Output archive password: ",
+                    )?))
+                } else {
+                    None
+                };
+                let compression_level = match compression_level.as_deref() {
+                    Some(level) => u8::try_from(parse_cli_compression_level(level)?)?,
+                    None => 6,
+                };
+                let compression_method = compression_method.map(Into::into);
+                create_external_archive_with_progress(
+                    Path::new(&archive),
+                    &paths,
+                    ExternalCreateOptions {
+                        compression_level,
+                        compression_method,
+                        seven_zip_filter: filter.map(Into::into),
+                        password: output_password.as_ref().map(|value| value.as_str()),
+                        overwrite,
+                    },
+                    Some(&progress_callback as &dyn Progress),
+                    &filters,
+                )?;
+                let elapsed = start.elapsed();
+                let total_bytes = progress_callback.total_bytes();
+                let final_size = std::fs::metadata(&archive)?.len();
+                println!(
+                    "Archive size: {}, compression ratio: {}",
+                    display_size(final_size),
+                    format_compression_ratio(final_size, total_bytes)
+                );
+                println!("Time: {}", format_duration(elapsed));
+                return Ok(0);
+            }
             let password = if password_stdin {
                 Some(read_password_stdin()?)
             } else {

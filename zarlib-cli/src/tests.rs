@@ -168,6 +168,88 @@ fn export_options_parse_output_commit_passwords_and_overwrite() {
 }
 
 #[test]
+fn create_command_accepts_direct_external_format_options() {
+    for (output, method, expected) in [
+        (
+            "backup.zip",
+            "deflate",
+            crate::args::ExportCompressionMethodArg::Deflate,
+        ),
+        (
+            "backup.7z",
+            "lzma2",
+            crate::args::ExportCompressionMethodArg::Lzma2,
+        ),
+        (
+            "backup.tar.gz",
+            "gzip",
+            crate::args::ExportCompressionMethodArg::Gzip,
+        ),
+        (
+            "backup.tar.xz",
+            "xz",
+            crate::args::ExportCompressionMethodArg::Xz,
+        ),
+    ] {
+        let parsed = Cli::try_parse_from([
+            "zarc",
+            "create",
+            output,
+            "--compression-method",
+            method,
+            "--compression-level",
+            "7",
+            "source",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Create {
+                compression_method: Some(compression_method),
+                compression_level: Some(ref level),
+                ..
+            } if compression_method == expected && level == "7"
+        ));
+    }
+}
+
+#[test]
+fn create_command_writes_external_archives_directly() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    let file = source.join("nested/hello.txt");
+    std::fs::write(&file, b"direct zarc create").unwrap();
+    for extension in ["zip", "7z", "tar", "tar.gz", "tar.xz"] {
+        let output = directory.path().join(format!("created.{extension}"));
+        let parsed = Cli::try_parse_from([
+            "zarc",
+            "create",
+            output.to_str().unwrap(),
+            source.to_str().unwrap(),
+            "--no-progress",
+        ])
+        .unwrap();
+        assert_eq!(
+            execute(parsed).unwrap(),
+            0,
+            "create failed for .{extension}"
+        );
+        let zar = directory.path().join(format!("roundtrip-{extension}.zar"));
+        operations::create_archive(zar.to_str().unwrap(), std::slice::from_ref(&output)).unwrap();
+        let files =
+            operations::extract_archive_to_memory(zar.to_str().unwrap(), None, None, None, 0)
+                .unwrap();
+        assert!(
+            files
+                .values()
+                .any(|contents| contents == b"direct zarc create"),
+            "round trip failed for .{extension}"
+        );
+    }
+}
+
+#[test]
 fn export_command_writes_the_selected_format() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("hello.txt");

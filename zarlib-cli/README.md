@@ -201,6 +201,11 @@ zarc move backup.zar new.txt docs/new.txt
 
 ```sh
 zarc create backup.zar docs/ src/ report.txt
+zarc create backup.zip docs/ src/
+zarc create backup.7z --compression-method lzma2 docs/
+zarc create backup.tar docs/ src/
+zarc create backup.tar.gz docs/
+zarc create backup.tar.xz docs/
 zarc create converted.zar downloaded.zip
 zarc create converted-7z.zar downloaded.7z
 zarc create converted-rar.zar downloaded.rar
@@ -215,7 +220,10 @@ zarc create --user backup.zar docs/
 
 `create` makes a new archive and refuses to replace an existing output file by
 default. Pass `--overwrite` to atomically replace an existing archive after the
-new archive has been created and validated.
+new archive has been created and validated. Output suffixes `.zip`, `.7z`, `.tar`,
+`.tar.gz`/`.tgz`, and `.tar.xz`/`.txz` create those formats directly from source
+files without an intermediate ZAR archive. `.zar` keeps the native ZAR creation
+path and its ZAR-specific options.
 Directories are scanned recursively. Paths inside the current working
 directory are stored relative to it; an absolute input outside it is stored
 using its basename (for example, `/var/log` is stored as `log`). Empty files
@@ -231,8 +239,10 @@ Options:
 
 - `--block-size SIZE`: `64K` through `32M`, or `auto`. The default is 8 MiB;
   `auto` selects a size based on available memory.
-- `--compression-level LEVEL`: Zstandard levels `-7` through `22`; default `3`.
-- `--password`: prompt without echo and encrypt headers and data blocks.
+- `--compression-level LEVEL`: ZAR Zstandard levels `-7` through `22` (default `3`); direct ZIP/7z/TAR creation accepts `0` through `9` (default `6`).
+- `--compression-method METHOD`: select the direct archive compression method (for example, `lzma2` for 7z or `xz` for `.tar.xz`).
+- `--filter FILTER`: optional 7z preprocessing filter for direct `.7z` creation.
+- `--password`: prompt without echo; encrypt ZAR headers/data or direct ZIP/7z entries.
 - `--password-stdin`: encrypt using the first line from redirected standard input.
 - `--overwrite`: replace the target archive if it already exists.
 - `--metadata`: record supported platform-specific owner, group, and
