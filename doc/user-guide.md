@@ -45,11 +45,11 @@ imported under their archive paths. Import is provided by `zarlib`, and is
 available through `zarc`, `zarg`, and the language bindings.
 
 Supported 7z entry compression methods are COPY, LZMA/LZMA2, BZip2, PPMD,
-DEFLATE, Brotli, LZ4, and Zstandard. Password-protected ZIP and 7z archives
-are supported when a source password is provided; RAR encryption is not
-supported. ZIP and 7z symbolic links and supported Windows reparse points are
-imported. RAR links and special entries, and multi-volume RAR archives, are
-not supported.
+DEFLATE, Brotli, LZ4, and Zstandard. Password-protected ZIP, 7z, and
+single-volume RAR archives are supported when a source password is provided;
+for direct `zarc extract`, use `--rar-password` separately from ZAR commit passwords.
+ZIP and 7z symbolic links and supported Windows reparse points are imported.
+RAR links and special entries, and multi-volume RAR archives, are not supported.
 
 ISO images use their ISO 9660 filesystem, preferring Rock Ridge, then Joliet,
 then the primary filesystem. ISO links, special entries, and UDF-only images

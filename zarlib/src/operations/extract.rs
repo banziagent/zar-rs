@@ -1,6 +1,8 @@
+use super::InputArchivePasswords;
 use super::archive_input::{
-    ImportArchiveKind, extract_7z_with_password, extract_compressed_file, extract_iso, extract_rar,
-    extract_tar, extract_tar_gzip, extract_zip_parallel_with_password, import_archive_kind,
+    ImportArchiveKind, extract_7z_with_password, extract_compressed_file, extract_iso,
+    extract_rar_with_password, extract_tar, extract_tar_gzip, extract_zip_parallel_with_password,
+    import_archive_kind,
 };
 use super::common::*;
 use super::filters::FilterSet;
@@ -1080,34 +1082,65 @@ pub fn extract_archive_with_progress_and_filters(
     progress: Option<&dyn Progress>,
     filters: &FilterSet,
 ) -> Result<ExtractionPlan, Box<dyn std::error::Error>> {
-    if let Some(kind) = import_archive_kind(Path::new(archive)) {
-        let passwords = PasswordSet::new(password.map(<[u8]>::to_vec));
-        return extract_external_archive(
-            Path::new(archive),
-            destination,
-            options,
-            &passwords,
-            progress,
-            filters,
-            kind,
-        );
-    }
     let passwords = PasswordSet::new(password.map(<[u8]>::to_vec));
-    extract_archive_with_passwords_progress_and_filters(
+    let mut source_passwords = InputArchivePasswords::default();
+    if let (Some(password), Some(ImportArchiveKind::Rar)) =
+        (password, import_archive_kind(Path::new(archive)))
+    {
+        source_passwords.insert(PathBuf::from(archive), password);
+    }
+    extract_archive_with_source_passwords_progress_and_filters(
         archive,
         destination,
         options,
         &passwords,
+        &source_passwords,
         progress,
         filters,
     )
 }
 
+/// Extracts a ZAR archive or supported external archive with passwords supplied
+/// for the archive's encrypted commit history and per-input source files.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_archive_with_source_passwords_progress_and_filters(
+    archive: &str,
+    destination: &Path,
+    options: ExtractionOptions<'_>,
+    passwords: &PasswordSet,
+    source_passwords: &super::InputArchivePasswords,
+    progress: Option<&dyn Progress>,
+    filters: &FilterSet,
+) -> Result<ExtractionPlan, Box<dyn std::error::Error>> {
+    if let Some(kind) = import_archive_kind(Path::new(archive)) {
+        return extract_external_archive(
+            Path::new(archive),
+            destination,
+            options,
+            passwords,
+            source_passwords,
+            progress,
+            filters,
+            kind,
+        );
+    }
+    extract_archive_with_passwords_progress_and_filters(
+        archive,
+        destination,
+        options,
+        passwords,
+        progress,
+        filters,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_external_archive(
     archive: &Path,
     destination: &Path,
     options: ExtractionOptions<'_>,
     passwords: &PasswordSet,
+    source_passwords: &super::InputArchivePasswords,
     callback: Option<&dyn Progress>,
     filters: &FilterSet,
     kind: ImportArchiveKind,
@@ -1159,7 +1192,12 @@ fn extract_external_archive(
             None
         }
         ImportArchiveKind::Rar => {
-            extract_rar(archive, &temporary_root, &progress)?;
+            extract_rar_with_password(
+                archive,
+                &temporary_root,
+                &progress,
+                source_passwords.get(archive),
+            )?;
             None
         }
         ImportArchiveKind::Iso => {
@@ -1680,6 +1718,7 @@ fn extract_archive_impl(
             destination,
             options,
             passwords,
+            &InputArchivePasswords::default(),
             progress,
             filters,
             kind,

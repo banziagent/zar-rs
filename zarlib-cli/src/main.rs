@@ -1184,12 +1184,14 @@ fn input_archive_passwords(
             )
             .into());
         }
-        let is_zip_or_7z = path.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("7z")
+        let is_password_protected_format = path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("zip")
+                || extension.eq_ignore_ascii_case("7z")
+                || extension.eq_ignore_ascii_case("rar")
         });
-        if !is_zip_or_7z {
+        if !is_password_protected_format {
             return Err(format!(
-                "--import-password-for only applies to ZIP and 7z inputs: {}",
+                "--import-password-for only applies to ZIP, 7z, and RAR inputs: {}",
                 requested.display()
             )
             .into());
@@ -2208,6 +2210,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             password,
             password_stdin,
             password_for,
+            rar_password,
             no_progress,
             recheck_block_checksums: checksum_recheck,
             symlinks,
@@ -2222,11 +2225,27 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
         } => {
             let collision = parse_cli_collision_policy(&collision)?;
             let existing = parse_cli_existing_policy(&existing)?;
+            if rar_password
+                && !Path::new(&archive)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("rar"))
+            {
+                return Err("--rar-password only applies to RAR archives".into());
+            }
+            if rar_password && (from.is_some() || !commit_names.is_empty()) {
+                return Err("commit selection is only supported for ZAR archives".into());
+            }
             let passwords = if password_stdin {
                 PasswordSet::new(Some(read_password_stdin()?.into_bytes()))
             } else {
                 prompt_password_set(password, &password_for)?
             };
+            let mut source_passwords = InputArchivePasswords::default();
+            if rar_password {
+                let source_password =
+                    Zeroizing::new(prompt_password("RAR source archive password: ")?);
+                source_passwords.insert(PathBuf::from(&archive), source_password.as_bytes());
+            }
             let progress_callback = CliProgress::new(!no_progress);
             let filters = FilterSet::from_patterns(
                 &include_files,
@@ -2271,14 +2290,14 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     validation,
                 )?
             } else {
-                extract_archive_with_validation_options(
+                extract_archive_with_source_passwords_progress_and_filters(
                     &archive,
                     &destination,
                     options,
                     &passwords,
+                    &source_passwords,
                     Some(&progress_callback as &dyn Progress),
                     &filters,
-                    validation,
                 )?
             };
             if dry_run {

@@ -1377,6 +1377,7 @@ impl ZargApp {
                         });
                 });
                 self.render_extract_selection(ui);
+                self.render_input_archive_passwords(ui);
             }
             ExtractTab::Advanced => {
                 self.render_extract_advanced(ui);
@@ -1609,26 +1610,40 @@ impl ZargApp {
     }
 
     fn render_input_archive_passwords(&mut self, ui: &mut egui::Ui) {
-        let paths = self
-            .operation
-            .input_paths
-            .iter()
+        let source_paths = if self.operation.kind == Some(OperationKind::ExtractArchive) {
+            vec![PathBuf::from(&self.operation.archive)]
+        } else {
+            self.operation.input_paths.clone()
+        };
+        let paths = source_paths
+            .into_iter()
             .filter(|path| {
-                path.extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("7z")
-                })
+                if self.operation.kind == Some(OperationKind::ExtractArchive) {
+                    path.extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("rar"))
+                } else {
+                    path.extension().is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("zip")
+                            || extension.eq_ignore_ascii_case("7z")
+                            || extension.eq_ignore_ascii_case("rar")
+                    })
+                }
             })
-            .cloned()
             .collect::<BTreeSet<_>>();
         if paths.is_empty() {
             return;
         }
 
         ui.separator();
-        ui.label("Encrypted ZIP / 7z source passwords");
-        ui.weak(
-            "Enter a password only for protected source archives. These passwords are separate from ZAR encryption.",
-        );
+        if self.operation.kind == Some(OperationKind::ExtractArchive) {
+            ui.label("Encrypted RAR source password");
+            ui.weak("This is separate from any ZAR commit password.");
+        } else {
+            ui.label("Encrypted ZIP / 7z / RAR source passwords");
+            ui.weak(
+                "Enter a password only for protected source archives. These passwords are separate from ZAR encryption.",
+            );
+        }
         ui.checkbox(&mut self.operation.show_password, "Show passwords");
         for path in paths {
             let label = path.file_name().map_or_else(
@@ -1637,17 +1652,18 @@ impl ZargApp {
             );
             ui.horizontal(|ui| {
                 ui.label(label);
-                ui.add(
-                    egui::TextEdit::singleline(
-                        self.operation
-                            .input_archive_passwords
-                            .entry(path)
-                            .or_default(),
-                    )
-                    .password(!self.operation.show_password)
-                    .hint_text("Source password")
-                    .desired_width(ui.available_width()),
-                );
+                let mut password = egui::TextEdit::singleline(
+                    self.operation
+                        .input_archive_passwords
+                        .entry(path)
+                        .or_default(),
+                )
+                .password(!self.operation.show_password)
+                .hint_text("Source password");
+                if self.operation.kind == Some(OperationKind::ExtractArchive) {
+                    password = password.id(ui.make_persistent_id("extract-rar-source-password"));
+                }
+                ui.add(password.desired_width(ui.available_width()));
             });
         }
     }

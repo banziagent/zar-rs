@@ -231,9 +231,11 @@ are supported.
 ZIP, 7z, RAR, ISO, TAR, and supported standalone compressed files passed as
 input are imported by their contents rather than stored as a single source
 file. This also applies to paths passed to `zarc add`. Use
-`--import-password-for PATH` to provide a password for each protected ZIP or
-7z source. See the [compatibility matrix](../doc/compatibility-matrix.md) for
-supported suffixes, entry types, and format limitations.
+`--import-password-for PATH` to provide a password for each protected ZIP, 7z,
+or RAR source. For direct extraction of an encrypted RAR, use
+`zarc extract source.rar --rar-password`; this source password is separate from
+any ZAR commit password. See the [compatibility matrix](../doc/compatibility-matrix.md)
+for supported suffixes, entry types, and format limitations.
 
 Options:
 
@@ -484,6 +486,7 @@ zarc extract backup.zar --dry-run
 zarc extract backup.zar --output ./restored/ --strip-top-level
 zarc extract backup.zar --collision rename --existing skip
 zarc extract --password secrets.zar --output ./private/
+zarc extract encrypted.rar --rar-password --output ./restored/
 ```
 
 `--output DIR` (`-o DIR`) selects the output directory; its default is the
@@ -516,7 +519,10 @@ reconstructed file sizes.
   may be required.
 - Archived Unix sockets are recreated as filesystem socket nodes during
   extraction; no listening process or service is restored.
-- `--password`: prompt for a password to unlock encrypted headers and blocks.
+- `--password`: prompt for a password to unlock ZAR encrypted headers and blocks.
+- `--rar-password`: prompt separately for a password when extracting an encrypted
+  RAR source archive. Only applies to `.rar` inputs and cannot be combined with
+  ZAR commit selection options.
 - `--password-stdin`: read the default password from redirected standard input;
   cannot be combined with `--password` or `--password-for`.
 - `--include-file`, `--exclude-file`, `--include-folder`, `--exclude-folder`,

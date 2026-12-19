@@ -259,8 +259,17 @@ fn iso_import_streams_large_file_contents() {
     assert_eq!(contents["large.bin"], vec![0; 300 * 1024]);
 }
 
-fn write_rar(path: &std::path::Path, version: rars::ArchiveVersion, solid: bool) {
-    let mut builder = rars::Builder::new(version).solid(solid);
+fn write_rar_with_password(
+    path: &std::path::Path,
+    version: rars::ArchiveVersion,
+    solid: bool,
+    password: Option<&[u8]>,
+    header_encryption: bool,
+) {
+    let mut builder = rars::Builder::new(version)
+        .solid(solid)
+        .password(password.map(<[u8]>::to_vec))
+        .header_encryption(header_encryption);
     builder
         .add_directory(b"nested".to_vec(), None, None)
         .unwrap();
@@ -284,6 +293,141 @@ fn write_rar(path: &std::path::Path, version: rars::ArchiveVersion, solid: bool)
         )
         .unwrap();
     std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
+}
+
+fn write_rar(path: &std::path::Path, version: rars::ArchiveVersion, solid: bool) {
+    write_rar_with_password(path, version, solid, None, false);
+}
+
+#[test]
+fn encrypted_rar_imports_with_per_input_password() {
+    for (version, header_encryption) in [
+        (rars::ArchiveVersion::Rar29, false),
+        (rars::ArchiveVersion::Rar50, false),
+        (rars::ArchiveVersion::Rar50, true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let rar = directory.path().join("encrypted.rar");
+        let zar = directory.path().join("encrypted.zar");
+        let password = b"rar-import-password";
+        write_rar_with_password(&rar, version, false, Some(password), header_encryption);
+
+        let mut input_passwords = operations::InputArchivePasswords::default();
+        input_passwords.insert(&rar, password);
+        operations::create_archive_with_commit_details_and_input_passwords(
+            zar.to_str().unwrap(),
+            std::slice::from_ref(&rar),
+            false,
+            operations::EncodingOptions::default(),
+            None,
+            None,
+            operations::CreateFilterOptions {
+                input: operations::CreateInputOptions::default(),
+                filters: &operations::FilterSet::default(),
+            },
+            operations::CommitDetails {
+                name: None,
+                description: None,
+            },
+            &input_passwords,
+        )
+        .unwrap();
+
+        let imported =
+            operations::extract_archive_to_memory(zar.to_str().unwrap(), None, None, None, 0)
+                .unwrap();
+        assert_eq!(imported["nested/hello.txt"], b"hello from rar");
+        assert_eq!(imported["nested/café.txt"], b"unicode");
+        assert_eq!(imported["empty.txt"], b"");
+
+        let mut wrong_passwords = operations::InputArchivePasswords::default();
+        wrong_passwords.insert(&rar, b"wrong-password");
+        let wrong_zar = directory.path().join("wrong-password.zar");
+        let error = operations::create_archive_with_commit_details_and_input_passwords(
+            wrong_zar.to_str().unwrap(),
+            std::slice::from_ref(&rar),
+            false,
+            operations::EncodingOptions::default(),
+            None,
+            None,
+            operations::CreateFilterOptions {
+                input: operations::CreateInputOptions::default(),
+                filters: &operations::FilterSet::default(),
+            },
+            operations::CommitDetails {
+                name: None,
+                description: None,
+            },
+            &wrong_passwords,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("password"),
+            "{error}"
+        );
+        assert!(!wrong_zar.exists());
+    }
+}
+
+#[test]
+fn extracts_encrypted_rar_with_source_passwords() {
+    for (version, header_encryption) in [
+        (rars::ArchiveVersion::Rar29, false),
+        (rars::ArchiveVersion::Rar50, false),
+        (rars::ArchiveVersion::Rar50, true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let rar = directory.path().join("encrypted.rar");
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        let password = b"rar-extract-password";
+        write_rar_with_password(&rar, version, false, Some(password), header_encryption);
+
+        let options = operations::ExtractionOptions {
+            dry_run: false,
+            to: None,
+            collision_policy: operations::CollisionPolicy::Error,
+            existing_policy: operations::ExistingPolicy::Error,
+            restore_metadata: false,
+            restore_symlinks: false,
+            allow_external_link_targets: false,
+            restore_devices: false,
+            strip_top_level: false,
+        };
+        operations::extract_archive_with_progress_and_filters(
+            rar.to_str().unwrap(),
+            &output,
+            options,
+            Some(password),
+            None,
+            &operations::FilterSet::default(),
+        )
+        .unwrap_or_else(|error| {
+            panic!("RAR {version:?}, headers encrypted={header_encryption}: {error}")
+        });
+        assert_eq!(
+            std::fs::read(output.join("nested/hello.txt")).unwrap(),
+            b"hello from rar"
+        );
+
+        let wrong_output = directory.path().join("wrong-output");
+        std::fs::create_dir(&wrong_output).unwrap();
+        let error = match operations::extract_archive_with_progress_and_filters(
+            rar.to_str().unwrap(),
+            &wrong_output,
+            options,
+            Some(b"wrong-password"),
+            None,
+            &operations::FilterSet::default(),
+        ) {
+            Ok(_) => panic!("wrong RAR password was accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("password"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -569,7 +713,7 @@ fn rar_imports_reparse_points_hard_links_and_file_copies() {
 }
 
 #[test]
-fn rar_import_rejects_encrypted_and_corrupt_entries_without_changing_archive() {
+fn rar_import_rejects_corrupt_entries_without_changing_archive() {
     let directory = tempfile::tempdir().unwrap();
     let rar = directory.path().join("bad.rar");
     let original = directory.path().join("original.txt");
@@ -587,11 +731,6 @@ fn rar_import_rejects_encrypted_and_corrupt_entries_without_changing_archive() {
             .set_entry_encryption(b"file", Some(b"secret".to_vec()), None)
             .unwrap();
         std::fs::write(&rar, builder.to_bytes().unwrap()).unwrap();
-        let error =
-            crate::operations::add_archive(archive.to_str().unwrap(), std::slice::from_ref(&rar))
-                .unwrap_err();
-        assert!(error.to_string().contains("encrypted RAR"));
-        assert_eq!(std::fs::read(&archive).unwrap(), before);
 
         let mut builder = rars::Builder::new(version).store(true);
         builder

@@ -82,11 +82,11 @@ archive paths; `entries` contains non-file objects:
 
 Create and add requests accept `input_passwords`, an object keyed by the exact
 input path. Values are UTF-8 strings or byte arrays and apply only to encrypted
-ZIP/7z source files, not to ZAR commit history. For example:
+ZIP/7z/RAR source files, not to ZAR commit history. For example:
 
 ```json
 {"archive":"backup.zar","paths":["secret.zip"],
- "input_passwords":{"secret.zip":[255,0,128]}}
+ "input_passwords":{"secret.zip":[255,0,128],"secret.rar":"rar-password"}}
 ```
 
 The `export_archive` operation is available in builds with the `archive-export`
@@ -233,8 +233,9 @@ buffers after use.
 `create_archive` and `add_archive` import the contents of `.zip`, `.7z`, `.rar`, `.iso`, `.tar`,
 `.tar.gz`, `.tgz`, and `.gz` paths in their `paths` arrays, preserving the entry paths
 inside each source archive. This behavior is shared by the C, C++, Go, C#, Java,
-Python, and WASI bindings. Encrypted ZIP/7z/RAR sources and ZIP/7z/RAR links are not
-supported. Multi-volume RAR archives and RAR special entries are rejected.
+and Python bindings. WASI supports only unencrypted ZIP/7z/RAR input. The C
+binding supports per-source encrypted ZIP/7z/RAR passwords; ZIP/7z/RAR links are
+not supported. Multi-volume RAR archives and RAR special entries are rejected.
 ISO import reads ISO 9660, preferring Rock Ridge over Joliet and the primary
 namespace. ISO links, special entries, and UDF-only images are not supported.
 ISO import is limited to 100,000 entries, 16 MiB of directory metadata, and

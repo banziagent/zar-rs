@@ -73,7 +73,7 @@ add_overlay(base, overlay, paths, **options) -> dict
 Appends a commit and returns `{"warnings": [...]}`. The `password` argument
 both unlocks history and encrypts the new commit; `passwords` supplies
 per-commit history passwords. Use `input_passwords` for encrypted external
-ZIP/7z sources. If `base` is supplied, `archive` names the overlay and `folder`
+ZIP/7z/RAR sources. If `base` is supplied, `archive` names the overlay and `folder`
 may prefix new archive-relative paths. `add_overlay` is a convenience wrapper
 that calls `add_archive` with `overlay` as the archive and `base` set.
 

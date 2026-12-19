@@ -730,7 +730,10 @@ impl OperationForm {
     fn archive_import_passwords(&self) -> operations::InputArchivePasswords {
         let mut passwords = operations::InputArchivePasswords::default();
         for (path, password) in &self.input_archive_passwords {
-            if self.input_paths.contains(path) && !password.is_empty() {
+            let selected_source = self.input_paths.contains(path)
+                || (self.kind == Some(OperationKind::ExtractArchive)
+                    && Path::new(&self.archive) == path);
+            if selected_source && !password.is_empty() {
                 passwords.insert(path.clone(), password.as_bytes());
             }
         }
@@ -9859,6 +9862,7 @@ fn build_job(
                     .collect::<Result<Vec<_>, _>>()?;
                 filters.restrict_to_paths(selected);
             }
+            let source_passwords = form.archive_import_passwords();
             let destination = PathBuf::from(form.destination);
             let to = (!form.to.trim().is_empty()).then(|| form.to.clone());
             let first = (!form.first_commit.is_empty()).then(|| form.first_commit.clone());
@@ -9946,6 +9950,16 @@ fn build_job(
                         Some(progress.as_ref()),
                         &filters,
                         validate_blocks,
+                    )
+                } else if import_archive {
+                    operations::extract_archive_with_source_passwords_progress_and_filters(
+                        &archive,
+                        &destination,
+                        options,
+                        &passwords,
+                        &source_passwords,
+                        Some(progress.as_ref()),
+                        &filters,
                     )
                 } else {
                     operations::extract_archive_with_validation_options(

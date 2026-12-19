@@ -1142,20 +1142,24 @@ fn context_created_archive_shows_files_only_on_its_first_tab() {
 }
 
 #[test]
-fn new_archive_masks_a_distinct_password_for_each_zip_or_7z_input() {
+fn new_archive_masks_a_distinct_password_for_each_zip_7z_or_rar_input() {
     let mut app = ZargApp {
         operation: form(OperationKind::NewArchive, ""),
         ..Default::default()
     };
     let zip = PathBuf::from("/tmp/source.zip");
     let seven_zip = PathBuf::from("/tmp/secret.7z");
-    app.operation.input_paths = vec![zip.clone(), seven_zip.clone()];
+    let rar = PathBuf::from("/tmp/private.rar");
+    app.operation.input_paths = vec![zip.clone(), seven_zip.clone(), rar.clone()];
     app.operation
         .input_archive_passwords
         .insert(zip, "zip-secret".to_owned());
     app.operation
         .input_archive_passwords
         .insert(seven_zip, "7z-secret".to_owned());
+    app.operation
+        .input_archive_passwords
+        .insert(rar.clone(), "rar-secret".to_owned());
 
     let context = egui::Context::default();
     let output = context.run_ui(
@@ -1177,12 +1181,54 @@ fn new_archive_masks_a_distinct_password_for_each_zip_or_7z_input() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "Encrypted ZIP / 7z source passwords")
+            .any(|text| text == "Encrypted ZIP / 7z / RAR source passwords")
     );
     assert!(texts.iter().any(|text| text == "source.zip"));
     assert!(texts.iter().any(|text| text == "secret.7z"));
+    assert!(texts.iter().any(|text| text == "private.rar"));
     assert!(!texts.iter().any(|text| text.contains("zip-secret")));
     assert!(!texts.iter().any(|text| text.contains("7z-secret")));
+    assert!(!texts.iter().any(|text| text.contains("rar-secret")));
+}
+
+#[test]
+fn extract_form_masks_rar_source_password_separately_from_zar_password() {
+    let mut app = ZargApp {
+        operation: form(OperationKind::ExtractArchive, "/tmp/private.rar"),
+        ..Default::default()
+    };
+    app.operation
+        .input_archive_passwords
+        .insert(PathBuf::from("/tmp/private.rar"), "rar-secret".to_owned());
+    app.operation.extract_tab = ExtractTab::General;
+
+    let context = egui::Context::default();
+    let output = context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 500.0),
+            )),
+            ..Default::default()
+        },
+        |ui| app.render_extract_tab_contents(ui),
+    );
+    let mut texts = Vec::new();
+    for shape in &output.shapes {
+        collect_text(&shape.shape, &mut texts);
+    }
+    output.drop_without_applying_deltas();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Encrypted RAR source password")
+    );
+    assert!(!texts.iter().any(|text| text.contains("rar-secret")));
+    let passwords = app.operation.archive_import_passwords();
+    assert_eq!(
+        passwords.get(Path::new("/tmp/private.rar")),
+        Some(b"rar-secret".as_slice())
+    );
 }
 
 #[test]

@@ -388,7 +388,7 @@ files are imported with their compression suffix removed. Password-protected
 ZIP and 7z sources are supported when a source password is supplied; ZIP and
 7z symbolic links and supported Windows reparse points are imported.
 Password-protected RAR sources, RAR links and special entries, and multi-volume
-RAR archives are not supported. See the
+Multi-volume RAR archives are not supported; single-volume encrypted RAR inputs accept per-file passwords. See the
 [compatibility matrix](./compatibility-matrix.md) for format limitations.
 ISO import reads ISO 9660, preferring Rock Ridge over Joliet and the
 primary namespace. ISO links, special entries, and UDF-only images are not

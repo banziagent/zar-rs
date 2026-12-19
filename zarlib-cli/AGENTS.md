@@ -13,8 +13,8 @@
 ### Archive Creation & Modification
 - **Create**: `cargo run --bin zarc -- create <archive.zar> <paths...>`
   - Short alias: `c`
-  - Supports file/folder inputs as well as automated imports from `.zip`, `.7z`, `.rar`, `.tar`, `.iso`, `.tar.gz`, `.tgz`, and `.gz`.
-  - Flags: `--password` (or `-p`), `--aead <aes-256-gcm|chacha20-poly1305>`, `--encryption-scope <data|header|header-and-data>`, `--block-size <size>`, `--compression-level <1-22>`, `--include-file`, `--exclude-folder`, `--overwrite`.
+  - Supports file/folder inputs as well as automated imports from `.zip`, `.7z`, `.rar`, `.tar`, `.iso`, `.tar.gz`, `.tgz`, and `.gz`. Encrypted ZIP/7z/RAR inputs use per-source `--import-password-for PATH`.
+  - Flags: `--password` (or `-p`), `--import-password-for <path>` for encrypted source archives, `--aead <aes-256-gcm|chacha20-poly1305>`, `--encryption-scope <data|header|header-and-data>`, `--block-size <size>`, `--compression-level <1-22>`, `--include-file`, `--exclude-folder`, `--overwrite`.
 - **Add**: `cargo run --bin zarc -- add <archive.zar> <paths...>`
   - Short alias: `a`
   - Appends a new commit with added or modified entries.

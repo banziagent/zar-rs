@@ -802,16 +802,34 @@ fn clap_parser_accepts_cli_options_and_rejects_invalid_usage() {
             && block_size.as_deref() == Some("64K")
             && compression_level.as_deref() == Some("7")
     ));
+    let rar_password_cli = Cli::try_parse_from([
+        "zarc",
+        "create",
+        "archive.zar",
+        "secret.rar",
+        "--import-password-for",
+        "secret.rar",
+    ])
+    .unwrap();
+    assert!(matches!(
+        rar_password_cli.command,
+        Command::Create { import_password_for, .. }
+            if import_password_for == [PathBuf::from("secret.rar")]
+    ));
+
     let cli = Cli::try_parse_from([
         "zarc",
         "create",
         "archive.zar",
         "first.zip",
         "second.7z",
+        "third.rar",
         "--import-password-for",
         "first.zip",
         "--import-password-for",
         "second.7z",
+        "--import-password-for",
+        "third.rar",
     ])
     .unwrap();
     assert!(matches!(
@@ -819,7 +837,11 @@ fn clap_parser_accepts_cli_options_and_rejects_invalid_usage() {
         Command::Create {
             ref import_password_for,
             ..
-        } if import_password_for == &[PathBuf::from("first.zip"), PathBuf::from("second.7z")]
+        } if import_password_for == &[
+            PathBuf::from("first.zip"),
+            PathBuf::from("second.7z"),
+            PathBuf::from("third.rar"),
+        ]
     ));
 
     assert_eq!(
@@ -1447,6 +1469,24 @@ fn cli_accepts_encryption_scope_and_repeated_commit_password_prompts() {
         cli.command,
         Command::Extract { password_for, .. }
             if password_for == ["00000001", "00000002"]
+    ));
+}
+
+#[test]
+fn extract_accepts_rar_source_password_prompt_separately_from_commit_passwords() {
+    let cli = Cli::try_parse_from([
+        "zarc",
+        "extract",
+        "--password-for",
+        "00000001",
+        "--rar-password",
+        "archive.rar",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Extract { password_for, rar_password: true, .. }
+            if password_for == ["00000001"]
     ));
 }
 

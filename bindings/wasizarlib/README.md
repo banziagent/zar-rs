@@ -36,8 +36,8 @@ without introducing a second API implementation, including the
 `decrypt_archive_commits` range operations. As
 with the other bindings, `create_archive` and `add_archive` requests may include
 `.zip`, `.7z`, `.tar`, `.tar.gz`, or `.tgz` paths; source entry paths are
-imported into the resulting ZAR. Encrypted ZIP/7z sources and ZIP/7z links are
-not supported. TAR symbolic links are preserved where the host supports them,
+imported into the resulting ZAR. Encrypted ZIP/7z/RAR sources are not
+supported by this WASI component; ZIP/7z links are not supported. TAR symbolic links are preserved where the host supports them,
 hard links are imported as regular files, and TAR special entries are not
 supported.
 

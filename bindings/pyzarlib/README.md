@@ -203,9 +203,9 @@ Names contain 1-64 ASCII letters, digits, underscores or periods;
 descriptions contain at most 8 lines of up to 128 Unicode characters each. Updating preserves the
 commit ID and requires the selected commit's password when encrypted.
 ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ paths in `create_archive` and `add_archive` are
-imported by their internal entry paths. Encrypted ZIP/7z/RAR sources and
-ZIP/7z/RAR links are not supported. Multi-volume RAR archives and RAR special
-entries are rejected. ISO import reads ISO 9660, preferring Rock Ridge over
+imported by their internal entry paths. Per-source passwords enable encrypted
+ZIP/7z/RAR imports; ZIP/7z/RAR links are not supported. Multi-volume RAR
+archives and RAR special entries are rejected. ISO import reads ISO 9660, preferring Rock Ridge over
 Joliet and the primary namespace. ISO links, special entries, and UDF-only
 images are not supported. ISO import is limited to 100,000 entries, 16 MiB of
 directory metadata, and 64 directory levels. TAR symbolic links are preserved where the host

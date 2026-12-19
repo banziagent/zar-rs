@@ -15,10 +15,10 @@ use zip::ZipArchive;
 
 const MAX_IMPORTED_LINK_DATA: u64 = 16 * 1024;
 
-/// Passwords for encrypted ZIP and 7z source archives, keyed by their input paths.
+/// Passwords for encrypted ZIP, 7z, and RAR source archives, keyed by input path.
 ///
-/// The keys must match paths in the corresponding create or add operation's input list.
-/// ZIP passwords are passed as bytes; 7z passwords must contain valid UTF-8 text.
+/// Keys must match source paths passed to create/add or the archive path being extracted.
+/// ZIP and RAR passwords are passed as bytes; 7z passwords must contain valid UTF-8 text.
 #[derive(Default)]
 pub struct InputArchivePasswords {
     entries: HashMap<PathBuf, Zeroizing<Vec<u8>>>,
@@ -31,7 +31,8 @@ impl InputArchivePasswords {
             .insert(path.into(), Zeroizing::new(password.as_ref().to_vec()));
     }
 
-    fn get(&self, path: &Path) -> Option<&[u8]> {
+    /// Returns the password associated with a source archive path.
+    pub fn get(&self, path: &Path) -> Option<&[u8]> {
         self.entries.get(path).map(|password| password.as_slice())
     }
 }
@@ -180,7 +181,12 @@ pub(super) fn scan_input_paths_in_folder_with_passwords(
                     None
                 }
                 ImportArchiveKind::Rar => {
-                    special_entries = extract_rar(&source, &temporary_root, &progress)?;
+                    special_entries = extract_rar_with_password(
+                        &source,
+                        &temporary_root,
+                        &progress,
+                        input_password,
+                    )?;
                     None
                 }
                 ImportArchiveKind::Iso => {
@@ -419,10 +425,11 @@ pub(super) fn extract_iso(
     Ok(())
 }
 
-pub(super) fn extract_rar(
+pub(crate) fn extract_rar_with_password(
     source: &Path,
     destination: &Path,
     progress: &ProgressReporter<'_>,
+    password: Option<&[u8]>,
 ) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
     progress.check_cancelled()?;
     let cancellation = rars::ReadCancellation::new();
@@ -446,7 +453,7 @@ pub(super) fn extract_rar(
         } else {
             None
         };
-        let result = extract_rar_inner(source, destination, progress, &cancellation);
+        let result = extract_rar_inner(source, destination, progress, &cancellation, password);
         drop(finished);
         if let Some(watcher) = watcher {
             watcher.join().expect("RAR cancellation watcher panicked");
@@ -454,7 +461,7 @@ pub(super) fn extract_rar(
         result
     });
     #[cfg(target_os = "wasi")]
-    let result = extract_rar_inner(source, destination, progress, &cancellation);
+    let result = extract_rar_inner(source, destination, progress, &cancellation, password);
     let entries = result?;
     progress.check_cancelled()?;
     Ok(entries)
@@ -465,9 +472,21 @@ fn extract_rar_inner(
     destination: &Path,
     progress: &ProgressReporter<'_>,
     cancellation: &rars::ReadCancellation,
+    password: Option<&[u8]>,
 ) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
-    let options = rars::ArchiveReadOptions::new().with_cancellation(cancellation);
-    let archive = rars::ArchiveReader::read_reader_with_options(File::open(source)?, options)?;
+    let options =
+        rars::ArchiveReadOptions::with_optional_password(password).with_cancellation(cancellation);
+    let archive = match rars::ArchiveReader::read_reader_with_options(File::open(source)?, options)
+    {
+        Ok(archive) => archive,
+        Err(error) if error.kind() == rars::ErrorKind::PasswordRequired => {
+            return Err("encrypted RAR headers require a source archive password".into());
+        }
+        Err(error) if error.kind() == rars::ErrorKind::BadPassword => {
+            return Err("incorrect RAR password".into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let is_volume = match &archive {
         rars::Archive::Rar13(archive) => archive.main.is_volume(),
         rars::Archive::Rar15To40(archive) => archive.main.is_volume(),
@@ -480,8 +499,8 @@ fn extract_rar_inner(
     for member in archive.members() {
         progress.check_cancelled()?;
         let meta = &member.meta;
-        if meta.is_encrypted {
-            return Err("encrypted RAR entries are not supported".into());
+        if meta.is_encrypted && password.is_none() {
+            return Err("encrypted RAR entries require a source archive password".into());
         }
         if meta.is_split_before || meta.is_split_after {
             return Err("split RAR entries are not supported".into());
@@ -1983,6 +2002,7 @@ fn tar_archive_path(
 #[cfg(test)]
 mod import_tests {
     use super::*;
+    use std::fs;
 
     fn append_global_pax(builder: &mut tar::Builder<Vec<u8>>, records: &[(&str, &[u8])]) {
         let mut contents = Vec::new();
@@ -2425,6 +2445,64 @@ mod import_tests {
     }
 
     #[test]
+    fn encrypted_rar_imports_with_per_input_passwords_and_preserves_contents() {
+        for version in [rars::ArchiveVersion::Rar29, rars::ArchiveVersion::Rar50] {
+            for header_encryption in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let source = directory.path().join("encrypted.rar");
+                let output = directory.path().join("extracted");
+                fs::create_dir(&output).unwrap();
+                let password = b"rar-import-password";
+                let mut builder = rars::Builder::new(version)
+                    .solid(false)
+                    .password(Some(password.to_vec()))
+                    .header_encryption(header_encryption);
+                builder
+                    .add_bytes(
+                        b"hello.txt".to_vec(),
+                        b"encrypted RAR payload".to_vec(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                fs::write(&source, builder.to_bytes().unwrap()).unwrap();
+
+                let mut passwords = InputArchivePasswords::default();
+                passwords.insert(&source, password);
+                extract_rar_with_password(
+                    &source,
+                    &output,
+                    &ProgressReporter(None),
+                    passwords.get(&source),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("RAR {version:?}, headers encrypted={header_encryption}: {error}")
+                });
+                assert_eq!(
+                    fs::read(output.join("hello.txt")).unwrap(),
+                    b"encrypted RAR payload",
+                    "RAR {version:?}, headers encrypted={header_encryption}"
+                );
+
+                let wrong_output = directory.path().join("wrong-password");
+                fs::create_dir(&wrong_output).unwrap();
+                let error = extract_rar_with_password(
+                    &source,
+                    &wrong_output,
+                    &ProgressReporter(None),
+                    Some(b"wrong-password"),
+                )
+                .unwrap_err();
+                assert!(
+                    error.to_string().to_ascii_lowercase().contains("password")
+                        || error.to_string().to_ascii_lowercase().contains("crc"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn imports_encrypted_zip_and_7z_with_per_input_passwords() {
         use std::io::Write;
 
@@ -2459,10 +2537,36 @@ mod import_tests {
             .unwrap();
         sevenz_writer.finish().unwrap();
 
-        let inputs = [zip_path.clone(), sevenz_path.clone()];
+        let rar_path = directory.path().join("rar4-password.rar");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rars-0.13.0/tests/fixtures/rar15_40/encrypted");
+        let rar_fixture = fixture_dir.join("rar4_password.rar");
+        if rar_fixture.is_file() {
+            fs::copy(&rar_fixture, &rar_path).unwrap();
+        } else {
+            let mut rar_builder = rars::Builder::new(rars::ArchiveVersion::Rar50)
+                .password(Some(b"rar-password".to_vec()));
+            rar_builder
+                .add_bytes(
+                    b"rar-secret.txt".to_vec(),
+                    b"rar contents".to_vec(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            fs::write(&rar_path, rar_builder.to_bytes().unwrap()).unwrap();
+        }
+
+        let inputs = [zip_path.clone(), sevenz_path.clone(), rar_path.clone()];
         let mut passwords = InputArchivePasswords::default();
         passwords.insert(&zip_path, b"zip-password");
         passwords.insert(&sevenz_path, b"7z-password");
+        let rar_password = if rar_fixture.is_file() {
+            b"password".as_slice()
+        } else {
+            b"rar-password".as_slice()
+        };
+        passwords.insert(&rar_path, rar_password);
         let scanned = scan_input_paths_with_passwords(
             &inputs,
             directory.path(),
@@ -3129,14 +3233,17 @@ mod rar_path_tests {
             .unwrap();
         std::fs::write(&source, builder.to_bytes().unwrap()).unwrap();
         let progress = ImportProgress { cancelled: false };
-        extract_rar(&source, &output, &ProgressReporter(Some(&progress))).unwrap();
+        extract_rar_with_password(&source, &output, &ProgressReporter(Some(&progress)), None)
+            .unwrap();
         assert_eq!(
             std::fs::read(output.join("nested/file")).unwrap(),
             b"RAR contents"
         );
 
         let cancelled = ImportProgress { cancelled: true };
-        let error = extract_rar(&source, &output, &ProgressReporter(Some(&cancelled))).unwrap_err();
+        let error =
+            extract_rar_with_password(&source, &output, &ProgressReporter(Some(&cancelled)), None)
+                .unwrap_err();
         assert!(error.to_string().contains("cancelled"));
         assert_eq!(
             std::fs::read(output.join("nested/file")).unwrap(),

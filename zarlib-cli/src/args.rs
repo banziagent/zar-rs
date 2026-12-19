@@ -165,7 +165,7 @@ pub(crate) enum Command {
             blocks using Zstandard, and optionally encrypts block payloads and headers using AEAD \
             (AES-256-GCM or ChaCha20-Poly1305) with an Argon2id-derived key.\n\n\
             ZIP, 7z, RAR, ISO, TAR, and standalone GZ/BZ2/XZ/ZST input paths are imported using their contents; standalone compressed files use their basename without the compression suffix. \
-            Protected ZIP/7z inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
+            Protected ZIP/7z/RAR inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
             USAGE EXAMPLES:\n  \
               zarc create archive.zar docs/ src/ file.txt\n  \
               zarc create backup.zip docs/ src/\n  \
@@ -268,7 +268,7 @@ pub(crate) enum Command {
             help = "Prompt for a default password without echoing input to encrypt the new archive"
         )]
         password: bool,
-        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z input; repeat for each protected input")]
+        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z/RAR input; repeat for each protected input")]
         import_password_for: Vec<PathBuf>,
         #[arg(
             long,
@@ -325,7 +325,7 @@ pub(crate) enum Command {
             supported archive files are selected. Output filenames use the source name with its \
             archive extension replaced by `.zar`. Without --output-folder, each output is placed \
             alongside its source file.\n\n\
-            Use --import-password-for PATH for each protected ZIP or 7z source. The command reports the current source, step count, and byte progress while converting.\n\n\
+            Use --import-password-for PATH for each protected ZIP, 7z, or RAR source. The command reports the current source, step count, and byte progress while converting.\n\n\
             USAGE EXAMPLES:\n  \
               zarc convert downloads/\n  \
               zarc convert downloads/ --filter '*.zip'\n  \
@@ -341,7 +341,7 @@ pub(crate) enum Command {
             help = "Archive files or folders containing source archives"
         )]
         inputs: Vec<PathBuf>,
-        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z source; repeat for each protected source")]
+        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z/RAR source; repeat for each protected source")]
         import_password_for: Vec<PathBuf>,
         #[arg(
             long = "output-folder",
@@ -385,7 +385,7 @@ pub(crate) enum Command {
             repeatedly to unlock earlier commits that use different passwords. Existing files with matching \
             archive paths will be updated in the new commit's table of contents (TOC), while \
             untouched files from earlier commits remain preserved. ZIP, 7z, RAR, ISO, TAR, TAR.GZ, TGZ, and GZ input paths are imported \
-            using their contents. Protected ZIP/7z inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
+            using their contents. Protected ZIP/7z/RAR inputs require --import-password-for PATH. ZIP and 7z symbolic links and supported Windows reparse points are imported. RAR links, multi-volume archives, and special entries are not supported. TAR symbolic links, hard links, and supported special entries are imported; restoration depends on the destination filesystem. See the compatibility matrix for format details.\n\n\
             USAGE EXAMPLES:\n  \
               zarc add archive.zar newfile.txt extra_docs/\n  \
               zarc add archive.zar downloaded.zip\n  \
@@ -462,7 +462,7 @@ pub(crate) enum Command {
             help = "Prompt for the new commit encryption password"
         )]
         password: bool,
-        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z input; repeat for each protected input")]
+        #[arg(long = "import-password-for", value_name = "PATH", action = clap::ArgAction::Append, help = "Prompt for the password of this encrypted ZIP/7z/RAR input; repeat for each protected input")]
         import_password_for: Vec<PathBuf>,
         #[arg(
             long,
@@ -1054,6 +1054,7 @@ pub(crate) enum Command {
               zarc extract --dry-run archive.zar\n  \
               zarc extract --metadata --symlinks archive.zar\n  \
               zarc extract --password archive.zar\n  \
+              zarc extract --rar-password archive.rar\n  \
               zarc extract --include-file '*.txt' --exclude-folder private archive.zar"
     )]
     Extract {
@@ -1156,6 +1157,12 @@ pub(crate) enum Command {
             help = "Prompt for a password for this commit; may be repeated"
         )]
         password_for: Vec<String>,
+        #[arg(
+            long = "rar-password",
+            help = "Prompt for the encrypted RAR source password when extracting RAR"
+        )]
+        rar_password: bool,
+
         #[arg(long = "include-file", alias = "if", value_name = "PATTERN", action = clap::ArgAction::Append, help = "Include matching file fnmatch patterns; may be repeated")]
         include_files: Vec<String>,
         #[arg(long = "exclude-file", alias = "ef", value_name = "PATTERN", action = clap::ArgAction::Append, help = "Exclude matching file fnmatch patterns (overrides includes)")]
