@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Benchmark native archive creation and extraction tools against one ZAR dataset.
+
+The script extracts a source ZAR once, creates ZIP, 7z, TAR.GZ, TAR.XZ, and ZAR
+archives with their respective tools, then times native extraction and zarc's
+import/extraction path. A RAR archive is prepared outside the timed creation
+suite so RAR/unRAR and zarc's RAR importer can also be measured. Extraction is
+checked against the source tree's regular-file paths and sizes after each timed
+run. Timings are wall-clock measurements; cache state is not forcibly changed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Sequence
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_ARCHIVE = ROOT / "testdata" / "linux-6.18.67-built.zar"
+DEFAULT_ZARC = ROOT / "target" / "release" / ("zarc.exe" if os.name == "nt" else "zarc")
+if not DEFAULT_ZARC.is_file():
+    DEFAULT_ZARC = ROOT / "target" / "debug" / ("zarc.exe" if os.name == "nt" else "zarc")
+DEFAULT_REPORT = ROOT / "doc" / "benchmarks" / "benchmark-extract-create-linux-6.18.67-built.md"
+MIB = 1024 * 1024
+SUPPORTED_FORMATS = ("zip", "7z", "tar.gz", "tar.xz")
+
+
+@dataclass
+class Result:
+    operation: str
+    archive_format: str
+    tool: str
+    status: str = "pending"
+    seconds: list[float] = field(default_factory=list)
+    archive_bytes: int | None = None
+    detail: str = ""
+
+    @property
+    def median(self) -> float | None:
+        return statistics.median(self.seconds) if self.seconds else None
+
+
+def run(command: Sequence[str], *, cwd: Path | None = None, timeout: float = 7200) -> None:
+    completed = subprocess.run(
+        list(map(str, command)),
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        check=False,
+        timeout=timeout,
+    )
+    if completed.returncode:
+        output = completed.stdout[-4000:]
+        raise RuntimeError(
+            f"exit {completed.returncode}: {' '.join(map(str, command))}\n{output}"
+        )
+
+
+def manifest(root: Path) -> dict[str, int]:
+    """Return regular-file paths and sizes without following directory symlinks."""
+    if not root.is_dir():
+        raise ValueError(f"source tree is not a directory: {root}")
+    files: dict[str, int] = {}
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(directory)
+        dirnames[:] = sorted(name for name in dirnames if not (current / name).is_symlink())
+        for name in filenames:
+            path = current / name
+            if path.is_symlink():
+                continue
+            if path.is_file():
+                files[path.relative_to(root).as_posix()] = path.stat().st_size
+    return files
+
+
+def verify_tree(root: Path, expected: dict[str, int]) -> None:
+    actual = manifest(root)
+    missing = sorted(expected.keys() - actual.keys())
+    extra = sorted(actual.keys() - expected.keys())
+    changed = sorted(path for path in expected.keys() & actual.keys() if expected[path] != actual[path])
+    if missing or extra or changed:
+        raise RuntimeError(
+            f"extracted tree mismatch: {len(missing)} missing, {len(extra)} extra, "
+            f"{len(changed)} size mismatches; examples: missing={missing[:3]}, "
+            f"extra={extra[:3]}, changed={changed[:3]}"
+        )
+
+
+def source_root(extracted: Path) -> Path:
+    children = list(extracted.iterdir())
+    files_at_root = [path for path in children if path.is_file() and not path.is_symlink()]
+    dirs_at_root = [path for path in children if path.is_dir() and not path.is_symlink()]
+    if not files_at_root and len(dirs_at_root) == 1 and len(children) == 1:
+        return dirs_at_root[0]
+    return extracted
+
+
+def count_symlinks(root: Path) -> int:
+    count = 0
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(directory)
+        count += sum((current / name).is_symlink() for name in dirnames)
+        count += sum((current / name).is_symlink() for name in filenames)
+    return count
+
+
+def create_command(fmt: str, archive: Path, source: Path, tools: dict[str, str]) -> tuple[list[str], Path | None]:
+    parent = source.parent
+    name = source.name
+    if fmt == "zip":
+        return [tools["zip"], "-q", "-r", "-6", "-y", str(archive), name], parent
+    if fmt == "7z":
+        return [tools["7z"], "a", "-t7z", "-mx=5", "-bd", "-snl", str(archive), name], parent
+    if fmt == "tar.gz":
+        return [tools["tar"], "-czf", str(archive), "-C", str(parent), name], None
+    if fmt == "tar.xz":
+        return [tools["tar"], "-cJf", str(archive), "-C", str(parent), name], None
+    if fmt == "zar":
+        return [tools["zarc"], "create", "--no-config", "--no-progress", str(archive), name], parent
+    raise ValueError(f"unsupported creation format: {fmt}")
+
+
+def extraction_command(fmt: str, archive: Path, destination: Path, tools: dict[str, str]) -> tuple[list[str], Path | None]:
+    if fmt == "zip":
+        return [tools["unzip"], "-q", "-o", str(archive), "-d", str(destination)], None
+    if fmt == "7z":
+        return [tools["7z"], "x", "-bd", "-y", f"-o{destination}", str(archive)], None
+    if fmt in ("tar.gz", "tar.xz"):
+        flag = "-xzf" if fmt == "tar.gz" else "-xJf"
+        return [tools["tar"], flag, str(archive), "-C", str(destination)], None
+    if fmt == "rar":
+        rar = tools.get("unrar") or tools["rar"]
+        return [rar, "x", "-idq", str(archive), f"{destination}{os.sep}"], None
+    if fmt == "zar":
+        return [tools["zarc"], "extract", "--no-config", "--no-progress", "--output", str(destination), str(archive)], None
+    raise ValueError(f"unsupported extraction format: {fmt}")
+
+
+def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
+    """Select native extractor plus zarc's importer, without duplicate cases."""
+    native = {
+        "zip": ("unzip", "unzip"),
+        "7z": ("7z", "7z"),
+        "tar.gz": ("tar", "tar"),
+        "tar.xz": ("tar", "tar"),
+        "zar": ("zarc", "zarc"),
+    }
+    if fmt == "rar":
+        extractor = tools.get("unrar", tools["rar"])
+        label = "unrar" if "unrar" in tools else "rar (extract fallback)"
+        return [(extractor, label), (tools["zarc"], "zarc")]
+    native_name, label = native[fmt]
+    selected = [(tools[native_name], label)] if native_name in tools else []
+    if fmt != "zar":
+        selected.append((tools["zarc"], "zarc"))
+    return selected
+
+
+def run_7z_extract(command: list[str], *, expected_link_warnings: int) -> None:
+    completed = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        check=False,
+        timeout=7200,
+    )
+    if completed.returncode == 0:
+        return
+    warnings = [
+        line
+        for line in completed.stdout.splitlines()
+        if re.match(r"^ERROR: Dangerous (?:symbolic )?link path was ignored :", line)
+    ]
+    errors = [line for line in completed.stdout.splitlines() if line.startswith("ERROR: ")]
+    if (
+        completed.returncode == 2
+        and expected_link_warnings > 0
+        and 0 < len(warnings) <= expected_link_warnings
+        and len(errors) == len(warnings)
+        and f"Sub items Errors: {len(warnings)}" in completed.stdout
+    ):
+        return
+    raise RuntimeError(
+        f"7z extraction exited {completed.returncode}: {' '.join(command)}\n"
+        f"{completed.stdout[-4000:]}"
+    )
+
+
+def locate_tools(zarc: str | None = None) -> dict[str, str]:
+    tools: dict[str, str] = {}
+    for name in ("zip", "unzip", "7z", "tar", "rar", "unrar"):
+        found = shutil.which(name)
+        if found:
+            tools[name] = found
+    selected_zarc = zarc or (str(DEFAULT_ZARC) if DEFAULT_ZARC.is_file() else shutil.which("zarc"))
+    if selected_zarc:
+        tools["zarc"] = str(selected_zarc)
+    return tools
+
+
+def missing_tools(tools: dict[str, str]) -> list[str]:
+    """Check all requested archiver utilities before touching the benchmark data."""
+    # rar is required to create the RAR fixture. Its `x` command also extracts
+    # archives, so a separate unrar executable is optional.
+    required = ("zarc", "zip", "unzip", "7z", "tar", "rar")
+    return [name for name in required if name not in tools]
+
+
+def tool_version(executable: str, args: Sequence[str]) -> str:
+    try:
+        result = subprocess.run(
+            [executable, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"unavailable ({error})"
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return lines[0] if lines else f"exit {result.returncode}"
+
+
+def create_rar_fixture(source: Path, output: Path, tools: dict[str, str]) -> None:
+    rar = tools.get("rar")
+    if not rar:
+        raise RuntimeError("RAR fixture preparation requires the `rar` command")
+    run([rar, "a", "-r", "-idq", "-m3", "-ol", str(output), source.name], cwd=source.parent)
+
+
+def markdown_report(
+    archive: Path,
+    source: Path,
+    source_manifest: dict[str, int],
+    create_results: list[Result],
+    extract_results: list[Result],
+    tools: dict[str, str],
+    repetitions: int,
+) -> str:
+    total_bytes = sum(source_manifest.values())
+    lines = [
+        "# Archive creation and extraction benchmark",
+        "",
+        f"Run date: {dt.datetime.now().astimezone().isoformat(timespec='seconds')}",
+        f"- Host: {platform.platform()}",
+        f"- CPU: {platform.processor() or platform.machine()} ({os.cpu_count() or 'unknown'} logical CPUs)",
+        f"- Source archive: `{archive}` ({archive.stat().st_size / MIB:.1f} MiB)",
+        f"- Extracted tree: `{source}` ({len(source_manifest):,} regular files, {total_bytes / MIB:.1f} MiB)",
+        f"- Repetitions per case: {repetitions}",
+        "- Validation: every timed extraction is checked after timing against regular-file paths and sizes.",
+        "- Timing: wall-clock process time; cache is not dropped, and source trees are reused between runs.",
+        "- Symlinks and special files are excluded from verification; extraction of archive bytes is timed, verification is not.",
+        "",
+        "## Tool versions",
+        "",
+    ]
+    version_specs = {
+        "zarc": ["--version"], "zip": ["-v"], "unzip": ["-v"], "7z": [],
+        "tar": ["--version"], "rar": [], "unrar": [],
+    }
+    for name in version_specs:
+        if name in tools:
+            lines.append(f"- `{name}`: {tool_version(tools[name], version_specs[name])}")
+    lines.extend(["", "## Creation", "", "| Format | Tool | Archive size | Min | Median | Max | Status |", "|---|---|---:|---:|---:|---:|---|"])
+    lines.extend(_result_row(result) for result in create_results)
+    lines.extend(["", "## Extraction", "", "| Input format | Tool | Min | Median | Max | Verified | Status |", "|---|---|---:|---:|---:|---|---|"])
+    lines.extend(_result_row(result) for result in extract_results)
+    lines.extend([
+        "",
+        "## Notes",
+        "",
+        "- The RAR archive is generated once with `rar` for extraction tests; RAR creation is not part of the timed creation comparison.",
+        "- `zarc` creation produces ZAR, not ZIP/7z/TAR; its result is included as the native ZAR baseline.",
+        "- Each output archive is created with its format's ordinary command-line defaults (ZIP level 6, 7z LZMA2 level 5, gzip/xz defaults, ZAR defaults).",
+        "- Extraction rows compare each format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
+        "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _result_row(result: Result) -> str:
+    detail = result.detail.replace("|", "\\|").replace("\n", " ")
+    if result.status == "ok" and result.seconds:
+        low = f"{min(result.seconds):.3f} s"
+        median = f"{statistics.median(result.seconds):.3f} s"
+        high = f"{max(result.seconds):.3f} s"
+    else:
+        low = median = high = "—"
+    size = f"{result.archive_bytes / MIB:.1f} MiB" if result.archive_bytes is not None else "—"
+    if result.operation == "create":
+        return f"| {result.archive_format} | {result.tool} | {size} | {low} | {median} | {high} | {result.status}{(': ' + detail) if detail else ''} |"
+    verified = "yes" if result.status == "ok" else "—"
+    return f"| {result.archive_format} | {result.tool} | {low} | {median} | {high} | {verified} | {result.status}{(': ' + detail) if detail else ''} |"
+
+
+def benchmark(
+    archive: Path,
+    zarc: str | None,
+    report: Path,
+    repetitions: int,
+) -> int:
+    tools = locate_tools(zarc)
+    absent = missing_tools(tools)
+    if absent:
+        formatted = "\n".join(f"  - {name}" for name in absent)
+        raise RuntimeError(
+            "Missing required benchmark tools (no benchmarks were started):\n"
+            f"{formatted}\n"
+            "Install the missing tools and rerun. rar can also extract RAR archives; "
+            "unrar is an optional preferred extractor."
+        )
+    if not archive.is_file():
+        raise FileNotFoundError(f"source ZAR does not exist: {archive}")
+
+    create_results: list[Result] = []
+    extract_results: list[Result] = []
+    with tempfile.TemporaryDirectory(prefix="zar-archive-benchmark-") as temporary:
+        work = Path(temporary)
+        source_extract = work / "source"
+        source_extract.mkdir()
+        run([tools["zarc"], "extract", "--no-config", "--no-progress", "--output", str(source_extract), str(archive)])
+        source = source_root(source_extract)
+        expected = manifest(source)
+        expected_link_warnings = count_symlinks(source)
+        if not expected:
+            raise RuntimeError("source ZAR extracted no regular files")
+
+        archive_root = work / "generated"
+        archive_root.mkdir()
+        rar_path = archive_root / "source.rar"
+        rar_ready = False
+        if "rar" in tools:
+            try:
+                create_rar_fixture(source, rar_path, tools)
+                rar_ready = True
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                extract_results.append(Result("extract", "rar", "rar/unrar + zarc", status="failed", detail=f"RAR fixture: {error}"))
+
+        created_archives: dict[str, Path] = {}
+        create_specs = [
+            ("zip", "zip", ["zip"]),
+            ("7z", "7z", ["7z"]),
+            ("tar.gz", "tar", ["tar"]),
+            ("tar.xz", "tar", ["tar"]),
+            ("zar", "zarc", ["zarc"]),
+        ]
+        for fmt, tool_name, required in create_specs:
+            result = Result("create", fmt, tool_name)
+            missing = [name for name in required if name not in tools]
+            if missing:
+                result.status = "skipped"
+                result.detail = "missing: " + ", ".join(missing)
+                create_results.append(result)
+                continue
+            suffix = {"zip": ".zip", "7z": ".7z", "tar.gz": ".tar.gz", "tar.xz": ".tar.xz", "zar": ".zar"}[fmt]
+            output = archive_root / f"source{suffix}"
+            try:
+                for _ in range(repetitions):
+                    output.unlink(missing_ok=True)
+                    command, cwd = create_command(fmt, output, source, tools)
+                    start = time.perf_counter()
+                    run(command, cwd=cwd)
+                    result.seconds.append(time.perf_counter() - start)
+                result.status = "ok"
+                result.archive_bytes = output.stat().st_size
+                created_archives[fmt] = output
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                result.status = "failed"
+                result.detail = str(error)
+            create_results.append(result)
+
+        extraction_inputs: list[tuple[str, Path, list[tuple[str, str]]]] = []
+        for fmt, output in created_archives.items():
+            extraction_inputs.append((fmt, output, extraction_tools(fmt, tools)))
+        if rar_ready:
+            extraction_inputs.append(("rar", rar_path, extraction_tools("rar", tools)))
+
+        for fmt, input_archive, extractors in extraction_inputs:
+            for executable, label in extractors:
+                result = Result("extract", fmt, label, archive_bytes=input_archive.stat().st_size)
+                try:
+                    for iteration in range(repetitions):
+                        destination = work / "extract" / f"{fmt}-{label.replace('/', '-')}-{iteration}"
+                        shutil.rmtree(destination, ignore_errors=True)
+                        destination.mkdir(parents=True)
+                        actual_fmt = "rar" if fmt == "rar" else fmt
+                        if label == "unzip (zip fallback)":
+                            command = [executable, "-q", "-o", str(input_archive), "-d", str(destination)]
+                            cwd = None
+                        else:
+                            command, cwd = extraction_command(actual_fmt, input_archive, destination, tools)
+                            if fmt == "rar" and label != "zarc":
+                                command = [executable, "x", "-idq", str(input_archive), f"{destination}{os.sep}"]
+                        start = time.perf_counter()
+                        if fmt == "7z" and label == "7z":
+                            run_7z_extract(command, expected_link_warnings=expected_link_warnings)
+                        else:
+                            run(command, cwd=cwd)
+                        result.seconds.append(time.perf_counter() - start)
+                        verify_tree(source_root(destination), expected)
+                        shutil.rmtree(destination)
+                    result.status = "ok"
+                except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
+                    result.status = "failed"
+                    result.detail = str(error)
+                extract_results.append(result)
+
+        if not rar_ready and not any(item.archive_format == "rar" for item in extract_results):
+            extract_results.append(Result("extract", "rar", "rar/unrar + zarc", status="skipped", detail="RAR utility unavailable"))
+
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(
+            markdown_report(archive, source, expected, create_results, extract_results, tools, repetitions),
+            encoding="utf-8",
+        )
+    print(f"Wrote benchmark report: {report}", flush=True)
+    return int(any(result.status == "failed" for result in create_results + extract_results))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE, help="source ZAR archive (default: %(default)s)")
+    parser.add_argument("--zarc", help="zarc executable (default: repository target/release, target/debug, then PATH)")
+    parser.add_argument("--report", type=Path, default=DEFAULT_REPORT, help="Markdown report path")
+    parser.add_argument("--iterations", type=int, default=1, help="timed repetitions per case (default: %(default)s)")
+    parser.add_argument(
+        "--check-tools",
+        action="store_true",
+        help="only check required utilities, print any missing tools, and stop",
+    )
+    args = parser.parse_args(argv)
+    if args.iterations < 1:
+        parser.error("--iterations must be at least 1")
+    tools = locate_tools(args.zarc)
+    absent = missing_tools(tools)
+    print("Benchmark tool preflight:", flush=True)
+    for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar"):
+        if name in tools:
+            print(f"  available {name}: {tools[name]}", flush=True)
+        elif name == "unrar" and "rar" in tools:
+            print(f"  optional {name}: missing; using rar x for RAR extraction", flush=True)
+        else:
+            print(f"  MISSING {name}", flush=True)
+    if absent:
+        print(
+            "Missing required benchmark tools; install them and rerun. "
+            "No benchmark work was started.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    if args.check_tools:
+        print("All required benchmark tools are available. No benchmark was started.", flush=True)
+        return 0
+    try:
+        return benchmark(args.archive.resolve(), args.zarc, args.report.resolve(), args.iterations)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"benchmark failed: {error}", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
