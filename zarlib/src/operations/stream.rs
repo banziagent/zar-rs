@@ -300,6 +300,120 @@ impl<S: Read> Read for CompressedStream<S> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                Err(io::Error::other("write failed"))
+            } else {
+                Ok(buffer.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                Err(io::Error::other("flush failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn write_and_flush_failures_latch_the_writer() {
+        let mut stream = CompressedStream::new(FailingWriter {
+            fail_write: true,
+            fail_flush: false,
+        });
+        stream.write_all(b"data").unwrap();
+        assert!(
+            stream
+                .flush()
+                .unwrap_err()
+                .to_string()
+                .contains("write failed")
+        );
+        assert_eq!(
+            stream.write(b"more").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        let mut stream = CompressedStream::new(FailingWriter {
+            fail_write: false,
+            fail_flush: true,
+        });
+        stream.write_all(b"data").unwrap();
+        assert!(
+            stream
+                .flush()
+                .unwrap_err()
+                .to_string()
+                .contains("flush failed")
+        );
+        assert_eq!(
+            stream.write(b"more").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn exhausted_write_index_is_rejected_before_and_during_flush() {
+        let mut stream = CompressedStream::new(Vec::new());
+        stream.next_write_index = u64::from(u32::MAX) + 1;
+        assert!(
+            stream
+                .write(b"data")
+                .unwrap_err()
+                .to_string()
+                .contains("exhausted")
+        );
+
+        let mut stream = CompressedStream::new(Vec::new());
+        stream.pending.extend_from_slice(b"data");
+        stream.next_write_index = u64::from(u32::MAX) + 1;
+        assert!(
+            stream
+                .flush()
+                .unwrap_err()
+                .to_string()
+                .contains("exhausted")
+        );
+    }
+
+    #[test]
+    fn legacy_empty_block_is_rejected_and_read_error_is_latched() {
+        let frame = crate::BlockFrame::from_uncompressed_compressed(0, b"", 3).unwrap();
+        let mut encoded = Vec::new();
+        frame.write_to(&mut encoded).unwrap();
+        let mut stream = CompressedStream::new_legacy(io::Cursor::new(encoded));
+        let mut output = [0; 1];
+        assert_eq!(stream.read(&mut []).unwrap(), 0);
+        assert_eq!(
+            stream.read(&mut output).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            stream.read(&mut output).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut stream = CompressedStream::new_legacy(io::Cursor::new(Vec::<u8>::new()));
+        assert_eq!(stream.read(&mut output).unwrap(), 0);
+    }
+}
+
 /// A regular file to add to a new archive. The reader is consumed to EOF.
 pub struct StreamInput<'a> {
     pub path: &'a str,

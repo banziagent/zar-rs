@@ -2534,4 +2534,668 @@ mod tests {
         .unwrap();
         assert_eq!(actual.values().next().unwrap(), b"new archive contents");
     }
+
+    #[test]
+    fn format_helpers_cover_each_suffix_and_7z_mapping() {
+        for suffix in [
+            "tar", "tar.gz", "tgz", "tar.bz2", "tbz2", "tar.xz", "txz", "tar.lzma", "tar.zst",
+            "tzst",
+        ] {
+            assert_eq!(
+                ExportFormat::from_path(Path::new(&format!("archive.{suffix}"))).unwrap(),
+                ExportFormat::Tar
+            );
+        }
+        assert_eq!(
+            ExportFormat::from_path(Path::new("ARCHIVE.ZIP")).unwrap(),
+            ExportFormat::Zip
+        );
+        assert_eq!(
+            ExportFormat::from_path(Path::new("ARCHIVE.7Z")).unwrap(),
+            ExportFormat::SevenZip
+        );
+        assert!(ExportFormat::from_path(Path::new(".")).is_err());
+        assert!(ExportFormat::from_path(Path::new("archive.unknown")).is_err());
+
+        for method in [
+            ExportCompressionMethod::Lzma,
+            ExportCompressionMethod::Lzma2,
+            ExportCompressionMethod::Ppmd,
+            ExportCompressionMethod::Bzip2,
+            ExportCompressionMethod::Brotli,
+            ExportCompressionMethod::Lz4,
+            ExportCompressionMethod::Zstandard,
+            ExportCompressionMethod::Deflate,
+            ExportCompressionMethod::Copy,
+        ] {
+            seven_zip_compression(method, 3).unwrap();
+        }
+        assert!(seven_zip_compression(ExportCompressionMethod::Deflate64, 3).is_err());
+        assert!(seven_zip_compression(ExportCompressionMethod::Gzip, 3).is_err());
+
+        assert_eq!(ExportCompressionMethod::Deflate64.label(), "Deflate64");
+        assert_eq!(ExportCompressionMethod::Bzip2.label(), "BZip2");
+        assert_eq!(ExportCompressionMethod::Zstandard.label(), "Zstandard");
+        assert_eq!(ExportCompressionMethod::Xz.label(), "XZ");
+        assert_eq!(ExportCompressionMethod::Ppmd.label(), "PPMd");
+        assert_eq!(ExportCompressionMethod::Lzma.label(), "LZMA");
+        assert_eq!(ExportCompressionMethod::Lzma2.label(), "LZMA2");
+        assert_eq!(ExportCompressionMethod::Brotli.label(), "Brotli");
+        assert_eq!(ExportCompressionMethod::Lz4.label(), "LZ4");
+        assert_eq!(ExportCompressionMethod::Copy.label(), "Copy");
+        assert_eq!(ExportCompressionMethod::Gzip.label(), "Gzip");
+    }
+
+    #[test]
+    fn export_entry_attributes_and_embedded_payloads_are_consistent() {
+        let base = |kind, is_directory, permissions| ExportEntry {
+            source: PathBuf::new(),
+            archive_path: "entry".to_owned(),
+            kind,
+            payload: None,
+            is_directory,
+            size: 0,
+            #[cfg(unix)]
+            mode: 0,
+            permissions,
+            modified: None,
+            created: None,
+            accessed: None,
+        };
+
+        let symlink = base(ExportEntryKind::Symlink("target".to_owned()), false, None);
+        assert_eq!(
+            ExportEntry::embedded_data(&symlink.kind).unwrap(),
+            Some(b"target".to_vec())
+        );
+        assert_eq!(symlink.unix_mode() & 0o170000, 0o120000);
+        let pipe = base(ExportEntryKind::NamedPipe, false, None);
+        assert_eq!(
+            ExportEntry::embedded_data(&pipe.kind).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(pipe.unix_mode() & 0o170000, 0o010000);
+        let socket = base(ExportEntryKind::UnixSocket, false, None);
+        assert_eq!(socket.unix_mode() & 0o170000, 0o140000);
+        let character = base(
+            ExportEntryKind::Device {
+                kind: DeviceKind::Character,
+                major: 1,
+                minor: 2,
+            },
+            false,
+            None,
+        );
+        assert_eq!(character.unix_mode() & 0o170000, 0o020000);
+        assert_eq!(
+            ExportEntry::embedded_data(&character.kind).unwrap(),
+            Some([1_u32.to_le_bytes(), 2_u32.to_le_bytes()].concat())
+        );
+        let block = base(
+            ExportEntryKind::Device {
+                kind: DeviceKind::Block,
+                major: 3,
+                minor: 4,
+            },
+            false,
+            None,
+        );
+        assert_eq!(block.unix_mode() & 0o170000, 0o060000);
+        let directory = base(ExportEntryKind::Directory, true, Some(0o750));
+        assert_eq!(directory.unix_mode(), 0o040750);
+        let reparse = base(
+            ExportEntryKind::WindowsReparsePoint {
+                tag: 7,
+                data: vec![1, 2],
+                is_directory: true,
+            },
+            false,
+            None,
+        );
+        assert_eq!(reparse.windows_attributes() & 0x410, 0x410);
+        assert_eq!(reparse.unix_mode() & 0o170000, 0o100000);
+        assert!(ExportEntry::embedded_data(&reparse.kind).unwrap().is_some());
+        assert_eq!(
+            ExportCompressionMethod::Deflate.output_suffix(ExportFormat::Zip),
+            ".zip"
+        );
+        assert_eq!(
+            ExportCompressionMethod::Copy.output_suffix(ExportFormat::Tar),
+            ".tar"
+        );
+        assert_eq!(
+            ExportCompressionMethod::Lzma.output_suffix(ExportFormat::Tar),
+            ".tar.lzma"
+        );
+        assert_eq!(
+            ExportCompressionMethod::Bzip2.output_suffix(ExportFormat::Tar),
+            ".tar.bz2"
+        );
+        assert_eq!(
+            ExportCompressionMethod::Zstandard.output_suffix(ExportFormat::Tar),
+            ".tar.zst"
+        );
+        assert!(
+            !ExportCompressionMethod::Lzma
+                .matches_output_path(ExportFormat::Tar, Path::new("wrong.tar.gz"))
+        );
+        assert!(
+            ExportCompressionMethod::Gzip
+                .matches_output_path(ExportFormat::Tar, Path::new("upper.TGZ"))
+        );
+    }
+
+    #[test]
+    fn export_validation_rejects_unsupported_options_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        fs::write(&source, b"contents").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        let options = |output: &Path, options: ExportOptions<'_>| {
+            export_archive_with_progress(
+                archive.to_str().unwrap(),
+                output,
+                options,
+                &PasswordSet::default(),
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        assert!(options(Path::new("bad.rar"), ExportOptions::default()).contains("filename"));
+        let bad_zip = directory.path().join("bad.zip");
+        let wrong_zip = directory.path().join("wrong.zip");
+        let wrong_tar = directory.path().join("wrong.tar.gz");
+        assert!(
+            options(
+                &bad_zip,
+                ExportOptions {
+                    compression_level: 10,
+                    ..Default::default()
+                }
+            )
+            .contains("between 0 and 9")
+        );
+        assert!(
+            options(
+                &wrong_zip,
+                ExportOptions {
+                    compression_method: Some(ExportCompressionMethod::Gzip),
+                    ..Default::default()
+                }
+            )
+            .contains("not supported")
+        );
+        assert!(
+            options(
+                &wrong_tar,
+                ExportOptions {
+                    compression_method: Some(ExportCompressionMethod::Xz),
+                    ..Default::default()
+                }
+            )
+            .contains("suffix")
+        );
+        assert!(
+            options(
+                &wrong_zip,
+                ExportOptions {
+                    seven_zip_filter: Some(SevenZipFilter::Delta),
+                    ..Default::default()
+                }
+            )
+            .contains("only valid for 7z")
+        );
+        assert!(
+            options(
+                &wrong_zip,
+                ExportOptions {
+                    password: Some(""),
+                    ..Default::default()
+                }
+            )
+            .contains("must not be empty")
+        );
+        assert!(
+            options(
+                &wrong_zip,
+                ExportOptions {
+                    password: Some("secret"),
+                    compression_method: Some(ExportCompressionMethod::Deflate64),
+                    ..Default::default()
+                }
+            )
+            .contains("does not support password")
+        );
+        assert!(validate_export_paths(archive.to_str().unwrap(), &archive, true).is_err());
+        assert!(validate_export_paths(archive.to_str().unwrap(), directory.path(), true).is_err());
+        assert!(
+            validate_export_paths(
+                archive.to_str().unwrap(),
+                &directory.path().join("absent/output.zip"),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_readers_and_7z_metadata_preserve_payload_and_attributes() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("contents");
+        fs::write(&source, b"file bytes").unwrap();
+        let entry = ExportEntry {
+            source: source.clone(),
+            archive_path: "file".to_owned(),
+            kind: ExportEntryKind::File,
+            payload: None,
+            is_directory: false,
+            size: 10,
+            #[cfg(unix)]
+            mode: 0o644,
+            permissions: Some(0o444),
+            modified: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)),
+            created: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_001)),
+            accessed: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_002)),
+        };
+        assert!(entry.is_file());
+        assert_eq!(entry.output_size(ExportFormat::Zip), 10);
+        assert_eq!(entry.zip_data_with_progress(None).unwrap(), b"file bytes");
+        let zip_options = entry.zip_options(6, ExportCompressionMethod::Deflate);
+        let _ = zip_options;
+        assert_ne!(entry.zip_external_attributes(), 0);
+        assert_eq!(entry.windows_attributes() & 0x20, 0x20);
+        let archive_entry = export_7z_entry(&entry);
+        assert!(archive_entry.has_creation_date);
+        assert!(archive_entry.has_last_modified_date);
+        assert!(archive_entry.has_access_date);
+        assert!(archive_entry.windows_attributes & 0x1 != 0);
+
+        let payload = ExportEntry {
+            payload: Some(b"embedded".to_vec()),
+            ..entry
+        };
+        assert_eq!(payload.zip_data_with_progress(None).unwrap(), b"embedded");
+        assert_eq!(
+            ExportEntry {
+                kind: ExportEntryKind::Symlink("target".to_owned()),
+                payload: Some(b"embedded".to_vec()),
+                source: payload.source.clone(),
+                archive_path: payload.archive_path.clone(),
+                is_directory: payload.is_directory,
+                size: payload.size,
+                #[cfg(unix)]
+                mode: payload.mode,
+                permissions: payload.permissions,
+                modified: payload.modified,
+                created: payload.created,
+                accessed: payload.accessed,
+            }
+            .output_size(ExportFormat::SevenZip),
+            8
+        );
+        let unix_epoch = ExportEntry {
+            modified: Some(UNIX_EPOCH - std::time::Duration::from_secs(1)),
+            ..payload
+        };
+        assert_eq!(export_mtime(&unix_epoch), 0);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn parallel_tar_writer_preserves_file_order_and_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = ["one", "two"].map(|name| {
+            let source = directory.path().join(name);
+            fs::write(&source, format!("contents-{name}")).unwrap();
+            ExportEntry {
+                source,
+                archive_path: format!("{name}.txt"),
+                kind: ExportEntryKind::File,
+                payload: None,
+                is_directory: false,
+                size: 10 + name.len() as u64,
+                #[cfg(unix)]
+                mode: 0o644,
+                permissions: Some(0o644),
+                modified: None,
+                created: None,
+                accessed: None,
+            }
+        });
+        let output = tempfile::tempfile().unwrap();
+        let mut builder = tar::Builder::new(output);
+        append_tar_entries_parallel(&mut builder, &entries, None, 2).unwrap();
+        let mut output = builder.into_inner().unwrap();
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut archive = tar::Archive::new(output);
+        let found = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let path = entry.path().unwrap().to_string_lossy().into_owned();
+                let mut contents = Vec::new();
+                entry.read_to_end(&mut contents).unwrap();
+                while contents.last() == Some(&0) {
+                    contents.pop();
+                }
+                (path, contents)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                ("one.txt".to_owned(), b"contents-one".to_vec()),
+                ("two.txt".to_owned(), b"contents-two".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn zip_and_tar_writers_honor_cancellation_and_tar_finishes_formats() {
+        struct Cancelled;
+        impl Progress for Cancelled {
+            fn message(&self, _: &str) {}
+            fn advance(&self, _: u64) {}
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::write(&source, b"data").unwrap();
+        let entry = ExportEntry {
+            source: source.clone(),
+            archive_path: "source".to_owned(),
+            kind: ExportEntryKind::File,
+            payload: None,
+            is_directory: false,
+            size: 4,
+            #[cfg(unix)]
+            mode: 0o644,
+            permissions: Some(0o644),
+            modified: None,
+            created: None,
+            accessed: None,
+        };
+        let output = directory.path().join("cancelled.zip");
+        assert!(
+            write_zip_sequential(
+                &output,
+                std::slice::from_ref(&entry),
+                6,
+                ExportCompressionMethod::Deflate,
+                None,
+                Some(&Cancelled),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled")
+        );
+        assert!(
+            write_tar(
+                &directory.path().join("cancelled.tar"),
+                std::slice::from_ref(&entry),
+                ExportCompressionMethod::Copy,
+                3,
+                Some(&Cancelled),
+            )
+            .is_err()
+        );
+
+        for method in [
+            ExportCompressionMethod::Gzip,
+            ExportCompressionMethod::Bzip2,
+            ExportCompressionMethod::Xz,
+            ExportCompressionMethod::Zstandard,
+            ExportCompressionMethod::Copy,
+            ExportCompressionMethod::Lzma,
+        ] {
+            let output = directory.path().join(
+                method
+                    .output_suffix(ExportFormat::Tar)
+                    .trim_start_matches('.'),
+            );
+            write_tar(&output, std::slice::from_ref(&entry), method, 1, None).unwrap();
+            assert!(fs::metadata(output).unwrap().len() > 0);
+        }
+    }
+
+    #[test]
+    fn tar_entry_writer_preserves_all_supported_types_and_defaults() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let entry = |archive_path: &str, kind, payload| {
+            let is_directory = matches!(kind, ExportEntryKind::Directory);
+            ExportEntry {
+                source: PathBuf::new(),
+                archive_path: archive_path.to_owned(),
+                kind,
+                payload,
+                is_directory,
+                size: 0,
+                #[cfg(unix)]
+                mode: 0,
+                permissions: None,
+                modified: None,
+                created: None,
+                accessed: None,
+            }
+        };
+        let entries = [
+            entry("dir", ExportEntryKind::Directory, None),
+            entry("link", ExportEntryKind::Symlink("target".to_owned()), None),
+            entry(
+                "reparse",
+                ExportEntryKind::WindowsReparsePoint {
+                    tag: 1,
+                    data: vec![0xab],
+                    is_directory: false,
+                },
+                None,
+            ),
+            entry("pipe", ExportEntryKind::NamedPipe, None),
+            entry("socket", ExportEntryKind::UnixSocket, None),
+            entry(
+                "device",
+                ExportEntryKind::Device {
+                    kind: DeviceKind::Character,
+                    major: 1,
+                    minor: 2,
+                },
+                None,
+            ),
+        ];
+        for item in &entries {
+            append_tar_entry(&mut builder, item, io::empty()).unwrap();
+        }
+        let mut archive = tar::Archive::new(Cursor::new(builder.into_inner().unwrap()));
+        let entries = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.path().unwrap().to_string_lossy().into_owned();
+                let kind = entry.header().entry_type();
+                (name, kind)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 6);
+        assert!(
+            entries
+                .iter()
+                .any(|(name, kind)| name == "dir" && kind.is_dir())
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(name, kind)| name == "link" && kind.is_symlink())
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(name, kind)| name == "pipe" && kind.is_fifo())
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(name, kind)| name == "device" && kind.is_character_special())
+        );
+        assert_eq!(
+            export_mode(&entry("default", ExportEntryKind::File, None)),
+            0o644
+        );
+        assert_eq!(
+            export_mode(&entry("default-dir", ExportEntryKind::Directory, None)),
+            0o755
+        );
+        assert_eq!(
+            export_mtime(&entry("no-time", ExportEntryKind::File, None)),
+            0
+        );
+        assert!(
+            entry("file", ExportEntryKind::File, None)
+                .zip_data_with_progress(None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn progress_wrappers_forward_io_and_stop_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct Callback {
+            cancelled: AtomicBool,
+            advanced: AtomicU64,
+        }
+        impl Progress for Callback {
+            fn message(&self, _: &str) {}
+            fn advance(&self, amount: u64) {
+                self.advanced.fetch_add(amount, Ordering::Relaxed);
+            }
+            fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::Relaxed)
+            }
+        }
+
+        let callback = Callback {
+            cancelled: AtomicBool::new(false),
+            advanced: AtomicU64::new(0),
+        };
+        let mut inner = Cursor::new(Vec::new());
+        {
+            let mut writer = ProgressWriter {
+                inner: &mut inner,
+                progress: Some(&callback),
+            };
+            writer.write_all(b"bytes").unwrap();
+            writer.flush().unwrap();
+            writer.seek(SeekFrom::Start(0)).unwrap();
+        }
+        assert_eq!(inner.into_inner(), b"bytes");
+        assert_eq!(callback.advanced.load(Ordering::Relaxed), 5);
+
+        callback.cancelled.store(true, Ordering::Relaxed);
+        let mut writer = ProgressWriter {
+            inner: Vec::new(),
+            progress: Some(&callback),
+        };
+        assert_eq!(
+            writer.write(b"nope").unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(writer.flush().is_ok());
+
+        callback.cancelled.store(false, Ordering::Relaxed);
+        let mut source = Cursor::new(b"read bytes".to_vec());
+        let mut reader = ProgressReader::new(&mut source, Some(&callback));
+        let mut bytes = [0; 4];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 4);
+        assert_eq!(&bytes, b"read");
+        assert_eq!(reader.seek(SeekFrom::Start(5)).unwrap(), 5);
+        assert_eq!(callback.advanced.load(Ordering::Relaxed), 9);
+    }
+
+    #[test]
+    fn parallel_zip_writer_handles_directories_payloads_and_missing_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let file_path = directory.path().join("file");
+        fs::write(&file_path, b"file data").unwrap();
+        let entries = [
+            ExportEntry {
+                source: file_path.clone(),
+                archive_path: "dir".to_owned(),
+                kind: ExportEntryKind::Directory,
+                payload: None,
+                is_directory: true,
+                size: 0,
+                #[cfg(unix)]
+                mode: 0o755,
+                permissions: Some(0o755),
+                modified: None,
+                created: None,
+                accessed: None,
+            },
+            ExportEntry {
+                source: file_path,
+                archive_path: "file".to_owned(),
+                kind: ExportEntryKind::File,
+                payload: Some(b"inline".to_vec()),
+                is_directory: false,
+                size: 6,
+                #[cfg(unix)]
+                mode: 0o644,
+                permissions: Some(0o644),
+                modified: None,
+                created: None,
+                accessed: None,
+            },
+        ];
+        let output = directory.path().join("parallel.zip");
+        write_zip_parallel(
+            &output,
+            &entries,
+            6,
+            ExportCompressionMethod::Deflate,
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+        let archive = zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
+        assert_eq!(archive.file_names().count(), 2);
+
+        let missing = ExportEntry {
+            source: directory.path().join("missing"),
+            archive_path: "missing".to_owned(),
+            kind: ExportEntryKind::File,
+            payload: None,
+            is_directory: false,
+            size: 1,
+            #[cfg(unix)]
+            mode: 0o644,
+            permissions: None,
+            modified: None,
+            created: None,
+            accessed: None,
+        };
+        assert!(
+            write_zip_entry_spool(
+                &directory.path().join("missing-spool"),
+                &missing,
+                zip_file_options(6, ExportCompressionMethod::Deflate),
+                ExportCompressionMethod::Deflate,
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
 }

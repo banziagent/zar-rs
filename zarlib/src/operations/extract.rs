@@ -6234,4 +6234,461 @@ mod tests {
             assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"abc");
         }
     }
+
+    #[test]
+    fn extraction_summary_and_internal_error_helpers_cover_boundaries() {
+        let mut toc = Toc::default();
+        let path = |value| ArchivePath::new(value).unwrap();
+        toc.apply_commit(&[
+            TocChange::PutDirectory { path: path("dir") },
+            TocChange::PutFile {
+                path: path("empty"),
+                entry: FileEntry::new(0, Vec::new()).unwrap(),
+            },
+            TocChange::PutFile {
+                path: path("tiny"),
+                entry: FileEntry::new(8, vec![0]).unwrap(),
+            },
+            TocChange::PutFile {
+                path: path("small"),
+                entry: FileEntry::new(9, vec![1]).unwrap(),
+            },
+            TocChange::PutFile {
+                path: path("big"),
+                entry: FileEntry::new(8 * 1024 * 1024, vec![2]).unwrap(),
+            },
+            TocChange::PutSymlink {
+                path: path("link"),
+                target: "target".to_owned(),
+            },
+            TocChange::PutWindowsReparsePoint {
+                path: path("reparse"),
+                tag: crate::windows_reparse::SYMLINK_TAG,
+                data: crate::windows_reparse::payload_from_target(
+                    crate::windows_reparse::SYMLINK_TAG,
+                    "target",
+                )
+                .unwrap(),
+                is_directory: false,
+            },
+            TocChange::PutNamedPipe { path: path("pipe") },
+            TocChange::PutUnixSocket {
+                path: path("socket"),
+            },
+            TocChange::PutDevice {
+                path: path("device"),
+                kind: DeviceKind::Character,
+                major: 1,
+                minor: 2,
+            },
+        ])
+        .unwrap();
+        let summary = summarize_toc(&toc, true, true).unwrap();
+        assert_eq!(summary.empty_files, 1);
+        assert_eq!(summary.tiny_files, 1);
+        assert_eq!(summary.small_files, 1);
+        assert_eq!(summary.big_files, 1);
+        assert_eq!(summary.directories, 1);
+        assert_eq!(summary.symlinks, 2);
+        assert_eq!(summary.named_pipes, 1);
+        assert_eq!(summary.other_special, 1);
+        assert_eq!(summary.devices, 1);
+        assert_eq!(summarize_toc(&toc, false, false).unwrap().symlinks, 0);
+
+        let wrapped = ExtractionFailure::wrap(io::Error::other("wrapped"));
+        assert_eq!(wrapped.to_string(), "wrapped");
+        assert!(std::error::Error::source(&wrapped).is_some());
+        let plain = ExtractionFailure::from_error("plain failure".into());
+        assert_eq!(plain.to_string(), "plain failure");
+        assert!(std::error::Error::source(&plain).is_none());
+        let io_failure = ExtractionFailure::from_error(
+            io::Error::new(io::ErrorKind::NotFound, "missing").into(),
+        );
+        assert!(std::error::Error::source(&io_failure).is_some());
+        assert_eq!(escape_glob("a*[b]?{c}"), "a[*][[]b][?][{]c}");
+    }
+
+    #[test]
+    fn extraction_path_helpers_validate_ranges_and_preserve_policies() {
+        assert_eq!(
+            entry_block_range(&FileEntry::new(4, vec![1]).unwrap(), 1, 8).unwrap(),
+            0..8
+        );
+        assert_eq!(
+            entry_block_range(
+                &FileEntry::new(3, vec![1]).unwrap().with_block_offset(2),
+                1,
+                8,
+            )
+            .unwrap(),
+            2..5
+        );
+        assert!(
+            entry_block_range(
+                &FileEntry::new(3, vec![1]).unwrap().with_block_offset(2),
+                2,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            entry_block_range(
+                &FileEntry::new(8, vec![1])
+                    .unwrap()
+                    .with_block_offset(u32::MAX),
+                1,
+                8,
+            )
+            .is_err()
+        );
+        assert_eq!(extraction_collision_key("A/File", true), "A/File");
+        assert_eq!(extraction_collision_key("A/File", false), "a/file");
+        let mut reserved = ["out/file (1).txt".to_owned()].into();
+        assert_eq!(
+            next_renamed_path(Path::new("out/file.txt"), &mut reserved, true),
+            Path::new("out/file (2).txt")
+        );
+        assert_eq!(
+            next_renamed_path(Path::new("out/README"), &mut reserved, true),
+            Path::new("out/README (1)")
+        );
+        assert!(
+            validate_interactive_policies(true, CollisionPolicy::Ask, ExistingPolicy::Ask).is_ok()
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let target = destination.join("file");
+        std::fs::write(&target, b"original").unwrap();
+        let mut output =
+            create_extraction_file(&destination, &target, ExistingPolicy::Overwrite).unwrap();
+        output.write_all(b"new").unwrap();
+        drop(output);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(create_extraction_file(&destination, &target, ExistingPolicy::Error).is_err());
+        assert!(create_extraction_file(&destination, &target, ExistingPolicy::Skip).is_err());
+
+        let source = ExtractedSource::symlink("target".to_owned(), None);
+        assert!(
+            validate_destination_paths(
+                &destination,
+                &[],
+                &[(target.clone(), source.clone())],
+                ExistingPolicy::Error,
+            )
+            .is_err()
+        );
+        std::fs::remove_file(&target).unwrap();
+        assert!(
+            validate_destination_paths(
+                &directory.path().join("not-a-dir"),
+                &[],
+                &[],
+                ExistingPolicy::Error,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_destination_paths(
+                &destination,
+                &[],
+                &[(target.clone(), source)],
+                ExistingPolicy::Error,
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_validation_and_destination_walk_reject_escape_and_symlink_components() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for safe in ["file", "./file", "../neighbor/file"] {
+            validate_link_target(safe, &destination, &destination.join("nested/link")).unwrap();
+        }
+        for unsafe_target in ["/absolute", "../../escape"] {
+            assert!(
+                validate_link_target(unsafe_target, &destination, &destination.join("link"))
+                    .is_err()
+            );
+        }
+        assert!(validate_link_target("file", &destination, &outside.join("link")).is_err());
+
+        let link = destination.join("linked-dir");
+        symlink(&outside, &link).unwrap();
+        let error = open_destination_root(&link).unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::ELOOP | libc::ENOTDIR)
+        ));
+        assert!(open_parent_directory(&destination, &outside.join("file"), false).is_err());
+        assert!(
+            open_parent_directory_for_creation(&destination, &destination.join("nested/file"))
+                .is_ok()
+        );
+
+        let mut checked = HashSet::new();
+        assert!(
+            reject_symlink_components_cached(&destination, &link.join("file"), &mut checked,)
+                .is_err()
+        );
+        let valid = destination.join("safe");
+        std::fs::create_dir(&valid).unwrap();
+        assert!(
+            reject_symlink_components_cached(&destination, &valid.join("file"), &mut checked)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn windows_link_and_destination_type_validation_cover_distinct_cases() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let target = destination.join("link");
+        let encode = |name: &str| {
+            let words = name.encode_utf16().collect::<Vec<_>>();
+            let length = (words.len() * 2) as u16;
+            let mut data = Vec::new();
+            data.extend_from_slice(&0_u16.to_le_bytes());
+            data.extend_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&1_u32.to_le_bytes());
+            for word in words.iter().copied().chain(words.iter().copied()) {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            data
+        };
+        let relative = encode("target");
+        validate_windows_link_targets(
+            crate::windows_reparse::SYMLINK_TAG,
+            &relative,
+            &destination,
+            &target,
+            false,
+        )
+        .unwrap();
+        for external in [r"C:\outside", r"\rooted"] {
+            let data = encode(external);
+            assert!(
+                validate_windows_link_targets(
+                    crate::windows_reparse::SYMLINK_TAG,
+                    &data,
+                    &destination,
+                    &target,
+                    false,
+                )
+                .is_err()
+            );
+            validate_windows_link_targets(
+                crate::windows_reparse::SYMLINK_TAG,
+                &data,
+                &destination,
+                &target,
+                true,
+            )
+            .unwrap();
+        }
+
+        let existing = directory.path().join("existing");
+        std::fs::write(&existing, b"file").unwrap();
+        let pipe = ExtractedSource::named_pipe(None);
+        assert!(
+            validate_destination_paths(
+                directory.path(),
+                &[],
+                &[(existing.clone(), pipe)],
+                ExistingPolicy::Overwrite,
+            )
+            .is_err()
+        );
+        let regular = ExtractedSource {
+            entry: FileEntry::new(4, vec![1]).unwrap(),
+            blocks: Vec::new(),
+            metadata: None,
+            kind: ExtractedKind::File,
+            hard_link_group: None,
+        };
+        validate_destination_paths(
+            directory.path(),
+            &[],
+            &[(existing.clone(), regular.clone())],
+            ExistingPolicy::Overwrite,
+        )
+        .unwrap();
+        validate_destination_paths(
+            directory.path(),
+            &[],
+            &[(existing, regular)],
+            ExistingPolicy::Error,
+        )
+        .unwrap();
+        let existing_directory = directory.path().join("existing-directory");
+        std::fs::create_dir(&existing_directory).unwrap();
+        assert!(
+            validate_destination_paths(
+                directory.path(),
+                &[],
+                &[(
+                    existing_directory,
+                    ExtractedSource {
+                        entry: FileEntry::new(0, Vec::new()).unwrap(),
+                        blocks: Vec::new(),
+                        metadata: None,
+                        kind: ExtractedKind::File,
+                        hard_link_group: None,
+                    }
+                )],
+                ExistingPolicy::Error,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn high_level_external_zip_extraction_restores_special_entries_and_policies() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let external = directory.path().join("source.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&external).unwrap());
+        zip.add_directory("nested/", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.start_file("nested/data.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"external archive data").unwrap();
+        zip.add_symlink(
+            "nested/link",
+            "data.txt",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let destination = directory.path().join("out");
+        let options = ExtractionOptions {
+            dry_run: false,
+            to: None,
+            collision_policy: CollisionPolicy::Rename,
+            existing_policy: ExistingPolicy::Error,
+            restore_metadata: false,
+            restore_symlinks: true,
+            allow_external_link_targets: false,
+            restore_devices: true,
+            strip_top_level: false,
+        };
+        let plan = extract_archive_with_progress_and_filters(
+            external.to_str().unwrap(),
+            &destination,
+            options,
+            None,
+            None,
+            &FilterSet::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("nested/data.txt")).unwrap(),
+            b"external archive data"
+        );
+        assert_eq!(
+            std::fs::read_link(destination.join("nested/link")).unwrap(),
+            Path::new("data.txt")
+        );
+        assert!(plan.directories.contains(&destination.join("nested")));
+
+        let error = extract_archive_with_progress_and_filters(
+            external.to_str().unwrap(),
+            &destination,
+            options,
+            None,
+            None,
+            &FilterSet::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("already exists")
+                || error.to_string().contains("without overwriting")
+        );
+
+        let missing = directory.path().join("missing.zip");
+        assert!(
+            extract_archive_with_progress_and_filters(
+                missing.to_str().unwrap(),
+                &directory.path().join("missing-out"),
+                options,
+                None,
+                None,
+                &FilterSet::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn external_archive_skip_and_confirmation_decisions_preserve_files() {
+        use std::io::Write;
+
+        struct Decide(OverwriteDecision);
+        impl Progress for Decide {
+            fn message(&self, _: &str) {}
+            fn advance(&self, _: u64) {}
+            fn is_interactive(&self) -> bool {
+                true
+            }
+            fn confirm_overwrite(
+                &self,
+                _: &str,
+            ) -> Result<OverwriteDecision, Box<dyn std::error::Error>> {
+                Ok(self.0)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("input.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("file.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"archive data").unwrap();
+        zip.finish().unwrap();
+
+        for decision in [OverwriteDecision::No, OverwriteDecision::Never] {
+            let destination = directory.path().join(format!("skip-{decision:?}"));
+            std::fs::create_dir(&destination).unwrap();
+            std::fs::write(destination.join("file.txt"), b"existing").unwrap();
+            let progress = Decide(decision);
+            extract_archive_with_progress_and_filters(
+                archive.to_str().unwrap(),
+                &destination,
+                ExtractionOptions {
+                    dry_run: false,
+                    to: None,
+                    collision_policy: CollisionPolicy::Error,
+                    existing_policy: ExistingPolicy::Ask,
+                    restore_metadata: false,
+                    restore_symlinks: false,
+                    allow_external_link_targets: false,
+                    restore_devices: false,
+                    strip_top_level: false,
+                },
+                None,
+                Some(&progress),
+                &FilterSet::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(destination.join("file.txt")).unwrap(),
+                b"existing"
+            );
+        }
+    }
 }

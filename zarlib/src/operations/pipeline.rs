@@ -2665,4 +2665,189 @@ mod tests {
         ));
         assert!(strict_warnings.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn tree_filter_keeps_selected_ancestors_and_summarizes_all_entry_types() {
+        use super::{filter_tree_entries, summarize_tree_entries};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let entry = |archive_path: &str, kind: TreeEntryKind, size| TreeEntry {
+            archive_path: archive_path.to_owned(),
+            source_path: file.path().to_owned(),
+            kind,
+            size,
+            modified_unix_millis: None,
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+            archive_metadata: None,
+        };
+        let entries = vec![
+            entry("folder", TreeEntryKind::Directory, 0),
+            entry("folder/keep", TreeEntryKind::File, 3),
+            entry("folder/drop", TreeEntryKind::File, 5),
+            entry(
+                "link",
+                TreeEntryKind::Symlink {
+                    target: "keep".into(),
+                },
+                0,
+            ),
+            entry(
+                "reparse",
+                TreeEntryKind::WindowsReparsePoint {
+                    tag: 1,
+                    data: vec![],
+                    is_directory: false,
+                },
+                0,
+            ),
+            entry("pipe", TreeEntryKind::NamedPipe, 0),
+            entry(
+                "device",
+                TreeEntryKind::Device {
+                    kind: DeviceKind::Block,
+                    major: 1,
+                    minor: 2,
+                },
+                0,
+            ),
+            entry("socket", TreeEntryKind::UnixSocket, 0),
+            entry("unsupported", TreeEntryKind::Unsupported, 0),
+        ];
+        let filters = crate::operations::FilterSet::from_patterns(
+            &["folder/keep".to_owned()],
+            &[],
+            &[],
+            &[],
+            &[] as &[std::path::PathBuf],
+        )
+        .unwrap();
+        let filtered = filter_tree_entries(entries.clone(), &filters);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|entry| entry.archive_path.as_str())
+                .collect::<Vec<_>>(),
+            ["folder", "folder/keep"]
+        );
+        assert_eq!(
+            filter_tree_entries(entries.clone(), &crate::operations::FilterSet::default()).len(),
+            entries.len()
+        );
+
+        let summary = summarize_tree_entries(&entries).unwrap();
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.tiny_files, 2);
+        assert_eq!(summary.total_bytes, 8);
+        assert_eq!(summary.directories, 1);
+        assert_eq!(summary.symlinks, 2);
+        assert_eq!(summary.named_pipes, 1);
+        assert_eq!(summary.devices, 1);
+        assert_eq!(summary.other_special, 2);
+
+        let overflow = [
+            entry("one", TreeEntryKind::File, u64::MAX),
+            entry("two", TreeEntryKind::File, 1),
+        ];
+        assert!(summarize_tree_entries(&overflow).is_err());
+        assert!(archive_prefix(Path::new("../outside"), Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn tree_scanner_classification_and_metadata_capture_validate_edge_inputs() {
+        use super::{
+            classify_scanned_entry, duplicate_blocks, get_hard_link_id, summarize_tree_entries,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, b"file").unwrap();
+        let metadata = std::fs::symlink_metadata(&file).unwrap();
+        assert!(matches!(
+            classify_scanned_entry(&file, &metadata, false, false, true).unwrap(),
+            TreeEntryKind::File
+        ));
+        assert_eq!(
+            get_hard_link_id(&file, &metadata),
+            get_hard_link_id(&file, &metadata)
+        );
+
+        let candidates = HashMap::from([(
+            3,
+            vec![
+                super::DedupCandidate {
+                    checksum: None,
+                    tiny_contents: b"abc".to_vec(),
+                    block_indices: vec![7],
+                },
+                super::DedupCandidate {
+                    checksum: Some(9),
+                    tiny_contents: Vec::new(),
+                    block_indices: vec![8],
+                },
+            ],
+        )]);
+        assert_eq!(
+            duplicate_blocks(&candidates, 3, None, b"abc"),
+            Some(vec![7])
+        );
+        assert_eq!(
+            duplicate_blocks(&candidates, 3, Some(9), b""),
+            Some(vec![8])
+        );
+        assert_eq!(duplicate_blocks(&candidates, 4, Some(9), b""), None);
+
+        let mut entries = vec![TreeEntry {
+            archive_path: "empty".to_owned(),
+            source_path: file,
+            kind: TreeEntryKind::File,
+            size: 0,
+            modified_unix_millis: None,
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+            archive_metadata: None,
+        }];
+        assert_eq!(summarize_tree_entries(&entries).unwrap().empty_files, 1);
+        entries[0].archive_path = "bad\\path".to_owned();
+        assert!(summarize_tree_entries(&entries).is_ok());
+    }
+
+    #[test]
+    fn directory_filtering_selects_explicit_directories_and_children() {
+        use super::filter_tree_entries;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let entry = |archive_path: &str, kind| TreeEntry {
+            archive_path: archive_path.to_owned(),
+            source_path: file.path().to_owned(),
+            kind,
+            size: 0,
+            modified_unix_millis: None,
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+            archive_metadata: None,
+        };
+        let entries = vec![
+            entry("folder", TreeEntryKind::Directory),
+            entry("folder/file", TreeEntryKind::File),
+            entry("other", TreeEntryKind::Directory),
+            entry("other/file", TreeEntryKind::File),
+        ];
+        let filters = crate::operations::FilterSet::from_patterns(
+            &[],
+            &[],
+            &["folder".to_owned()],
+            &[],
+            &[] as &[std::path::PathBuf],
+        )
+        .unwrap();
+        let filtered = filter_tree_entries(entries, &filters);
+        assert!(filtered.iter().any(|entry| entry.archive_path == "folder"));
+        assert!(
+            filtered
+                .iter()
+                .any(|entry| entry.archive_path == "folder/file")
+        );
+        assert!(!filtered.iter().any(|entry| entry.archive_path == "other"));
+    }
 }

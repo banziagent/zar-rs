@@ -3382,6 +3382,184 @@ fn options(
 }
 
 #[test]
+fn extraction_collision_and_existing_policies_select_expected_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(first.join("same.txt"), b"first").unwrap();
+    std::fs::write(second.join("same.txt"), b"second contents").unwrap();
+    let archive = dir.path().join("collision.zar");
+    create_archive(archive.to_str().unwrap(), &[first.clone(), second.clone()]).unwrap();
+    let archive = archive.to_str().unwrap();
+    let destination = dir.path().join("planned");
+    let filters = FilterSet::default();
+    for (policy, expected_paths, expected_size) in [
+        (CollisionPolicy::First, vec!["same.txt"], 5),
+        (CollisionPolicy::Latest, vec!["same.txt"], 15),
+        (
+            CollisionPolicy::Rename,
+            vec!["same (1).txt", "same.txt"],
+            15,
+        ),
+    ] {
+        let plan = extract_archive_with_progress_and_filters(
+            archive,
+            &destination,
+            ExtractionOptions {
+                dry_run: true,
+                to: None,
+                collision_policy: policy,
+                existing_policy: ExistingPolicy::Error,
+                restore_metadata: false,
+                restore_symlinks: false,
+                allow_external_link_targets: false,
+                restore_devices: false,
+                strip_top_level: true,
+            },
+            None,
+            None,
+            &filters,
+        )
+        .unwrap();
+        let mut paths = plan
+            .files
+            .iter()
+            .map(|(path, entry, _)| {
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    entry.size,
+                )
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        let expected = expected_paths
+            .into_iter()
+            .map(|path| path.to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths
+                .iter()
+                .map(|(path, _)| path)
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if policy != CollisionPolicy::Rename {
+            assert_eq!(paths[0].1, expected_size);
+        }
+    }
+
+    for (decision, expected) in [
+        (OverwriteDecision::Yes, b"second contents".as_slice()),
+        (OverwriteDecision::No, b"first".as_slice()),
+        (OverwriteDecision::Always, b"second contents".as_slice()),
+        (OverwriteDecision::Never, b"first".as_slice()),
+    ] {
+        let progress = TestProgress {
+            decision: Mutex::new(Some(decision)),
+            ..Default::default()
+        };
+        let plan = extract_archive_with_progress_and_filters(
+            archive,
+            &destination,
+            ExtractionOptions {
+                dry_run: true,
+                to: None,
+                collision_policy: CollisionPolicy::Ask,
+                existing_policy: ExistingPolicy::Error,
+                restore_metadata: false,
+                restore_symlinks: false,
+                allow_external_link_targets: false,
+                restore_devices: false,
+                strip_top_level: true,
+            },
+            None,
+            Some(&progress),
+            &filters,
+        )
+        .unwrap();
+        let size = plan.files.first().unwrap().1.size;
+        assert_eq!(size, expected.len() as u64);
+    }
+
+    assert!(
+        validate_interactive_policies(false, CollisionPolicy::Ask, ExistingPolicy::Error).is_err()
+    );
+    assert!(
+        validate_interactive_policies(false, CollisionPolicy::Error, ExistingPolicy::Ask).is_err()
+    );
+    validate_interactive_policies(false, CollisionPolicy::Rename, ExistingPolicy::Error).unwrap();
+
+    let destination = dir.path().join("interactive");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(destination.join("same.txt"), b"old").unwrap();
+    let progress = TestProgress {
+        decision: Mutex::new(Some(OverwriteDecision::Always)),
+        ..Default::default()
+    };
+    extract_archive_with_progress_and_filters(
+        archive,
+        &destination,
+        ExtractionOptions {
+            dry_run: false,
+            to: None,
+            collision_policy: CollisionPolicy::First,
+            existing_policy: ExistingPolicy::Ask,
+            restore_metadata: false,
+            restore_symlinks: false,
+            allow_external_link_targets: false,
+            restore_devices: false,
+            strip_top_level: true,
+        },
+        None,
+        Some(&progress),
+        &filters,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("same.txt")).unwrap(),
+        b"first"
+    );
+}
+
+#[test]
+fn joining_preserves_unselected_history_and_reports_validation_errors() {
+    let fixture = Fixture::new();
+    let second = fixture.dir.path().join("second.txt");
+    std::fs::write(&second, b"second commit contents").unwrap();
+    add_archive(fixture.archive(), &[second]).unwrap();
+    let before = info_archive(fixture.archive(), false).unwrap();
+    assert_eq!(before.len(), 2);
+    let error = join_archive_from_bytes_with_limits(
+        &std::fs::read(fixture.archive()).unwrap(),
+        "00000002",
+        "00000001",
+        ArchiveListingLimits {
+            validation: crate::CommitValidationLimits::default(),
+            max_commits: 10,
+            max_total_header_size: 4 * 1024 * 1024,
+        },
+        16 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("after end"));
+
+    join_archive_with_encoding(
+        fixture.archive(),
+        "00000002",
+        "00000002",
+        EncodingOptions::default(),
+    )
+    .unwrap();
+    let after = info_archive(fixture.archive(), false).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[1].id, [3_u32.to_le_bytes()[0], 0, 0, 0]);
+}
+
+#[test]
 fn cancelling_add_during_file_processing_preserves_archive() {
     let fixture = Fixture::new();
     let input = fixture.dir.path().join("cancelled.txt");

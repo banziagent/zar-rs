@@ -3260,3 +3260,493 @@ mod iso_tests {
         assert!(written > 0 && written < 300 * 1024);
     }
 }
+
+#[cfg(test)]
+mod helper_coverage_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn import_passwords_and_tar_metadata_apply_only_matching_paths() {
+        let mut passwords = InputArchivePasswords::default();
+        passwords.insert("input.zip", b"first");
+        passwords.insert("input.zip", b"second");
+        assert_eq!(
+            passwords.get(Path::new("input.zip")),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(passwords.get(Path::new("other.zip")), None);
+        assert!(format!("{passwords:?}").contains("entry_count: 1"));
+
+        let metadata = EntryMetadata {
+            path: ArchivePath::new("file").unwrap(),
+            platform: "unix".to_owned(),
+            owner: Some(7),
+            owner_name: None,
+            group: None,
+            group_name: None,
+            permissions: Some(0o640),
+            modified_unix_millis: Some(1),
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+        };
+        let extra = imported_tree_entry(
+            ArchivePath::new("special").unwrap(),
+            TreeEntryKind::NamedPipe,
+            0,
+        );
+        let pax = TarImportMetadata {
+            entries: HashMap::from([("file".to_owned(), metadata)]),
+            warnings: vec!["warning".to_owned()],
+            special_entries: vec![extra],
+        };
+        let mut entries = vec![TreeEntry {
+            archive_path: "file".to_owned(),
+            source_path: PathBuf::new(),
+            kind: TreeEntryKind::File,
+            size: 1,
+            modified_unix_millis: None,
+            created_unix_millis: None,
+            accessed_unix_millis: None,
+            archive_metadata: None,
+        }];
+        assert_eq!(pax.apply_to_tree_entries(&mut entries), ["warning"]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].archive_metadata.as_ref().unwrap().owner, Some(7));
+        assert_eq!(entries[0].modified_unix_millis, Some(1));
+        assert!(matches!(entries[1].kind, TreeEntryKind::NamedPipe));
+    }
+
+    #[test]
+    fn import_suffix_detection_is_case_insensitive_and_requires_filename() {
+        for (name, supported) in [
+            ("file.ZIP", true),
+            ("file.7z", true),
+            ("file.rar", true),
+            ("file.iso", true),
+            ("file.tar", true),
+            ("file.tar.gz", true),
+            ("file.tgz", true),
+            ("file.tar.bz2", true),
+            ("file.tbz2", true),
+            ("file.tar.xz", true),
+            ("file.txz", true),
+            ("file.tar.zst", true),
+            ("file.tzst", true),
+            ("file.tar.lzma", true),
+            ("file.gz", true),
+            ("file.bz2", true),
+            ("file.xz", true),
+            ("file.zst", true),
+            ("file.unknown", false),
+        ] {
+            assert_eq!(
+                import_archive_kind(Path::new(name)).is_some(),
+                supported,
+                "{name}"
+            );
+            assert_eq!(
+                is_supported_import_archive(Path::new(name)),
+                supported,
+                "{name}"
+            );
+        }
+        assert!(import_archive_kind(Path::new(".")).is_none());
+    }
+
+    #[test]
+    fn compressed_file_import_rejects_invalid_names_and_preserves_existing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        for (input, suffix) in [(".gz", ".gz"), ("file.bz2", ".gz"), ("file.gz", ".gzip")] {
+            assert!(
+                extract_compressed_file(
+                    &b"content"[..],
+                    &output,
+                    Path::new(input),
+                    suffix,
+                    &ProgressReporter(None),
+                )
+                .is_err()
+            );
+        }
+        let target = output.join("file");
+        std::fs::write(&target, b"old").unwrap();
+        assert!(
+            extract_compressed_file(
+                &b"new"[..],
+                &output,
+                Path::new("file.gz"),
+                ".gz",
+                &ProgressReporter(None),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(target).unwrap(), b"old");
+    }
+
+    #[test]
+    fn imported_link_and_special_payloads_validate_bounds_and_encodings() {
+        assert_eq!(decode_link_target(b"target\0\0").unwrap(), "target");
+        let utf16 = [0xff, 0, b't', 0, b'g', 0, 0, 0];
+        assert_eq!(decode_link_target(&utf16).unwrap(), "ÿtg");
+        for invalid in [&b""[..], b"\xff", b"a\0b", &[0, 0xd8]] {
+            assert!(decode_link_target(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(read_imported_link_data(&mut &b"large"[..], MAX_IMPORTED_LINK_DATA + 1).is_err());
+        assert!(read_imported_link_data(&mut &b"short"[..], 4).is_err());
+        assert_eq!(
+            read_imported_link_data(&mut &b"same"[..], 4).unwrap(),
+            b"same"
+        );
+
+        assert!(imported_symlink(ArchivePath::new("link").unwrap(), b"target").is_ok());
+        assert!(imported_symlink(ArchivePath::new("link").unwrap(), b"\xff").is_err());
+        let reparse_data = crate::windows_reparse::payload_from_target(
+            crate::windows_reparse::SYMLINK_TAG,
+            "target",
+        )
+        .unwrap();
+        let mut reparse_payload = Vec::new();
+        reparse_payload.extend_from_slice(&crate::windows_reparse::SYMLINK_TAG.to_le_bytes());
+        reparse_payload.extend_from_slice(&(reparse_data.len() as u16).to_le_bytes());
+        reparse_payload.extend_from_slice(&0_u16.to_le_bytes());
+        reparse_payload.extend_from_slice(&reparse_data);
+        assert!(
+            imported_reparse_point(ArchivePath::new("link").unwrap(), &reparse_payload, false,)
+                .is_ok()
+        );
+        assert!(imported_reparse_point(ArchivePath::new("link").unwrap(), b"\xff", false).is_err());
+
+        for kind in [
+            ImportedUnixSpecialKind::NamedPipe,
+            ImportedUnixSpecialKind::UnixSocket,
+        ] {
+            assert!(
+                imported_unix_special_entry(ArchivePath::new("special").unwrap(), kind, b"")
+                    .is_ok()
+            );
+            assert!(
+                imported_unix_special_entry(ArchivePath::new("special").unwrap(), kind, b"x")
+                    .is_err()
+            );
+        }
+        for kind in [
+            ImportedUnixSpecialKind::CharacterDevice,
+            ImportedUnixSpecialKind::BlockDevice,
+        ] {
+            let payload = [1_u32.to_le_bytes(), 2_u32.to_le_bytes()].concat();
+            assert!(
+                imported_unix_special_entry(ArchivePath::new("device").unwrap(), kind, &payload)
+                    .is_ok()
+            );
+            assert!(
+                imported_unix_special_entry(ArchivePath::new("device").unwrap(), kind, b"bad")
+                    .is_err()
+            );
+        }
+        assert!(unix_special_entry_kind(0o010000).is_some());
+        assert!(unix_special_entry_kind(0o140000).is_some());
+        assert!(unix_special_entry_kind(0o020000).is_some());
+        assert!(unix_special_entry_kind(0o060000).is_some());
+        assert!(unix_special_entry_kind(0o100000).is_none());
+        assert!(
+            tar_pax_device_number(
+                &HashMap::from([("dev".to_owned(), b"4294967296".to_vec())]),
+                "dev"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pax_helpers_cover_overrides_and_malformed_fields() {
+        let mut fields = HashMap::from([
+            ("path".to_owned(), b"nested/file".to_vec()),
+            ("uid".to_owned(), b"42".to_vec()),
+            ("custom".to_owned(), b"value".to_vec()),
+        ]);
+        assert_eq!(pax_path(&fields, "path").unwrap(), Some("nested/file"));
+        assert_eq!(pax_u64(&fields, "uid").unwrap(), Some(42));
+        assert!(pax_u64(&fields, "custom").is_err());
+        assert!(pax_path(&HashMap::from([("path".into(), vec![0xff])]), "path").is_err());
+        assert!(is_supported_pax_field("uid"));
+        assert!(!is_supported_pax_field("custom"));
+
+        let mut unsupported = HashSet::new();
+        assert_eq!(pax_u32(42, "uid", &mut unsupported), Some(42));
+        assert_eq!(
+            pax_u32(u64::from(u32::MAX) + 1, "uid", &mut unsupported),
+            None
+        );
+        assert!(
+            unsupported
+                .iter()
+                .any(|field| field.contains("32-bit limit"))
+        );
+        apply_pax_records(
+            &mut fields,
+            vec![
+                ("path".to_owned(), Vec::new()),
+                ("uid".to_owned(), b"7".to_vec()),
+            ],
+        );
+        assert!(!fields.contains_key("path"));
+        assert_eq!(pax_u64(&fields, "uid").unwrap(), Some(7));
+        assert!(pax_u64(&HashMap::from([("uid".into(), b"-1".to_vec())]), "uid").is_err());
+
+        assert!(
+            tar_pax_reparse_point(&HashMap::new(), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tar_pax_reparse_point(
+                &HashMap::from([("ZAR.reparse_data".into(), b"00".to_vec())]),
+                false
+            )
+            .is_err()
+        );
+        let missing_data = HashMap::from([("ZAR.reparse_tag".into(), b"1".to_vec())]);
+        assert!(tar_pax_reparse_point(&missing_data, false).is_err());
+        for encoded in ["0", "zz", "ff"] {
+            let pax = HashMap::from([
+                (
+                    "ZAR.reparse_tag".into(),
+                    crate::windows_reparse::SYMLINK_TAG.to_string().into_bytes(),
+                ),
+                ("ZAR.reparse_data".into(), encoded.as_bytes().to_vec()),
+            ]);
+            assert!(tar_pax_reparse_point(&pax, false).is_err());
+        }
+        let data = crate::windows_reparse::payload_from_target(
+            crate::windows_reparse::SYMLINK_TAG,
+            "target",
+        )
+        .unwrap();
+        let pax = HashMap::from([
+            (
+                "ZAR.reparse_tag".into(),
+                crate::windows_reparse::SYMLINK_TAG.to_string().into_bytes(),
+            ),
+            (
+                "ZAR.reparse_data".into(),
+                data.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+        ]);
+        let (tag, restored, is_directory) = tar_pax_reparse_point(&pax, false).unwrap().unwrap();
+        assert_eq!(tag, crate::windows_reparse::SYMLINK_TAG);
+        assert_eq!(restored, data);
+        assert!(!is_directory);
+
+        assert_eq!(parse_pax_timestamp("+1").unwrap(), 1000);
+        assert!(parse_pax_timestamp("1.").is_err());
+        assert!(parse_pax_timestamp("x").is_err());
+        assert!(parse_pax_timestamp("999999999999999999999999999999999999999").is_err());
+    }
+
+    #[test]
+    fn tar_import_rejects_malformed_special_entries_and_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("SCHILY.filetype", b"unknown-kind".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "unknown", &[][..])
+            .unwrap();
+        let archive = builder.into_inner().unwrap();
+        let imported = extract_tar(&archive[..], &output, &ProgressReporter(None)).unwrap();
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("SCHILY.filetype"))
+        );
+
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("SCHILY.filetype", b"socket".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "socket", &b"x"[..])
+            .unwrap();
+        assert!(
+            extract_tar(
+                &builder.into_inner().unwrap()[..],
+                &output,
+                &ProgressReporter(None)
+            )
+            .is_err()
+        );
+
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("ZAR.reparse_tag", b"not-a-tag".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "reparse", &[][..])
+            .unwrap();
+        assert!(
+            extract_tar(
+                &builder.into_inner().unwrap()[..],
+                &output,
+                &ProgressReporter(None)
+            )
+            .is_err()
+        );
+
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("linkpath", b"".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_link_name("fallback").unwrap();
+        builder.append_data(&mut header, "link", &[][..]).unwrap();
+        let imported = extract_tar(
+            &builder.into_inner().unwrap()[..],
+            &output,
+            &ProgressReporter(None),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_link(output.join("link")).unwrap(),
+            Path::new("fallback")
+        );
+        assert!(imported.entries.contains_key("link"));
+
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("linkpath", b"../outside".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        header.set_link_name("safe").unwrap();
+        builder
+            .append_data(&mut header, "bad-hardlink", &[][..])
+            .unwrap();
+        assert!(
+            extract_tar(
+                &builder.into_inner().unwrap()[..],
+                &output,
+                &ProgressReporter(None)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn compressed_and_tar_import_paths_scan_extracted_files() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut gzip = flate2::write::GzEncoder::new(
+            File::create(root.join("gzip.txt.gz")).unwrap(),
+            flate2::Compression::default(),
+        );
+        gzip.write_all(b"gzip payload").unwrap();
+        gzip.finish().unwrap();
+        let mut bzip = bzip2::write::BzEncoder::new(
+            File::create(root.join("bzip.txt.bz2")).unwrap(),
+            bzip2::Compression::default(),
+        );
+        bzip.write_all(b"bzip payload").unwrap();
+        bzip.finish().unwrap();
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(10);
+        header.set_mode(0o644);
+        tar_builder
+            .append_data(&mut header, "inside.txt", &b"tar payload"[..10])
+            .unwrap();
+        let tar_path = root.join("archive.tar");
+        std::fs::write(&tar_path, tar_builder.into_inner().unwrap()).unwrap();
+
+        let inputs = [
+            PathBuf::from("gzip.txt.gz"),
+            PathBuf::from("bzip.txt.bz2"),
+            tar_path,
+        ];
+        let scanned = scan_input_paths(&inputs, root, root, None).unwrap();
+        let contents = scanned
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.archive_path.clone(),
+                    std::fs::read(&entry.source_path).unwrap(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(contents["gzip.txt"], b"gzip payload");
+        assert_eq!(contents["bzip.txt"], b"bzip payload");
+        assert_eq!(contents["inside.txt"], b"tar payloa");
+    }
+
+    #[test]
+    fn bounded_reparse_capture_rejects_oversized_data_and_rar_special_types_map() {
+        let payload = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer = BoundedCaptureWriter(payload);
+        assert_eq!(writer.write(b"small").unwrap(), 5);
+        writer.flush().unwrap();
+
+        let payload = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            0;
+            MAX_IMPORTED_LINK_DATA
+                as usize
+        ]));
+        let mut writer = BoundedCaptureWriter(payload);
+        assert!(
+            writer
+                .write(b"x")
+                .unwrap_err()
+                .to_string()
+                .contains("size limit")
+        );
+
+        for (mode, expected) in [
+            (0o010000, TreeEntryKind::NamedPipe),
+            (0o140000, TreeEntryKind::UnixSocket),
+            (
+                0o020000,
+                TreeEntryKind::Device {
+                    kind: DeviceKind::Character,
+                    major: 0,
+                    minor: 0,
+                },
+            ),
+            (
+                0o060000,
+                TreeEntryKind::Device {
+                    kind: DeviceKind::Block,
+                    major: 0,
+                    minor: 0,
+                },
+            ),
+        ] {
+            let actual = rar_special_kind(rars::AttrSource::Unix, mode).unwrap();
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+        assert!(rar_special_kind(rars::AttrSource::Dos, 0o010000).is_none());
+    }
+}

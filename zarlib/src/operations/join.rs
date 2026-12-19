@@ -1520,4 +1520,58 @@ mod bounded_output_tests {
         assert!(output.seek(SeekFrom::Start(5)).is_err());
         assert_eq!(output.cursor.into_inner(), b"axyd");
     }
+
+    #[test]
+    fn joined_block_helpers_index_encoded_frames_and_copy_progress() {
+        let mut data = Vec::new();
+        let mut sizes = HashMap::new();
+        let mut index = Vec::new();
+        write_joined_block(
+            &mut data,
+            &mut sizes,
+            &mut index,
+            BlockWorkItem {
+                block_index: 3,
+                data: b"joined contents".to_vec(),
+                skip_compression: false,
+            },
+            3,
+            None,
+        )
+        .unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[0].index, 3);
+        assert!(sizes.contains_key(&3));
+
+        let frame = BlockFrame::from_stored(4, b"another block").unwrap();
+        write_joined_frame(&mut data, &mut index, &frame).unwrap();
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[1].offset, index[0].encoded_size);
+
+        let mut input = io::Cursor::new(data.clone());
+        let mut output = Vec::new();
+        assert_eq!(
+            copy_archive_data(&mut input, &mut output, None).unwrap(),
+            data.len() as u64
+        );
+        assert_eq!(output, data);
+
+        struct Stop(bool);
+        impl Progress for Stop {
+            fn message(&self, _: &str) {}
+            fn advance(&self, _: u64) {}
+            fn is_cancelled(&self) -> bool {
+                self.0
+            }
+        }
+        let mut input = io::Cursor::new(b"bytes");
+        let mut output = Vec::new();
+        assert_eq!(
+            copy_archive_data(&mut input, &mut output, Some(&Stop(false))).unwrap(),
+            5
+        );
+        let mut input = io::Cursor::new(b"bytes");
+        let error = copy_archive_data(&mut input, &mut Vec::new(), Some(&Stop(true))).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
 }

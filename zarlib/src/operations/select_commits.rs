@@ -384,3 +384,192 @@ pub fn copy_selected_commits_from_bytes_with_limits(
         skipped_files,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CommitValidationLimits;
+
+    fn limits() -> ArchiveListingLimits {
+        ArchiveListingLimits {
+            validation: CommitValidationLimits::default(),
+            max_commits: 10,
+            max_total_header_size: 4 * 1024 * 1024,
+        }
+    }
+
+    fn archive_bytes() -> Vec<u8> {
+        let mut contents = Cursor::new(b"selected".as_slice());
+        let mut archive = Cursor::new(Vec::new());
+        super::super::create_archive_from_readers(
+            &mut archive,
+            &mut [super::super::StreamInput {
+                path: "file.txt",
+                reader: &mut contents,
+            }],
+            super::super::EncodingOptions::default(),
+            None,
+        )
+        .unwrap();
+        archive.into_inner()
+    }
+
+    #[test]
+    fn raw_header_validation_rejects_empty_archives_and_commit_limits() {
+        let mut empty = Cursor::new(Vec::new());
+        crate::ContainerHeader::new(0).write_to(&mut empty).unwrap();
+        assert!(
+            validate_raw_archive_headers(empty.get_ref(), &PasswordSet::default(), limits(),)
+                .unwrap_err()
+                .to_string()
+                .contains("no commits")
+        );
+
+        let bytes = archive_bytes();
+        let restricted_limits = ArchiveListingLimits {
+            max_commits: 0,
+            ..limits()
+        };
+        assert!(
+            validate_raw_archive_headers(&bytes, &PasswordSet::default(), restricted_limits)
+                .unwrap_err()
+                .to_string()
+                .contains("commit limit")
+        );
+        validate_raw_archive_headers(&bytes, &PasswordSet::default(), limits()).unwrap();
+        let header_limited = ArchiveListingLimits {
+            max_total_header_size: 1,
+            ..limits()
+        };
+        assert!(
+            validate_raw_archive_headers(&bytes, &PasswordSet::default(), header_limited)
+                .unwrap_err()
+                .to_string()
+                .contains("header size limit")
+        );
+    }
+
+    #[test]
+    fn selected_copy_enforces_archive_size_and_commit_selection() {
+        let bytes = archive_bytes();
+        assert!(
+            copy_selected_commits_from_bytes_with_limits(
+                &bytes,
+                CommitSelection::default(),
+                &PasswordSet::default(),
+                limits(),
+                (bytes.len() - 1) as u64,
+            )
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("archive size limit")
+        );
+        let header_limited = ArchiveListingLimits {
+            max_total_header_size: 1,
+            ..limits()
+        };
+        assert!(
+            copy_selected_commits_from_bytes_with_limits(
+                &bytes,
+                CommitSelection::default(),
+                &PasswordSet::default(),
+                header_limited,
+                bytes.len() as u64,
+            )
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("header size limit")
+        );
+
+        let error = copy_selected_commits_from_bytes_with_limits(
+            &bytes,
+            CommitSelection {
+                from: Some("not-a-commit"),
+                ..CommitSelection::default()
+            },
+            &PasswordSet::default(),
+            limits(),
+            bytes.len() as u64,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("commit"));
+
+        let copied = copy_selected_commits_from_bytes_with_limits(
+            &bytes,
+            CommitSelection {
+                from: Some("00000001"),
+                to: Some("00000001"),
+                ..CommitSelection::default()
+            },
+            &PasswordSet::default(),
+            limits(),
+            bytes.len() as u64 * 2,
+        )
+        .unwrap();
+        assert_eq!(copied.skipped_files, 0);
+        let contents = super::super::extract_archive_reader_to_memory_with_limits(
+            &mut Cursor::new(copied.archive),
+            CommitSelection::default(),
+            &PasswordSet::default(),
+            &super::super::FilterSet::default(),
+            limits(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(contents["file.txt"], b"selected");
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.zar");
+        std::fs::write(directory.path().join("first.txt"), b"first").unwrap();
+        super::super::create_archive(
+            path.to_str().unwrap(),
+            &[directory.path().join("first.txt")],
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("second.txt"), b"second").unwrap();
+        super::super::add_archive(
+            path.to_str().unwrap(),
+            &[directory.path().join("second.txt")],
+        )
+        .unwrap();
+        let history = std::fs::read(&path).unwrap();
+        let first_only = copy_selected_commits_from_bytes_with_limits(
+            &history,
+            CommitSelection {
+                from: Some("00000001"),
+                to: Some("00000001"),
+                ..CommitSelection::default()
+            },
+            &PasswordSet::default(),
+            limits(),
+            history.len() as u64 * 2,
+        )
+        .unwrap();
+        assert_eq!(first_only.skipped_files, 0);
+        let ids = super::super::list_commit_ids_from_reader_with_limits(
+            &mut Cursor::new(first_only.archive),
+            limits().validation,
+            10,
+        )
+        .unwrap();
+        assert_eq!(ids, [1_u32.to_le_bytes()]);
+
+        let unmatched = ["does-not-match".to_owned()];
+        let empty = copy_selected_commits_from_bytes_with_limits(
+            &bytes,
+            CommitSelection {
+                names: &unmatched,
+                ..CommitSelection::default()
+            },
+            &PasswordSet::default(),
+            limits(),
+            bytes.len() as u64 * 2,
+        )
+        .unwrap();
+        assert_eq!(empty.skipped_files, 0);
+        assert!(empty.archive.len() as u64 <= bytes.len() as u64 * 2);
+    }
+}

@@ -320,6 +320,8 @@ mod tests {
     #[test]
     fn cancellation_interrupts_write_all_while_scanning_lines() {
         let progress = CancelDuringLines(AtomicUsize::new(0));
+        progress.message("scan");
+        progress.advance(1);
         let reporter = ProgressReporter::new(Some(&progress));
         let regex = Regex::new("match").unwrap();
         let path = ArchivePath::new("file").unwrap();
@@ -333,5 +335,59 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert!(error.to_string().contains("operation cancelled"));
         assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn context_window_deduplicates_matches_and_discards_old_context() {
+        let progress = ProgressReporter::new(None);
+        let regex = Regex::new("match").unwrap();
+        let path = ArchivePath::new("file").unwrap();
+        let lines = Mutex::new(Vec::new());
+        let on_line = |_: &ArchivePath, line| {
+            lines.lock().unwrap().push(line);
+            Ok(())
+        };
+        let mut writer = SearchWriter::new(&regex, 1, 1, &progress, &path, &on_line);
+        writer
+            .write_all(b"discarded\nbefore\nmatch\nafter\nmatch\ntrailing")
+            .unwrap();
+        writer.finish().unwrap();
+        writer.flush().unwrap();
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.line_number)
+                .collect::<Vec<_>>(),
+            [2, 3, 4, 5, 6]
+        );
+        assert_eq!(lines[0].bytes, b"before");
+        assert!(lines[1].is_match);
+        assert_eq!(lines[2].bytes, b"after");
+        assert!(lines[3].is_match);
+        assert_eq!(lines[4].bytes, b"trailing");
+    }
+
+    #[test]
+    fn line_number_overflow_and_output_errors_are_reported() {
+        let progress = ProgressReporter::new(None);
+        let regex = Regex::new("match").unwrap();
+        let path = ArchivePath::new("file").unwrap();
+        let fail_output = |_: &ArchivePath, _| Err(io::Error::other("output failed"));
+        let mut writer = SearchWriter::new(&regex, 0, 0, &progress, &path, &fail_output);
+        assert!(
+            writer
+                .write_all(b"match\n")
+                .unwrap_err()
+                .to_string()
+                .contains("output failed")
+        );
+
+        let accept = |_: &ArchivePath, _| Ok(());
+        let mut writer = SearchWriter::new(&regex, 0, 0, &progress, &path, &accept);
+        writer.line_number = u64::MAX;
+        let error = writer.write_all(b"match\n").unwrap_err();
+        assert!(error.to_string().contains("line number overflow"));
     }
 }
