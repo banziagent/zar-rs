@@ -77,6 +77,40 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(command[:2], ["/usr/bin/tar", "-cJf"])
         self.assertIsNone(cwd)
 
+        command, cwd = benchmark.create_command(
+            "7z", Path("/tmp/out/a.7z"), source, tools, creator="zarc"
+        )
+        self.assertEqual(
+            command,
+            [
+                "/usr/bin/zarc",
+                "create",
+                "--no-config",
+                "--no-progress",
+                "--compression-level",
+                "5",
+                "/tmp/out/a.7z",
+                "source",
+            ],
+        )
+        self.assertEqual(cwd, source.parent)
+
+        command, cwd = benchmark.create_command(
+            "tar.xz", Path("/tmp/out/a.tar.xz"), source, tools, creator="zarc"
+        )
+        self.assertIn(["--compression-level", "6"], [command[i : i + 2] for i in range(len(command) - 1)])
+        self.assertEqual(command[-2:], ["/tmp/out/a.tar.xz", "source"])
+        self.assertEqual(cwd, source.parent)
+
+        command, cwd = benchmark.create_command("tar", Path("/tmp/out/a.tar"), source, tools)
+        self.assertEqual(command[:2], ["/usr/bin/tar", "-cf"])
+        self.assertIsNone(cwd)
+
+        command, cwd = benchmark.create_command("txz", Path("/tmp/out/a.txz"), source, tools, creator="zarc")
+        self.assertEqual(command[3], "--no-progress")
+        self.assertEqual(command[-2:], ["/tmp/out/a.txz", "source"])
+        self.assertEqual(cwd, source.parent)
+
         command, cwd = benchmark.extraction_command(
             "rar", Path("/tmp/a.rar"), Path("/tmp/out"), tools
         )
@@ -101,6 +135,26 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             benchmark.extraction_tools("rar", tools),
             [("/usr/bin/unrar", "unrar"), ("/usr/bin/zarc", "zarc")],
         )
+
+    def test_creation_specs_include_each_direct_zarc_output_type(self) -> None:
+        specs = benchmark.creation_specs()
+        direct = [
+            (fmt, creator, command_fmt, required)
+            for fmt, creator, command_fmt, required in specs
+            if creator == "zarc" and fmt != "zar"
+        ]
+        self.assertEqual(
+            {fmt for fmt, _, _, _ in direct}, set(benchmark.ZARC_DIRECT_CREATE_FORMATS)
+        )
+        self.assertTrue(all(required == ["zarc"] for _, _, _, required in direct))
+
+    def test_zarc_levels_match_native_creation_levels(self) -> None:
+        self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["zip"], 6)
+        self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["7z"], 5)
+        for fmt in ("tar.gz", "tgz", "tar.xz", "txz"):
+            self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS[fmt], 6)
+        self.assertIsNone(benchmark.zarc_compression_level("tar"))
+
 
     def test_verification_detects_path_and_size_mismatches(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -154,6 +208,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("| zip | zip | 0.0 MiB | 1.000 s | 2.000 s | 3.000 s | ok |", report)
             self.assertIn("| rar | unrar | — | — | — | — | skipped: missing utility |", report)
             self.assertIn("Repetitions per case: 2", report)
+            self.assertIn("Every supported direct output format is also created with `zarc create`", report)
+
 
 
 if __name__ == "__main__":
