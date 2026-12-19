@@ -8,6 +8,9 @@ The package exposes high-level create, add, remove, join, undo, commit
 encryption/decryption, custom metadata read/update, check, info, list, and
 extract operations.
 
+For Python function signatures, return shapes, bounded byte operations, and
+stream APIs, see the [pyzarlib API reference](./API.md).
+
 [`grep_archive`](#searching-archive-files) searches the contents of selected
 regular files without extracting them.
 
@@ -725,7 +728,11 @@ if len(commits) >= 2:
 The range endpoints are inclusive and must identify a contiguous range in
 physical commit order.
 
-## API
+## API overview
+
+For the complete Python call signatures, options, and return shapes, see the
+[pyzarlib API reference](./API.md). The notes below explain behavioral details
+that also apply to those functions.
 
 Timestamp options are opt-in. Creation- or access-time recording fails if the
 filesystem does not provide it for a stored entry. Access times depend on

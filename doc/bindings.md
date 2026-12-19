@@ -7,7 +7,7 @@ and examples in each package's own README.
 
 | Package | Language/runtime | Mechanism | Guide |
 | --------- | ---------- | ----------- | ------- |
-| **pyzarlib** | Python | PyO3 extension module | [README](../bindings/pyzarlib/README.md) |
+| **pyzarlib** | Python | PyO3 extension module | [README](../bindings/pyzarlib/README.md), [API reference](../bindings/pyzarlib/API.md) |
 | **czarlib** | C | JSON and streaming C ABI (shared/static library and header) | [README](../bindings/czarlib/README.md) |
 | **cxxzarlib** | C++ | CXX bridge | [README](../bindings/cxxzarlib/README.md) |
 | **gozarlib** | Go | cgo over `czarlib` | [README](../bindings/gozarlib/README.md) |
