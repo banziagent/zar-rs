@@ -5,17 +5,7 @@ until a version is released.
 
 ## Unreleased
 
-### Added
-
-- Export now supports selecting ZIP codecs (including Deflate64), 7-Zip codecs
-  and filters, and TAR compression methods from the CLI and GUI. ZIP imports add
-  Deflate64, BZip2, Zstandard, XZ, PPMd, and LZMA decoding; TAR LZMA exports
-  can be imported via `.tar.lzma`.
-- Export now preserves symbolic links, Windows reparse points, and Unix special
-  entries (FIFOs, sockets, and character/block devices) in ZIP, 7z, TAR.GZ, and
-  TAR.XZ archives.
-
-## 0.22.0 - 2026-12-??
+## 0.22.0 - 2026-12-19
 
 ### Added
 
@@ -25,6 +15,16 @@ until a version is released.
 - Added export from ZAR archives to ZIP, 7z, TAR.GZ, and TAR.XZ in the CLI and GUI, with selectable compression and optional password protection for ZIP and 7z.
 - Added MacOS support in zarmount (using MacFUSE).
 - Created the compatibility matrix, covering supported foreign formats, their limitations, and documented OS targets.
+- Export now supports selecting ZIP codecs (including Deflate64), 7-Zip codecs
+  and filters, and TAR compression methods from the CLI and GUI. ZIP imports add
+  Deflate64, BZip2, Zstandard, XZ, PPMd, and LZMA decoding; TAR LZMA exports
+  can be imported via `.tar.lzma`.
+- Export now preserves symbolic links, Windows reparse points, and Unix special
+  entries (FIFOs, sockets, and character/block devices) in ZIP, 7z, TAR.GZ, and
+  TAR.XZ archives.
+- Update all bindings to be on par with zarlib.
+- Add API documentation to all bindings.
+- Add some fuzz testing for zarlib.
 
 ### Changed
 
@@ -33,6 +33,8 @@ until a version is released.
 ### Fixed
 
 - Fixed zarg crashes when a dialog is opened on MacOS.
+- Fixed static Linux (musl) binary linking by using the `renameat2` system call
+  directly when publishing newly created archives.
 
 ## 0.21.0 - 2026-12-12
 
