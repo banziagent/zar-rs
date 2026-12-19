@@ -7,6 +7,8 @@ For shared runtime and portability notes across bindings, see the
 packaged as a workspace member in `bindings/czarlib/` and builds shared, static, and Rust
 libraries. The public header is [`include/czarlib.h`](./include/czarlib.h).
 
+For the exported function index, see the [C API reference](./API.md).
+
 The interface provides a JSON operation dispatcher and callback-based streaming
 functions.
 

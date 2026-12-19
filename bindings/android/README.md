@@ -1,5 +1,8 @@
 # ZAR Android AAR
 
+For Kotlin entry points and the Java API relationship, see the
+[Android API reference](./API.md).
+
 The `zarlib-android` Kotlin library packages the JNI API and Rust archive
 engine as an Android AAR. It reuses the Java API documented in
 [`jzarlib-jni`](../jzarlib-jni/README.md), with `org.zar.jarlib.android.Zar`
@@ -32,7 +35,7 @@ Add the AAR to an Android app's dependencies, then call the Kotlin dispatcher:
 import org.zar.jarlib.android.Zar
 
 val result = Zar.execute(
-    "info",
+    "info_archive",
     """{"archive":"backup.zar"}""",
 )
 ```

@@ -3,6 +3,9 @@
 For shared runtime and portability notes across bindings, see the
 [bindings overview](../../doc/bindings.md).
 
+For public Java methods, callbacks, and streaming types, see the
+[JNI Java API reference](./API.md).
+
 JSON operations accept passwords as UTF-8 strings or arrays of unsigned byte
 integers for `password`, `new_password`, and `passwords` values. Convert Java
 signed bytes with `Byte.toUnsignedInt` when constructing JSON. See the

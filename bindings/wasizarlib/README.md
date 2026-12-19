@@ -3,6 +3,9 @@
 For shared runtime and portability notes across bindings, see the
 [bindings overview](../../doc/bindings.md).
 
+For WIT worlds, exported operations, and host interfaces, see the
+[WASI API reference](./API.md).
+
 The control-enabled component exports `bounded-operations.inspect-reader` for
 bounded `list`, `metadata`, `extract`, `commit_ids`, `resolve_name`, and
 `materialize` over a seekable host stream. Options

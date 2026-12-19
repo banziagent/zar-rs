@@ -3,6 +3,9 @@
 For shared runtime and portability notes across bindings, see the
 [bindings overview](../../doc/bindings.md).
 
+For public functions, callback types, and streaming methods, see the
+[Go API reference](./API.md).
+
 JSON request password fields accept UTF-8 strings or arbitrary bytes. Use
 `gozarlib.PasswordBytes{255, 0, 128}` for `password`, `new_password`, or
 values in `passwords`; ordinary `[]byte` is encoded as base64 by Go's JSON

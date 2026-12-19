@@ -3,6 +3,9 @@
 For shared runtime and portability notes across bindings, see the
 [bindings overview](../../doc/bindings.md).
 
+For public methods, callbacks, and streaming types, see the
+[C# API reference](./API.md).
+
 `ZarLibrary.InspectArchiveStream` supports bounded `list`, `metadata`, `extract`,
 `commit_ids`, `resolve_name`, and `materialize` on a readable, seekable stream.
 Its options and limits match the C

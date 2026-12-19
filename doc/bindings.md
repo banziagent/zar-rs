@@ -2,22 +2,23 @@
 
 `zarlib` is available through language bindings and as a WASI component. The
 bindings expose archive operations through their language-specific interfaces.
-This page covers shared runtime and portability notes; retain API instructions
-and examples in each package's own README.
+This page covers shared runtime and portability notes. Each package README
+contains setup instructions and examples; package-specific API references
+document the public interfaces.
 
 | Package | Language/runtime | Mechanism | Guide |
 | --------- | ---------- | ----------- | ------- |
 | **pyzarlib** | Python | PyO3 extension module | [README](../bindings/pyzarlib/README.md), [API reference](../bindings/pyzarlib/API.md) |
-| **czarlib** | C | JSON and streaming C ABI (shared/static library and header) | [README](../bindings/czarlib/README.md) |
-| **cxxzarlib** | C++ | CXX bridge | [README](../bindings/cxxzarlib/README.md) |
-| **gozarlib** | Go | cgo over `czarlib` | [README](../bindings/gozarlib/README.md) |
-| **luazarlib** | Lua 5.4 | Lua C module over `czarlib` | [README](../bindings/luazarlib/README.md) |
-| **jzarlib-ffm** | Java 25+ | Foreign Function & Memory API over `czarlib` | [README](../bindings/jzarlib-ffm/README.md) |
-| **jzarlib-jni** | Java | JNI shim over `czarlib` | [README](../bindings/jzarlib-jni/README.md) |
-| **zarlib-android** | Kotlin / Android | AAR with JNI libraries for arm64 and x86_64 | [README](../bindings/android/README.md) |
-| **csharpzarlib** | C# (.NET 10) | P/Invoke over `czarlib` | [README](../bindings/csharpzarlib/README.md) |
+| **czarlib** | C | JSON and streaming C ABI (shared/static library and header) | [README](../bindings/czarlib/README.md), [API reference](../bindings/czarlib/API.md) |
+| **cxxzarlib** | C++ | CXX bridge | [README](../bindings/cxxzarlib/README.md), [API reference](../bindings/cxxzarlib/API.md) |
+| **gozarlib** | Go | cgo over `czarlib` | [README](../bindings/gozarlib/README.md), [API reference](../bindings/gozarlib/API.md) |
+| **luazarlib** | Lua 5.4 | Lua C module over `czarlib` | [README](../bindings/luazarlib/README.md), [API reference](../bindings/luazarlib/API.md) |
+| **jzarlib-ffm** | Java 25+ | Foreign Function & Memory API over `czarlib` | [README](../bindings/jzarlib-ffm/README.md), [API reference](../bindings/jzarlib-ffm/API.md) |
+| **jzarlib-jni** | Java | JNI shim over `czarlib` | [README](../bindings/jzarlib-jni/README.md), [API reference](../bindings/jzarlib-jni/API.md) |
+| **zarlib-android** | Kotlin / Android | AAR with JNI libraries for arm64 and x86_64 | [README](../bindings/android/README.md), [API reference](../bindings/android/API.md) |
+| **csharpzarlib** | C# (.NET 10) | P/Invoke over `czarlib` | [README](../bindings/csharpzarlib/README.md), [API reference](../bindings/csharpzarlib/API.md) |
 | **CoreZAR** | Swift 6 | Swift package over the `czarlib` C ABI | [README](../bindings/swift/README.md), [API reference](../bindings/swift/API.md) |
-| **wasizarlib** | WebAssembly / Node.js | WASI Preview 2 component with a WIT interface; Node support via Jco and the Preview 2 shim | [WASI README](../bindings/wasizarlib/README.md), [Node.js README](../bindings/wasizarlib/nodejs/README.md) |
+| **wasizarlib** | WebAssembly / Node.js | WASI Preview 2 component with a WIT interface; Node support via Jco and the Preview 2 shim | [WASI README](../bindings/wasizarlib/README.md), [WASI API reference](../bindings/wasizarlib/API.md), [Node.js README](../bindings/wasizarlib/nodejs/README.md), [Node.js API reference](../bindings/wasizarlib/nodejs/API.md) |
 
 ## Shared runtime notes
 

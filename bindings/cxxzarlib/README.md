@@ -26,6 +26,9 @@ internal paths.
 The dispatcher also supports `export_archive` when `czarlib` is built with
 `--features archive-export`; see the C JSON schema for its request fields.
 
+For the C++ declarations and streaming API index, see the
+[cxxzarlib API reference](./API.md).
+
 Overlay workflows are available through `execute_json`, including `add_overlay`,
 `remove_overlay_entries`, `list_archive_with_overlay`, overlay metadata and
 `combine_archives`; their request schemas are in the C binding guide.

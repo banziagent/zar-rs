@@ -3,6 +3,9 @@
 For shared runtime and portability notes across bindings, see the
 [bindings overview](../../doc/bindings.md).
 
+For the Lua table API, callback arguments, and streaming methods, see the
+[Lua API reference](./API.md).
+
 JSON operation and stream options accept arbitrary passwords as byte arrays:
 use `zar.array { 255, 0, 128 }` for `password`, `new_password`, or a value in
 `passwords`. Strings remain UTF-8 JSON strings; the typed rename API accepts

@@ -3,6 +3,9 @@
 For shared runtime and portability notes across bindings, see the
 [bindings overview](../../../doc/bindings.md).
 
+For Node.js methods, callback types, and streaming adapters, see the
+[Node.js API reference](./API.md).
+
 `inspectArchiveStream(archive, operation, options, callbacks)` performs bounded `list`,
 `metadata`, `extract`, `commit_ids`, `resolve_name`, or `materialize` on a
 synchronous seekable stream. Options match the C
