@@ -147,6 +147,7 @@ python -m pip install psutil scandir-rs
 
 The runner always needs `cargo` to build `zarc`. A full comparison also needs
 `tar` and 7-Zip (`7z`, `7zz`, or `7za`), and `zip` and `unzip` outside Windows.
+RAR is optional by default; select `--archiver rar` to require `rar` and `unrar`.
 `openssl` enables the encrypted tar and tar.gz cases; tar.gz also needs `gzip`.
 When archivers are selected, only their tools are required. The script attempts
 to install missing tools for the selected archivers using a supported system
@@ -177,11 +178,13 @@ extracts all five packaged ZAR datasets under `testresults/datasets/`. Use
 datasets are prepared and benchmarked. Missing archives or Git LFS pointer files are downloaded into
 `testdata/`; existing extracted trees are reused when their source archive
 hash matches.
-It measures ZAR, ZIP, 7z/LZMA2, tar, and tar.gz, plus 7z/Zstandard when
+It measures ZAR, ZIP, 7z/LZMA2, RAR, tar, and tar.gz, plus 7z/Zstandard when
 supported; unavailable optional cases are skipped. `--archiver` (or
-`--archivers`) selects from `zarlib`, `zip`, `7z`, `7z-zstd`, `tar`, and
+`--archivers`) selects from `zarlib`, `zip`, `7z`, `7z-zstd`, `rar`, `tar`, and
 `tar.gz`. Both selectors accept multiple names or can be repeated. Explicitly
-selecting `7z-zstd` requires a 7-Zip build with Zstandard support. It runs both unencrypted
+selecting `7z-zstd` requires a 7-Zip build with Zstandard support. RAR is
+optional in default runs, and is skipped for trees containing symlinks because
+the RAR extractor does not preserve their semantics. It runs both unencrypted
 and encrypted configurations where supported. The script does not accept a
 custom input path. The linux-6.18.67-built dataset includes build outputs
 and does not require a local kernel build. The runner produces a separate

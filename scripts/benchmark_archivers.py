@@ -111,7 +111,7 @@ DATASET_PARTIAL_FILES = {
     KERNEL_NAME: KERNEL_PARTIAL_FILES,
 }
 DATASETS = tuple(DATASET_PARTIAL_FILES.items())
-ARCHIVERS = ("zarlib", "zip", "7z", "7z-zstd", "tar", "tar.gz")
+ARCHIVERS = ("zarlib", "zip", "7z", "7z-zstd", "rar", "tar", "tar.gz")
 DATASET_DESCRIPTIONS = {
     "small_archive": "small Linux source tree from a ZAR archive",
     "icons": "icon collection from a ZAR archive",
@@ -557,6 +557,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["p7zip-full"],
             "tar": ["tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "dnf": (
@@ -567,6 +569,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["p7zip", "p7zip-plugins"],
             "tar": ["tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "yum": (
@@ -577,6 +581,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["p7zip", "p7zip-plugins"],
             "tar": ["tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "pacman": (
@@ -587,6 +593,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["p7zip"],
             "tar": ["tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "zypper": (
@@ -597,6 +605,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["p7zip-full"],
             "tar": ["tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "apk": (
@@ -607,6 +617,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["7zip"],
             "tar": ["tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "brew": (
@@ -617,6 +629,8 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "unzip": ["unzip"],
             "7z": ["sevenzip"],
             "tar": ["gnu-tar"],
+            "rar": ["rar"],
+            "unrar": ["unrar"],
         },
     ),
     "winget": (
@@ -628,11 +642,16 @@ _PACKAGE_MANAGERS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "--accept-source-agreements",
             "--id",
         ],
-        {"openssl": ["ShiningLight.OpenSSL.Light"], "7z": ["7zip.7zip"]},
+        {
+            "openssl": ["ShiningLight.OpenSSL.Light"],
+            "7z": ["7zip.7zip"],
+            "rar": ["RARLab.WinRAR"],
+            "unrar": ["RARLab.WinRAR"],
+        },
     ),
     "choco": (
         ["choco", "install", "-y"],
-        {"openssl": ["openssl"], "7z": ["7zip"]},
+        {"openssl": ["openssl"], "7z": ["7zip"], "rar": ["rar"], "unrar": ["unrar"]},
     ),
 }
 
@@ -645,6 +664,8 @@ def install_missing_tools(archivers: list[str] | None = None) -> None:
         "unzip": shutil.which("unzip"),
         "7z": _find_7z(),
         "tar": shutil.which("tar"),
+        "rar": shutil.which("rar"),
+        "unrar": shutil.which("unrar"),
     }
     selected = set(ARCHIVERS if archivers is None else archivers)
     needed = set()
@@ -654,6 +675,8 @@ def install_missing_tools(archivers: list[str] | None = None) -> None:
         needed.add("7z")
     if selected & {"tar", "tar.gz"}:
         needed.update(("tar", "openssl"))
+    if archivers is not None and "rar" in selected:
+        needed.update(("rar", "unrar"))
     missing = [name for name, path in present.items() if name in needed and not path]
     if not missing:
         return
@@ -670,7 +693,7 @@ def install_missing_tools(archivers: list[str] | None = None) -> None:
     elevate: list[str] = []
     # winget takes one --id per invocation.
     batches: list[list[str]] = []
-    wanted = [p for name in missing for p in packages.get(name, [])]
+    wanted = list(dict.fromkeys(p for name in missing for p in packages.get(name, [])))
     if manager == "winget":
         batches = [[p] for p in wanted]
     elif wanted:
@@ -739,8 +762,32 @@ def require_tools(archivers: list[str] | None = None) -> dict[str, str]:
                 break
     if seven_zip:
         tools["7z"] = seven_zip
-    elif selected & {"7z", "7z-zstd"}:
+    elif archivers is not None and selected & {"7z", "7z-zstd"}:
         missing.append("7z")
+    # WinRAR ships separate RAR and UNRAR commands under the same folder.
+    rar = shutil.which("rar")
+    unrar = shutil.which("unrar")
+    if os.name == "nt":
+        for base in (
+            os.environ.get("ProgramFiles"),
+            os.environ.get("ProgramFiles(x86)"),
+        ):
+            if not base:
+                continue
+            rar_candidate = Path(base) / "WinRAR" / "rar.exe"
+            unrar_candidate = Path(base) / "WinRAR" / "UnRAR.exe"
+            if not rar and rar_candidate.is_file():
+                rar = str(rar_candidate)
+            if not unrar and unrar_candidate.is_file():
+                unrar = str(unrar_candidate)
+    if rar:
+        tools["rar"] = rar
+    elif archivers is not None and "rar" in selected:
+        missing.append("rar")
+    if unrar:
+        tools["unrar"] = unrar
+    elif archivers is not None and "rar" in selected:
+        missing.append("unrar")
 
     # GNU tar runs the external gzip program for tar.gz archives.
     gzip = shutil.which("gzip")
@@ -756,7 +803,7 @@ def require_tools(archivers: list[str] | None = None) -> dict[str, str]:
             tools[name] = found
         elif "zip" not in selected:
             continue
-        elif os.name != "nt" or archivers is not None:
+        elif archivers is not None:
             missing.append(name)
         else:
             print(
@@ -918,13 +965,14 @@ def run_command(
         )
     except OSError as error:
         raise BenchmarkCommandError(
-            f"Unable to start {' '.join(command)}: {error}"
+            f"Unable to start {_render_command(command, ENCRYPTED_PASSWORD)}: {error}"
         ) from error
     if result.returncode:
         output = result.stdout.decode("utf-8", errors="replace")
+        output = output.replace(ENCRYPTED_PASSWORD, "[redacted]")
         raise BenchmarkCommandError(
             f"Command failed with exit code {result.returncode}: "
-            f"{' '.join(command)}\n{output[-6000:]}"
+            f"{_render_command(command, ENCRYPTED_PASSWORD)}\n{output[-6000:]}"
         )
 
 
@@ -966,6 +1014,15 @@ def run_7z_extract(command: list[str], cwd: Path, expected_link_warnings: int) -
     )
 
 
+def _render_command(command: list[str], password: str | None = None) -> str:
+    rendered = []
+    for argument in command:
+        if password and password in argument:
+            argument = argument.replace(password, "[redacted]")
+        rendered.append(argument)
+    return " ".join(rendered)
+
+
 def run_with_password(command: list[str], cwd: Path, password: str) -> None:
     if os.name != "posix":
         raise RuntimeError("Interactive password entry is only supported on POSIX")
@@ -988,8 +1045,10 @@ def run_with_password(command: list[str], cwd: Path, password: str) -> None:
     except OSError as error:
         os.close(master_fd)
         os.close(slave_fd)
+        rendered_command = _render_command(command, password)
+        message = str(error).replace(password, "[redacted]")
         raise BenchmarkCommandError(
-            f"Unable to start {' '.join(command)}: {error}"
+            f"Unable to start {rendered_command}: {message}"
         ) from error
     os.close(slave_fd)
     output = bytearray()
@@ -1001,7 +1060,7 @@ def run_with_password(command: list[str], cwd: Path, password: str) -> None:
             if time.monotonic() > deadline:
                 process.kill()
                 raise BenchmarkCommandError(
-                    f"Command exceeded two hours: {' '.join(command)}"
+                    f"Command exceeded two hours: {_render_command(command, password)}"
                 )
             ready, _, _ = select.select([master_fd], [], [], 0.2)
             if ready:
@@ -1028,13 +1087,15 @@ def run_with_password(command: list[str], cwd: Path, password: str) -> None:
         return_code = process.wait()
         if return_code:
             text = output.decode("utf-8", errors="replace")
+            text = text.replace(password, "[redacted]")
             raise BenchmarkCommandError(
                 f"Command failed with exit code {return_code}: "
-                f"{' '.join(command)}\n{text[-6000:]}"
+                f"{_render_command(command, password)}\n{text[-6000:]}"
             )
         if not handled_prompts:
             raise BenchmarkCommandError(
-                f"Command did not request its encryption password: {' '.join(command)}"
+                f"Command did not request its encryption password: "
+                f"{_render_command(command, password)}"
             )
     finally:
         if process.poll() is None:
@@ -1352,6 +1413,7 @@ def archive_path(method: str, encrypted: bool, dataset_name: str = SOURCE_NAME) 
         "7z-zstd": ".7z",
         "tar": ".tar",
         "tar.gz": ".tar.gz",
+        "rar": ".rar",
     }
     name = (
         f"{dataset_name}-{method}{'-encrypted' if encrypted else ''}{suffixes[method]}"
@@ -1452,6 +1514,25 @@ def compress_7z(
         command.extend(["-mhe=on", f"-p{password}"])
     command.extend([str(path), source_dir.name])
     run_command(command, cwd=source_dir.parent)
+
+
+def compress_rar(
+    rar: str,
+    path: Path,
+    encrypted: bool,
+    password: str,
+    source_dir: Path,
+) -> None:
+    command = [rar, "a", "-r", "-m5", "-idq", "-y", "-ol"]
+    if encrypted:
+        # RAR's -hp encrypts headers as well as each file's data.
+        # Let RAR prompt so the password is never exposed in process arguments.
+        command.append("-hp")
+    command.extend([str(path), source_dir.name])
+    if encrypted:
+        run_with_password(command, source_dir.parent, password)
+    else:
+        run_command(command, cwd=source_dir.parent)
 
 
 def compress_tar(
@@ -1560,6 +1641,17 @@ def extract_archive(
             run_with_password(command, TESTRESULTS, ENCRYPTED_PASSWORD)
         else:
             run_command(command, cwd=TESTRESULTS)
+    elif method == "rar":
+        command = [tools["unrar"], "x", "-y", "-o+", "-idq"]
+        if encrypted:
+            command.append("-p")
+        else:
+            command.append("-p-")
+        command.extend([str(path), *names, str(EXTRACTION_DIR) + os.sep])
+        if encrypted:
+            run_with_password(command, TESTRESULTS, password)
+        else:
+            run_command(command, cwd=TESTRESULTS)
     elif method in ("7z", "7z-zstd"):
         command = [tools["7z"], "x", "-bd", "-y", f"-o{EXTRACTION_DIR}"]
         if encrypted:
@@ -1645,6 +1737,7 @@ def svg_chart(
         "7z-zstd": "#db2777",
         "tar": "#0891b2",
         "tar.gz": "#ea580c",
+        "rar": "#0f766e",
     }
     logical_cores = os.cpu_count() or "unknown"
     cpu_summary = (
@@ -2197,6 +2290,9 @@ as unknown or non-rotational/possibly virtual.
 - `tar`: GNU tar without compression (a pure archiving baseline). The
   encrypted run times tar plus OpenSSL CMS AES-256-GCM encryption and is
   decrypted before extraction, like `tar.gz`.
+- `rar`: RAR command-line archiver at RAR compression level 5. Encrypted runs
+  use `-hp` to encrypt both file data and archive headers; the temporary password
+  is supplied through a hidden terminal prompt, not a process argument.
 - `tar.gz`: GNU tar with gzip's default compression level. Since tar.gz has no
   built-in encryption, the encrypted run times tar/gzip plus OpenSSL CMS
   AES-256-GCM encryption. It is decrypted before extraction. A temporary
@@ -2545,8 +2641,9 @@ def run_benchmarks(
                             f"{name}-{method}-{'encrypted' if encrypted else 'plain'}-"
                             f"{cache}-run-"
                         )
-                        if test_name.startswith(prefix):
-                            run = test_name[len(prefix) : -len(".json")]
+                        if test_name.startswith(prefix) or test_name.startswith(f".{prefix}"):
+                            cached_prefix = prefix if test_name.startswith(prefix) else f".{prefix}"
+                            run = test_name[len(cached_prefix) : -len(".json")]
                             limit = (
                                 iterations
                                 if iterations is not None
@@ -2614,14 +2711,22 @@ def _run_benchmark_dataset(
         raise RuntimeError("The selected 7z archiver requires 7-Zip")
     if archivers is not None and requested & {"tar", "tar.gz"} and "tar" not in tools:
         raise RuntimeError("The selected tar archiver requires tar")
+    if archivers is not None and "rar" in requested and not {"rar", "unrar"} <= tools.keys():
+        raise RuntimeError("The selected rar archiver requires rar and unrar")
     methods = tuple(
         method
         for method in ARCHIVERS
         if method in requested
         if method != "zip" or ("zip" in tools and "unzip" in tools)
+        if method != "rar" or ("rar" in tools and "unrar" in tools)
         if method != "7z-zstd" or zstd_supported
     )
     notes: list[str] = []
+    if "rar" in requested:
+        if not {"rar", "unrar"} <= tools.keys():
+            notes.append("- `rar`/`unrar` are unavailable; RAR benchmarks are skipped.")
+        elif symlinks:
+            notes.append("- RAR archives do not preserve all source symbolic links.")
     if "7z-zstd" in requested and not zstd_supported:
         notes.append(
             "- The installed 7-Zip does not support the zstd codec (only forks such as "
@@ -2650,10 +2755,19 @@ def _run_benchmark_dataset(
         )
         for method in ("tar", "tar.gz"):
             skipped.add((method, True))
+    if archivers is None and symlinks and "rar" in methods:
+        skipped.add(("rar", False))
+        skipped.add(("rar", True))
+    if os.name != "posix" and "rar" in methods:
+        notes.append(
+            "- RAR encrypted benchmarks are skipped outside POSIX because the "
+            "runner's password prompt automation requires a POSIX pseudo-terminal."
+        )
+        skipped.add(("rar", True))
     results: list[dict[str, object]] = []
     versions = tool_versions({**tools, "zarc": str(binary)})
     cache_context: dict[str, object] = {
-        "schema_version": 4,
+        "schema_version": 6,
         "os": OS_TAG,
         "architecture": ARCH_TAG,
         "source": source_dir.name,
@@ -2751,8 +2865,20 @@ def _run_benchmark_dataset(
                     ) -> None:
                         if method == "zarlib":
                             compress_zarlib(binary, path, encrypted, source_dir)
+                        elif method == "rar" and encrypted and os.name != "posix":
+                            raise BenchmarkCommandError(
+                                "encrypted RAR benchmark requires a POSIX pseudo-terminal"
+                            )
                         elif method == "zip":
                             compress_zip(tools["zip"], path, encrypted, source_dir)
+                        elif method == "rar":
+                            compress_rar(
+                                tools["rar"],
+                                path,
+                                encrypted,
+                                ENCRYPTED_PASSWORD,
+                                source_dir,
+                            )
                         elif method in ("7z", "7z-zstd"):
                             compress_7z(
                                 tools["7z"],
@@ -2793,6 +2919,8 @@ def _run_benchmark_dataset(
                             f"{source_dir.name}-{method}-{'encrypted' if encrypted else 'plain'}-"
                             f"{cache}-run-{run + 1}"
                         )
+                        if method == "rar" and encrypted:
+                            test_name += "-rar-encryption"
                         cached_result = load_benchmark_run(test_name, cache_context)
                         if cached_result is not None:
                             run_results.append(cached_result)
@@ -3179,6 +3307,8 @@ def tool_versions(tools: dict[str, str]) -> dict[str, str]:
         "tar": ["--version"],
         "openssl": ["version"],
         "gzip": ["--version"],
+        "rar": ["-iver"],
+        "unrar": ["-iver"],
         "zarc": ["--version"],
     }
     versions: dict[str, str] = {}

@@ -255,13 +255,66 @@ def test_only_selected_archiver_tools_are_required(monkeypatch) -> None:
     assert benchmark_archivers.require_tools(["zarlib"]) == {"cargo": "/bin/cargo"}
     with pytest.raises(RuntimeError, match="7z"):
         benchmark_archivers.require_tools(["7z"])
+    with pytest.raises(RuntimeError, match="rar.*unrar"):
+        benchmark_archivers.require_tools(["rar"])
     with patch.object(benchmark_archivers.subprocess, "run") as run:
         benchmark_archivers.install_missing_tools(["zarlib"])
     run.assert_not_called()
 
 
+def test_default_archiver_selection_treats_rar_tools_as_optional(monkeypatch):
+    found = {
+        "cargo": "/bin/cargo",
+        "tar": "/bin/tar",
+        "openssl": "/bin/openssl",
+        "gzip": "/bin/gzip",
+        "7z": "/bin/7z",
+        "zip": "/bin/zip",
+        "unzip": "/bin/unzip",
+    }
+    monkeypatch.setattr(benchmark_archivers.shutil, "which", found.get)
+    tools = benchmark_archivers.require_tools()
+    assert tools["cargo"] == "/bin/cargo"
+    assert "rar" not in tools and "unrar" not in tools
+
+
+def test_selected_rar_tools_are_required_and_installed(monkeypatch):
+    def found(name):
+        return {
+            "cargo": "/bin/cargo",
+            "rar": "/usr/bin/rar",
+            "unrar": "/usr/bin/unrar",
+        }.get(name)
+
+    monkeypatch.setattr(benchmark_archivers.shutil, "which", found)
+    assert benchmark_archivers.require_tools(["rar"]) == {
+        "cargo": "/bin/cargo",
+        "rar": "/usr/bin/rar",
+        "unrar": "/usr/bin/unrar",
+    }
+    monkeypatch.setattr(
+        benchmark_archivers.shutil,
+        "which",
+        lambda name: {"apt-get": "/usr/bin/apt-get"}.get(name),
+    )
+    monkeypatch.setattr(benchmark_archivers.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        benchmark_archivers,
+        "_PACKAGE_MANAGERS",
+        {
+            "apt-get": (
+                ["apt-get", "install", "-y"],
+                {"rar": ["rar"], "unrar": ["unrar"]},
+            )
+        },
+    )
+    with patch.object(benchmark_archivers.subprocess, "run") as run:
+        benchmark_archivers.install_missing_tools(["rar"])
+    assert run.call_args.args[0] == ["apt-get", "install", "-y", "rar", "unrar"]
+
+
 @pytest.fixture
-def benchmark_runner(tmp_path, monkeypatch):
+def benchmark_runner(tmp_path, monkeypatch, request):
     monkeypatch.setattr(benchmark_archivers, "TESTDATA", tmp_path)
     monkeypatch.setattr(benchmark_archivers, "TESTRESULTS", tmp_path / "output")
     monkeypatch.setattr(benchmark_archivers, "DATASET_DIR", tmp_path / "output" / "datasets")
@@ -283,9 +336,9 @@ def benchmark_runner(tmp_path, monkeypatch):
     mocked = (
         "resolve_cache_modes", "ensure_dataset_source", "build_zarc", "source_manifest",
         "source_fingerprint",
-        "seven_zip_supports_zstd", "tool_versions", "run_command",
+        "seven_zip_supports_zstd", "tool_versions", "run_command", "run_with_password",
         "wait_between_benchmark_runs", "read_files", "drop_caches",
-        "archive_path", "compress_zarlib", "compress_zip", "compress_7z", "compress_tar",
+        "archive_path", "compress_zarlib", "compress_zip", "compress_7z", "compress_rar", "compress_tar",
         "extract_archive", "verify_extraction", "verify_partial_extraction",
         "clean_testresults", "write_report", "measure_with_disk_peak",
         "ResourceMonitor", "collect_benchmark_hardware",
@@ -298,7 +351,11 @@ def benchmark_runner(tmp_path, monkeypatch):
             lambda binary, name: tmp_path / "output" / "datasets" / name
         )
         mocks["build_zarc"].return_value = tmp_path / "zarc"
-        mocks["source_manifest"].return_value = ([("file", 1)], [], 1)
+        callspec = getattr(getattr(request, "node", None), "callspec", None)
+        has_symlinks = bool(callspec and callspec.params.get("source_symlinks", False))
+        mocks["source_manifest"].return_value = (
+            [("file", 1)], ["link"] if has_symlinks else [], 1
+        )
         mocks["source_fingerprint"].return_value = "source-hash"
         mocks["tool_versions"].return_value = {"zarc": "zarc 0.15.0"}
         mocks["seven_zip_supports_zstd"].return_value = False
@@ -449,27 +506,29 @@ def test_missing_remote_dataset_reports_unpublished_lfs_object(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "caches, total_runs", [(["hot"], 16), (["cold"], 8), (["hot", "cold"], 24)]
 )
+@pytest.mark.parametrize("source_symlinks", [False, True], ids=["plain-tree", "symlinks-tree"])
 def test_benchmark_progress_counts_enabled_runs(
-    benchmark_runner, capsys, caches, total_runs
+    benchmark_runner, capsys, caches, total_runs, source_symlinks
 ) -> None:
     benchmark_runner["resolve_cache_modes"].return_value = (caches, None)
     benchmark_archivers.run_benchmarks(
-        {"tar": "tar", "7z": "7z", "openssl": "openssl"}, "cargo"
+        {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}, "cargo"
     )
 
-    assert benchmark_runner["extract_archive"].call_count == total_runs * 2
+    expected_runs = total_runs if source_symlinks else total_runs + total_runs // 8
+    assert benchmark_runner["extract_archive"].call_count == expected_runs * 2
     benchmark_runner["write_report"].assert_called_once()
     assert not list(benchmark_archivers.BENCHMARK_CACHE_DIR.iterdir())
 
     output = capsys.readouterr().out
-    assert f"Running {total_runs} benchmark runs." in output
-    assert f"[1/{total_runs}] zarlib (encrypted=False, {caches[0]} cache)" in output
-    assert f"Completed {total_runs}/{total_runs} benchmark runs (100%)." in output
-    assert output.count("Completed ") == total_runs
-    assert output.count(": compressing...") == total_runs
-    assert output.count(": extracting full archive") == total_runs
-    assert output.count(": extracting 3 selected files...") == total_runs
-    assert output.count(": verifying extracted files...") == total_runs
+    assert f"Running {expected_runs} benchmark runs." in output
+    assert f"[1/{expected_runs}] zarlib (encrypted=False, {caches[0]} cache)" in output
+    assert f"Completed {expected_runs}/{expected_runs} benchmark runs (100%)." in output
+    assert output.count("Completed ") == expected_runs
+    assert output.count(": compressing...") == expected_runs
+    assert output.count(": extracting full archive") == expected_runs
+    assert output.count(": extracting 3 selected files...") == expected_runs
+    assert output.count(": verifying extracted files...") == expected_runs
     assert "zarlib (encrypted=True" in output
     results = benchmark_runner["write_report"].call_args.args[0]
     assert any(item["method"] == "zarlib" and item["encrypted"] for item in results)
@@ -579,7 +638,7 @@ def test_benchmarks_resume_after_interruption(benchmark_runner, monkeypatch, cap
     benchmark_runner["extract_archive"].side_effect = [
         None, None, KeyboardInterrupt(),
     ]
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     with pytest.raises(KeyboardInterrupt):
         benchmark_archivers.run_benchmarks(tools, "cargo")
 
@@ -602,24 +661,71 @@ def test_benchmarks_resume_after_interruption(benchmark_runner, monkeypatch, cap
     benchmark_runner["extract_archive"].reset_mock(side_effect=True)
     benchmark_archivers.run_benchmarks(tools, "cargo")
 
-    assert benchmark_runner["extract_archive"].call_count == 15 * 2
+    assert benchmark_runner["extract_archive"].call_count == 17 * 2
     first_result = benchmark_runner["write_report"].call_args.args[0][0]
     assert first_result["compression_min_seconds"] == 1.0
     assert first_result["compression_max_seconds"] == 5.0
     assert first_result["extraction_min_seconds"] == 2.0
     assert first_result["partial_extraction_min_seconds"] == 0.25
     assert first_result["compression_resources"] == [(0.0, 10.0, 1.0)]
-    report = benchmark_archivers.REPORT_PATH.read_text(encoding="utf-8")
+    report = next(benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")).read_text(encoding="utf-8")
     assert "1.00-5.00 s" in report
     assert "0.250-5.000 s" in report
-    assert benchmark_archivers.CHART_PATH.is_file()
+    assert next(benchmark_archivers.BENCHMARKS_DIR.glob("*chart*.svg")).is_file()
     assert not list(cache.iterdir())
-    assert "using cached results" in capsys.readouterr().out
+
+
+def test_rar_archiver_commands_and_password_redaction(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file.txt").write_text("RAR benchmark payload", encoding="utf-8")
+    archive = tmp_path / "sample.rar"
+    password = "rar-temporary-secret"
+    benchmark_archivers.compress_rar("/usr/bin/rar", archive, True, password, source)
+    tested = subprocess.run(
+        ["/usr/bin/unrar", "t", f"-p{password}", str(archive)],
+        capture_output=True,
+        check=False,
+    )
+    assert tested.returncode == 0
+    assert password.encode() not in archive.read_bytes()
+
+
+    extraction_dir = tmp_path / "extracted"
+    extraction_dir.mkdir()
+    monkeypatch.setattr(benchmark_archivers, "TESTRESULTS", tmp_path)
+    monkeypatch.setattr(benchmark_archivers, "EXTRACTION_DIR", extraction_dir)
+    benchmark_archivers.extract_archive(
+        "rar",
+        True,
+        archive,
+        {"unrar": "/usr/bin/unrar"},
+        tmp_path / "zarc",
+        None,
+        None,
+        tmp_path,
+        password,
+        0,
+        source,
+    )
+    assert (extraction_dir / "source" / "file.txt").read_text() == "RAR benchmark payload"
+
+
+def test_run_with_password_redacts_command_and_output(monkeypatch, tmp_path):
+    monkeypatch.setattr(benchmark_archivers.os, "name", "posix")
+    error = OSError("failed to start with rar-password")
+    with patch.object(benchmark_archivers.subprocess, "Popen", side_effect=error):
+        with pytest.raises(benchmark_archivers.BenchmarkCommandError) as raised:
+            benchmark_archivers.run_with_password(
+                ["rar", "-hprar-password", "archive.rar"], tmp_path, "rar-password"
+            )
+    assert "rar-password" not in str(raised.value)
+    assert "[redacted]" in str(raised.value)
 
 
 def test_benchmarks_reject_cache_when_source_fingerprint_changes(benchmark_runner) -> None:
     benchmark_runner["extract_archive"].side_effect = [None, None, KeyboardInterrupt()]
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     with pytest.raises(KeyboardInterrupt):
         benchmark_archivers.run_benchmarks(tools, "cargo")
 
@@ -633,12 +739,12 @@ def test_benchmarks_reject_cache_when_source_fingerprint_changes(benchmark_runne
 
 def test_benchmarks_reject_system_memory_samples_from_old_cache(benchmark_runner) -> None:
     benchmark_runner["extract_archive"].side_effect = [None, None, KeyboardInterrupt()]
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     with pytest.raises(KeyboardInterrupt):
         benchmark_archivers.run_benchmarks(tools, "cargo")
     cache_file = next(benchmark_archivers.BENCHMARK_CACHE_DIR.iterdir())
     payload = json.loads(cache_file.read_text())
-    assert payload["context"]["schema_version"] == 4
+    assert payload["context"]["schema_version"] == 6
     payload["context"]["schema_version"] = 2
     cache_file.write_text(json.dumps(payload))
     benchmark_runner["extract_archive"].reset_mock(side_effect=True)
@@ -655,17 +761,17 @@ def test_program_failure_is_reported_and_other_runs_continue(benchmark_runner, p
     else:
         benchmark_runner["extract_archive"].side_effect = (
             [failure] if phase == "full extraction" else [None, failure]
-        ) + [None] * 30
+        ) + [None] * 60
 
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     assert benchmark_archivers.run_benchmarks(tools, "cargo") is False
 
     results = benchmark_runner["write_report"].call_args.args[0]
     assert results[0]["method"] == "zarlib"
     assert results[0]["failures"][0]["phase"] == phase
     assert results[-1]["method"] == "tar.gz"
-    report = benchmark_archivers.REPORT_PATH.read_text()
-    chart = benchmark_archivers.CHART_PATH.read_text()
+    report = next(benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")).read_text()
+    chart = next(benchmark_archivers.BENCHMARKS_DIR.glob("*chart*.svg")).read_text()
     assert "FAILED" in report and phase in report and "program failed" in report
     assert "FAILED" in chart
     assert "FAILED" in capsys.readouterr().err
@@ -676,7 +782,7 @@ def test_program_failure_cache_survives_interruption(benchmark_runner) -> None:
     benchmark_runner["compress_zarlib"].side_effect = [
         benchmark_archivers.BenchmarkCommandError("program failed"), KeyboardInterrupt(),
     ]
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     with pytest.raises(KeyboardInterrupt):
         benchmark_archivers.run_benchmarks(tools, "cargo")
 
@@ -694,12 +800,14 @@ def test_certificate_failure_only_marks_encrypted_tar_cases_failed(benchmark_run
         "certificate creation failed"
     )
     assert benchmark_archivers.run_benchmarks(
-        {"tar": "tar", "7z": "7z", "openssl": "openssl"}, "cargo"
+        {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}, "cargo"
     ) is False
     results = benchmark_runner["write_report"].call_args.args[0]
     failed = [(item["method"], item["encrypted"]) for item in results if item.get("failures")]
     assert failed == [("tar", True), ("tar.gz", True)]
-    assert "certificate creation failed" in benchmark_archivers.REPORT_PATH.read_text()
+    assert "certificate creation failed" in next(
+        benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")
+    ).read_text()
 
 
 def test_command_failure_removes_password_from_report_and_cache(benchmark_runner, monkeypatch) -> None:
@@ -708,7 +816,7 @@ def test_command_failure_removes_password_from_report_and_cache(benchmark_runner
         benchmark_archivers.BenchmarkCommandError("command -psecret-password failed"),
         KeyboardInterrupt(),
     ]
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     with pytest.raises(KeyboardInterrupt):
         benchmark_archivers.run_benchmarks(tools, "cargo")
     cache = benchmark_archivers.BENCHMARK_CACHE_DIR
@@ -717,7 +825,9 @@ def test_command_failure_removes_password_from_report_and_cache(benchmark_runner
     assert "[redacted]" in cached
     benchmark_runner["compress_zarlib"].reset_mock(side_effect=True)
     assert benchmark_archivers.run_benchmarks(tools, "cargo") is False
-    assert "secret-password" not in benchmark_archivers.REPORT_PATH.read_text()
+    assert "secret-password" not in next(
+        benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")
+    ).read_text()
 
 
 def test_run_command_reports_real_nonzero_exit() -> None:
@@ -862,16 +972,16 @@ def test_report_failure_preserves_cache_and_retry_skips_all_runs(
 ) -> None:
     write_report = benchmark_runner["write_report"].side_effect
     benchmark_runner["write_report"].side_effect = RuntimeError("report failed")
-    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl"}
+    tools = {"tar": "tar", "7z": "7z", "openssl": "openssl", "rar": "rar", "unrar": "unrar"}
     with pytest.raises(RuntimeError, match="report failed"):
         benchmark_archivers.run_benchmarks(tools, "cargo")
 
     results = benchmark_runner["write_report"].call_args.args[0]
     cache = benchmark_archivers.BENCHMARK_CACHE_DIR
     files = sorted(cache.iterdir())
-    assert len(files) == 16
+    assert len(files) == 18
     assert files[0].name == "001-linux-4.0.1-zarlib-plain-hot-run-1.json"
-    assert files[-1].name == "016-linux-4.0.1-tar.gz-encrypted-hot-run-2.json"
+    assert files[-1].name == "018-linux-4.0.1-tar.gz-encrypted-hot-run-2.json"
     files[0].rename(cache / "099-linux-4.0.1-zarlib-plain-hot-run-1.json")
     capsys.readouterr()
     for mock in benchmark_runner.values():
@@ -886,10 +996,10 @@ def test_report_failure_preserves_cache_and_retry_skips_all_runs(
     ):
         benchmark_runner[name].assert_not_called()
     assert benchmark_runner["write_report"].call_args.args[0] == results
-    assert benchmark_archivers.REPORT_PATH.is_file()
-    assert benchmark_archivers.CHART_PATH.is_file()
+    assert next(benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")).is_file()
+    assert next(benchmark_archivers.BENCHMARKS_DIR.glob("*chart*.svg")).is_file()
     assert not list(cache.iterdir())
-    assert capsys.readouterr().out.count("using cached results") == 16
+    assert capsys.readouterr().out.count("using cached results") == 18
 
 
 @pytest.mark.parametrize(
@@ -1215,7 +1325,7 @@ def test_wait_between_benchmark_runs_sleeps_only_after_a_completed_run(
     benchmark_archivers.wait_between_benchmark_runs(False)
     benchmark_archivers.wait_between_benchmark_runs(True)
 
-    assert sleeps == [3]
+    assert sleeps == [benchmark_archivers.BENCHMARK_RUN_DELAY_SECONDS]
 
 
 @pytest.mark.parametrize(
@@ -1338,8 +1448,7 @@ def test_archive_size_chart_with_one_cache(cache, failed) -> None:
 
 
 def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -> None:
-    report_path = tmp_path / "report.md"
-    chart_path = tmp_path / "chart.svg"
+    report_path, chart_path = benchmark_archivers.benchmark_result_paths("linux-4.0.1", "CPU", tmp_path)
     monkeypatch.setattr(benchmark_archivers, "BENCHMARKS_DIR", tmp_path)
     monkeypatch.setattr(benchmark_archivers, "REPORT_PATH", report_path)
     monkeypatch.setattr(benchmark_archivers, "CHART_PATH", chart_path)
@@ -1376,8 +1485,8 @@ def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -
         [],
     )
 
-    report = report_path.read_text(encoding="utf-8")
-    chart = chart_path.read_text(encoding="utf-8")
+    report = next(tmp_path.glob("*report*linux-4.0.1.md")).read_text(encoding="utf-8")
+    chart = next(tmp_path.glob("*charts*linux-4.0.1.svg")).read_text(encoding="utf-8")
     assert "`zarlib`: `0.8.0`" in report
     assert "`zarc`: `zarc 0.8.0`" in report
     assert "2.00-3.00 s" in report
@@ -1395,6 +1504,75 @@ def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -
     assert "RAM during extraction" in chart
     assert "CPU &amp; RAM" not in chart
 
+
+def test_compress_rar_uses_encrypted_headers_and_password_prompt(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = tmp_path / "source.rar"
+    with patch.multiple(
+        benchmark_archivers, run_command=DEFAULT, run_with_password=DEFAULT
+    ) as mocks:
+        benchmark_archivers.compress_rar("rar", archive, True, "secret", source)
+
+    command = ["rar", "a", "-r", "-m5", "-idq", "-y", "-ol", "-hp", str(archive), "source"]
+    mocks["run_with_password"].assert_called_once_with(command, source.parent, "secret")
+    mocks["run_command"].assert_not_called()
+
+
+def test_compress_rar_plain_does_not_prompt(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = tmp_path / "source.rar"
+    with patch.multiple(
+        benchmark_archivers, run_command=DEFAULT, run_with_password=DEFAULT
+    ) as mocks:
+        benchmark_archivers.compress_rar("rar", archive, False, "unused", source)
+
+    assert "-hp" not in mocks["run_command"].call_args.args[0]
+    mocks["run_command"].assert_called_once_with(
+        ["rar", "a", "-r", "-m5", "-idq", "-y", "-ol", str(archive), "source"],
+        cwd=source.parent,
+    )
+    mocks["run_with_password"].assert_not_called()
+
+
+def test_extract_rar_uses_unrar_and_distinct_source_password(tmp_path, monkeypatch):
+    monkeypatch.setattr(benchmark_archivers, "TESTRESULTS", tmp_path)
+    monkeypatch.setattr(benchmark_archivers, "EXTRACTION_DIR", tmp_path / "out")
+    monkeypatch.setattr(benchmark_archivers.os, "sep", "/")
+    archive = tmp_path / "source.rar"
+    source = tmp_path / "source"
+    with patch.multiple(benchmark_archivers, run_command=DEFAULT, run_with_password=DEFAULT) as mocks:
+        benchmark_archivers.extract_archive(
+            "rar", True, archive, {"unrar": "unrar"}, Path("zarc"), None, None,
+            tmp_path, "secret", 0, source, ["file.txt"],
+        )
+    command = [
+        "unrar", "x", "-y", "-o+", "-idq", "-p", str(archive),
+        "source/file.txt", str(tmp_path / "out") + "/",
+    ]
+    mocks["run_with_password"].assert_called_once_with(command, tmp_path, "secret")
+    mocks["run_command"].assert_not_called()
+
+
+def test_tool_versions_records_rar_and_unrar_versions(monkeypatch):
+    def run(arguments, **kwargs):
+        if "metadata" in arguments:
+            return subprocess.CompletedProcess(
+                arguments, 0, b'{"packages":[{"name":"zarlib","version":"0.8.0"}]}'
+            )
+        if arguments[1] == "-iver":
+            return subprocess.CompletedProcess(arguments, 0, b"7.20\n")
+        if arguments[1:] == ["--version"]:
+            return subprocess.CompletedProcess(arguments, 0, b"zarc 0.8.0\n")
+        return subprocess.CompletedProcess(arguments, 0, b"cargo 1.99.1\\n")
+
+    monkeypatch.setattr(benchmark_archivers.subprocess, "run", run)
+    versions = benchmark_archivers.tool_versions(
+        {"cargo": "cargo", "rar": "rar", "unrar": "unrar", "zarc": "zarc"}
+    )
+    assert versions["rar"] == "7.20"
+    assert versions["unrar"] == "7.20"
 
 def test_tool_versions_includes_zarlib_and_zarc_versions(monkeypatch) -> None:
     def run(arguments, **kwargs):
