@@ -9,6 +9,23 @@ import pytest
 import pyzarlib
 
 
+def test_export_and_per_input_passwords(tmp_path: Path) -> None:
+    source = tmp_path / "input.txt"
+    archive = tmp_path / "source.zar"
+    exported = tmp_path / "encrypted.zip"
+    imported = tmp_path / "imported.zar"
+    source.write_bytes(b"export and import parity")
+
+    pyzarlib.create_archive(archive, [source])
+    pyzarlib.export_archive(archive, exported, output_password="zip-pass")
+    pyzarlib.create_archive(imported, [exported], input_passwords={str(exported): b"zip-pass"})
+    assert pyzarlib.extract_archive_to_memory(imported) == {
+        "input.txt": b"export and import parity"
+    }
+    with pytest.raises(RuntimeError, match="password"):
+        pyzarlib.create_archive(tmp_path / "wrong.zar", [exported])
+
+
 def test_bounded_commit_rewrites(tmp_path: Path) -> None:
     first, second, archive = tmp_path / "first", tmp_path / "second", tmp_path / "archive.zar"
     third, overlay = tmp_path / "third", tmp_path / "overlay.zar"

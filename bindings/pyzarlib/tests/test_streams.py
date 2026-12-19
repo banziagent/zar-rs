@@ -93,6 +93,7 @@ def test_stream_creation_with_entries_and_metadata(tmp_path):
             directories=["empty"],
             entries=[
                 {"type": "symlink", "path": "link", "target": "file"},
+                {"type": "hard_link", "path": "alias", "target": "file"},
                 {"type": "named_pipe", "path": "pipe"},
                 {"type": "unix_socket", "path": "socket"},
                 {"type": "character_device", "path": "char", "major": 1, "minor": 2},
@@ -105,7 +106,10 @@ def test_stream_creation_with_entries_and_metadata(tmp_path):
             }],
         )
     items = {entry["path"]: entry for entry in pyzarlib.list_archive(archive_path, details=True)}
-    assert set(items) == {"file", "empty", "link", "pipe", "socket", "char", "block"}
+    assert set(items) == {"file", "empty", "link", "alias", "pipe", "socket", "char", "block"}
+    assert items["alias"]["type"] == "file"
+    assert items["alias"]["size"] == items["file"]["size"]
+    assert items["alias"]["hard_link_group"] == items["file"]["hard_link_group"]
     assert items["socket"]["type"] == "unix_socket"
     assert items["link"]["target"] == "file"
     assert items["char"]["major"] == 1 and items["block"]["minor"] == 4

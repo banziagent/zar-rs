@@ -210,6 +210,11 @@ password applies to all commits unless overridden by a commit-specific password.
 All streams start at archive offset zero as needed; the archive must not change
 during an operation.
 
+External-format export is available when built with the optional
+`archive-export` Cargo feature. It uses the same `export_archive` JSON request
+schema as [`czarlib`](../czarlib/README.md); the feature is not enabled by
+default for WASI.
+
 Only the streamed file data is bounded; archive metadata, indexes, the
 configured compression block (64 KiB–32 MiB), and compression/encryption
 workspace consume additional memory. Calls are synchronous, not asynchronous

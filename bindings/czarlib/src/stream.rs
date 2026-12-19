@@ -42,6 +42,7 @@ pub fn parse_stream_entries_json(
         let kind = crate::required_string(value, "type")?;
         let allowed: &[&str] = match kind {
             "directory" | "named_pipe" | "unix_socket" => &["path", "type"],
+            "hard_link" => &["path", "type", "target"],
             "symlink" => &["path", "type", "target"],
             "windows_reparse_point" => &["path", "type", "tag", "data", "is_directory"],
             "character_device" | "block_device" => &["path", "type", "major", "minor"],
@@ -55,6 +56,11 @@ pub fn parse_stream_entries_json(
             "symlink" => TocChange::PutSymlink {
                 path,
                 target: crate::required_string(value, "target")?.to_owned(),
+            },
+            "hard_link" => TocChange::PutHardLink {
+                path,
+                target: ArchivePath::new(crate::required_string(value, "target")?)
+                    .map_err(|error| format!("invalid hard-link target: {error}"))?,
             },
             "windows_reparse_point" => {
                 let tag = value

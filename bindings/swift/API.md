@@ -66,6 +66,7 @@ CoreZAR links a static library that you build from the Rust sources in the repos
 
 - [`CreateOptions`](#createoptions)
 - [`AddOptions`](#addoptions)
+- [`ExportOptions`](#exportoptions)
 - [`ExtractOptions`](#extractoptions)
 - [`MemoryExtractOptions`](#memoryextractoptions)
 - [`EncodingOptions`](#encodingoptions)
@@ -295,6 +296,18 @@ Joining shrinks an archive whose intermediate history you no longer need. It als
 The operation fails if a commit outside the range refers to data stored by a commit inside it. Use `crossCommitReferences(passwords:)` to see which commits depend on each other.
 
 **Throws:** `ZARError` if the range cannot be joined.
+
+#### `export(to:options:)`
+
+Exports a selected archive state to ZIP, 7z, or TAR based on the output filename.
+
+```swift
+func export(to output: String, options: ExportOptions = .init()) throws
+```
+
+Set `options.password` for ZIP/7z output encryption. The `compressionMethod`
+and `sevenZipFilter` options select external-container codecs; see the C binding
+guide for supported combinations and suffix requirements.
 
 #### `undo(commits:)`
 
@@ -1387,12 +1400,12 @@ let options = CreateOptions(
 
 ### Initializers
 
-#### `init(commitName:commitDescription:encoding:encryption:filters:savedMetadata:includeSpecialFiles:overwrite:strict:verbose:)`
+#### `init(commitName:commitDescription:encoding:encryption:filters:savedMetadata:includeSpecialFiles:inputPasswords:overwrite:strict:verbose:)`
 
 Creates options for archive creation.
 
 ```swift
-init(commitName: String? = nil, commitDescription: String? = nil, encoding: EncodingOptions = .init(), encryption: Encryption? = nil, filters: PathFilters = .none, savedMetadata: SavedMetadata = [], includeSpecialFiles: Bool = false, overwrite: Bool = false, strict: Bool = false, verbose: Bool = false)
+init(commitName: String? = nil, commitDescription: String? = nil, encoding: EncodingOptions = .init(), encryption: Encryption? = nil, filters: PathFilters = .none, savedMetadata: SavedMetadata = [], includeSpecialFiles: Bool = false, inputPasswords: [String: [UInt8]] = [:], overwrite: Bool = false, strict: Bool = false, verbose: Bool = false)
 ```
 
 ### Instance Properties
@@ -1499,12 +1512,12 @@ let options = AddOptions(commitName: "docs_update", commitDescription: "Rewrite 
 
 ### Initializers
 
-#### `init(commitName:commitDescription:encoding:encryption:passwords:filters:savedMetadata:includeSpecialFiles:strict:verbose:)`
+#### `init(commitName:commitDescription:encoding:encryption:passwords:inputPasswords:filters:savedMetadata:includeSpecialFiles:strict:verbose:)`
 
 Creates options for appending a commit.
 
 ```swift
-init(commitName: String? = nil, commitDescription: String? = nil, encoding: EncodingOptions = .init(), encryption: Encryption? = nil, passwords: PasswordSet = .none, filters: PathFilters = .none, savedMetadata: SavedMetadata = [], includeSpecialFiles: Bool = false, strict: Bool = false, verbose: Bool = false)
+init(commitName: String? = nil, commitDescription: String? = nil, encoding: EncodingOptions = .init(), encryption: Encryption? = nil, passwords: PasswordSet = .none, inputPasswords: [String: [UInt8]] = [:], filters: PathFilters = .none, savedMetadata: SavedMetadata = [], includeSpecialFiles: Bool = false, strict: Bool = false, verbose: Bool = false)
 ```
 
 ### Instance Properties

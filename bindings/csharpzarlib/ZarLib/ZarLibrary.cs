@@ -256,6 +256,7 @@ public static partial class ZarLibrary
 
     public static string CreateArchive(object request) => Execute("create_archive", request);
     public static string AddArchive(object request) => Execute("add_archive", request);
+    public static string ExportArchive(object request) => Execute("export_archive", request);
     public static string AddOverlay(object request) => Execute("add_overlay", request);
     public static string CreateOverlayArchive(object request) => Execute("create_overlay_archive", request);
     public static string SaveOverlayArchive(object request) => Execute("save_overlay_archive", request);

@@ -49,6 +49,11 @@ public struct ZARArchive: Sendable, Hashable, CustomStringConvertible {
         options.filters.apply(to: &request)
         options.savedMetadata.apply(to: &request)
         request.set("include_special_files", options.includeSpecialFiles)
+        if !options.inputPasswords.isEmpty {
+            request.set("input_passwords", .object(options.inputPasswords.sorted { $0.key < $1.key }.map {
+                ($0.key, .bytes($0.value))
+            }))
+        }
         request.set("overwrite", options.overwrite)
         request.set("strict", options.strict)
         request.set("verbose", options.verbose)
@@ -84,6 +89,11 @@ public struct ZARArchive: Sendable, Hashable, CustomStringConvertible {
         options.filters.apply(to: &request)
         options.savedMetadata.apply(to: &request)
         request.set("include_special_files", options.includeSpecialFiles)
+        if !options.inputPasswords.isEmpty {
+            request.set("input_passwords", .object(options.inputPasswords.sorted { $0.key < $1.key }.map {
+                ($0.key, .bytes($0.value))
+            }))
+        }
         request.set("strict", options.strict)
         request.set("verbose", options.verbose)
         return try ZARLibrary.execute("add_archive", request)["warnings"].strings()
@@ -106,6 +116,21 @@ public struct ZARArchive: Sendable, Hashable, CustomStringConvertible {
         request.set("to_id", to.description)
         try encoding.apply(to: &request)
         return try ZARLibrary.execute("join_archive", request)["warnings"].strings()
+    }
+
+    /// Exports the selected archive state to ZIP, 7z, or TAR based on the output suffix.
+    public func export(to output: String, options: ExportOptions = .init()) throws {
+        var request = JSONObjectBuilder()
+        request.set("archive", path)
+        request.set("output", output)
+        request.set("to", options.to?.description)
+        request.set("compression_level", options.compressionLevel)
+        request.set("compression_method", options.compressionMethod?.rawValue)
+        request.set("seven_zip_filter", options.sevenZipFilter?.rawValue)
+        request.set("output_password", options.outputPassword)
+        request.set("overwrite", options.overwrite)
+        options.passwords.apply(to: &request)
+        _ = try ZARLibrary.execute("export_archive", request)
     }
 
     /// Removes the last `commits` commits. The first commit cannot be removed.
@@ -288,6 +313,9 @@ public struct ZARArchive: Sendable, Hashable, CustomStringConvertible {
         request.set("existing", options.existing.rawValue)
         request.set("restore_metadata", options.restoreMetadata)
         request.set("restore_symlinks", options.restoreSymlinks)
+        request.set("allow_external_link_targets", options.allowExternalLinkTargets)
+        request.set("skip_unselected_frame_validation", options.skipUnselectedFrameValidation)
+        request.set("validate_on_read", options.validateOnRead)
         request.set("restore_devices", options.restoreDevices)
         request.set("strip_top_level", options.stripTopLevel)
         request.set("dry_run", options.dryRun)

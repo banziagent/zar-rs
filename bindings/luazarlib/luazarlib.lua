@@ -94,7 +94,7 @@ local operations = {
     "update_custom_metadata", "update_commit_details", "join_archive", "join_archive_bytes", "undo_archive",
     "encrypt_archive_commits", "change_encryption_for_commits", "decrypt_archive_commits", "check_archive",
     "info_archive", "cross_commit_references", "list_archive", "diff_archive", "grep_archive",
-    "extract_archive", "extract_archive_to_memory", "extract_archive_bytes", "list_archive_bytes",
+    "extract_archive", "extract_archive_to_memory", "export_archive", "extract_archive_bytes", "list_archive_bytes",
     "read_custom_metadata_bytes", "remove_archive_bytes", "rename_archive_bytes",
     "update_custom_metadata_bytes", "remove_archive_commits_bytes", "update_commit_details_bytes",
     "change_archive_encryption_bytes", "append_archive_bytes", "list_commit_ids_bytes",

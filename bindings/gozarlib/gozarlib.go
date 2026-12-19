@@ -123,6 +123,11 @@ func AddArchive(request any) (json.RawMessage, error) {
 	return execute("add_archive", request)
 }
 
+// ExportArchive writes a selected archive state to ZIP, 7z, or TAR.
+func ExportArchive(request any) (json.RawMessage, error) {
+	return execute("export_archive", request)
+}
+
 // AddOverlay adds files to an overlay, validating against its base.
 func AddOverlay(request any) (json.RawMessage, error) {
 	return execute("add_overlay", request)

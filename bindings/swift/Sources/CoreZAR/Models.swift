@@ -32,6 +32,7 @@ public struct ArchiveEntry: Sendable, Hashable {
         case file(size: UInt64, blockIndices: [UInt32], checksum: UInt64?)
         case directory
         case symlink(target: String)
+        case windowsReparsePoint(tag: UInt32, data: [UInt8], isDirectory: Bool)
         case namedPipe
         case unixSocket
         case device(DeviceKind, major: UInt32, minor: UInt32)
@@ -40,6 +41,8 @@ public struct ArchiveEntry: Sendable, Hashable {
     /// Archive-relative path using `/` separators.
     public let path: String
     public let kind: Kind
+    /// Temporary identifier shared by hard-linked paths in this listing, if any.
+    public let hardLinkGroup: UInt64?
     /// Saved owner name, available when the listing requested entry details.
     public let ownerName: String?
     /// Saved group name, available when the listing requested entry details.
@@ -56,6 +59,7 @@ public struct ArchiveEntry: Sendable, Hashable {
 
     init(json: JSONReader) throws {
         path = try json["path"].string()
+        hardLinkGroup = try json["hard_link_group"].optionalInteger()
         ownerName = try json["details"]["owner_name"].optionalString()
         groupName = try json["details"]["group_name"].optionalString()
         switch try json["type"].string() {
@@ -66,6 +70,11 @@ public struct ArchiveEntry: Sendable, Hashable {
                 checksum: try json["checksum"].optionalInteger())
         case "directory": kind = .directory
         case "symlink": kind = .symlink(target: try json["target"].string())
+        case "windows_reparse_point":
+            kind = .windowsReparsePoint(
+                tag: try json["tag"].integer(),
+                data: try json["data"].bytes(),
+                isDirectory: try json["is_directory"].bool())
         case "named_pipe": kind = .namedPipe
         case "unix_socket": kind = .unixSocket
         case "device":
@@ -284,6 +293,7 @@ public struct ExtractionResult: Sendable, Hashable {
         public enum Kind: Sendable, Hashable {
             case file
             case symlink(target: String)
+            case windowsReparsePoint(tag: UInt32, data: [UInt8], isDirectory: Bool)
             case namedPipe
             case unixSocket
             case device(DeviceKind, major: UInt32, minor: UInt32)
@@ -308,6 +318,11 @@ public struct ExtractionResult: Sendable, Hashable {
             switch try item["type"].string() {
             case "file": kind = .file
             case "symlink": kind = .symlink(target: try item["target"].string())
+            case "windows_reparse_point":
+                kind = .windowsReparsePoint(
+                    tag: try item["tag"].integer(),
+                    data: try item["data"].bytes(),
+                    isDirectory: try item["is_directory"].bool())
             case "named_pipe": kind = .namedPipe
             case "unix_socket": kind = .unixSocket
             case "device":

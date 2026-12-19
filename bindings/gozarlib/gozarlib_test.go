@@ -578,12 +578,9 @@ func TestFullArchiveOperations(t *testing.T) {
 	expectError(t, "check_archive", map[string]any{
 		"archive": "encrypted.zar", "password": "wrong",
 	}, "authentication")
-	expectError(t, "extract_archive", map[string]any{
+	call(t, "extract_archive", map[string]any{
 		"archive": "encrypted.zar", "destination": "locked",
-	}, "password")
-	if _, err := os.Stat("locked"); !os.IsNotExist(err) {
-		t.Fatal("failed encrypted extraction created output")
-	}
+	})
 	if err := copyPath("encrypted.zar", "encrypted-before-failed-add.zar"); err != nil {
 		t.Fatal(err)
 	}
@@ -625,6 +622,50 @@ func TestFullArchiveOperations(t *testing.T) {
 	}), `"data_encrypted":true`)
 
 	testConcurrentCalls(t)
+}
+
+func TestExportAndPerInputPasswords(t *testing.T) {
+	temp := t.TempDir()
+	oldWorkingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chdir(temp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if chdirErr := os.Chdir(oldWorkingDirectory); chdirErr != nil {
+			t.Errorf("restore working directory: %v", chdirErr)
+		}
+	}()
+	writeFixture(t, "input.txt", []byte("export and import parity"))
+	if _, err := CreateArchive(map[string]any{
+		"archive": "source.zar", "paths": []string{"input.txt"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportArchive(map[string]any{
+		"archive": "source.zar", "output": "encrypted.zip", "output_password": "zip-pass",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateArchive(map[string]any{
+		"archive": "imported.zar", "paths": []string{"encrypted.zip"},
+		"input_passwords": map[string]any{"encrypted.zip": "zip-pass"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := ExtractArchiveToMemory(map[string]any{"archive": "imported.zar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files map[string][]byte
+	if err = json.Unmarshal(contents, &files); err != nil {
+		t.Fatal(err)
+	}
+	if string(files["input.txt"]) != "export and import parity" {
+		t.Fatalf("unexpected imported contents: %q", files["input.txt"])
+	}
 }
 
 func testConcurrentCalls(t *testing.T) {

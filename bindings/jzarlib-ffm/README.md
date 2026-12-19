@@ -38,7 +38,7 @@ Null algorithm or scope selects the default. Callers must clear their arrays.
 
 `jzarlib-ffm` is the Java Foreign Function & Memory API binding to `czarlib`. It
 requires Java 25 or newer and exposes the JSON operations for create, add,
-remove, custom metadata, join, undo, encrypt/decrypt commit ranges, check, info,
+export, remove, custom metadata, join, undo, encrypt/decrypt commit ranges, check, info,
 list, grep, filesystem extract, and in-memory extract. See
 [`czarlib/README.md`](../czarlib/README.md) for all request fields, filters,
 encryption settings, and support boundaries. Create and Add requests may include

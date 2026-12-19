@@ -512,6 +512,7 @@ pub(crate) fn create_archive_from_streams(
         let kind = required(&entry, "type")?;
         let allowed: &[&str] = match kind.as_str() {
             "directory" | "named_pipe" | "unix_socket" => &["path", "type"],
+            "hard_link" => &["path", "type", "target"],
             "symlink" => &["path", "type", "target"],
             "windows_reparse_point" => &["path", "type", "tag", "data", "is_directory"],
             "character_device" | "block_device" => &["path", "type", "major", "minor"],
@@ -528,6 +529,11 @@ pub(crate) fn create_archive_from_streams(
             "symlink" => TocChange::PutSymlink {
                 path,
                 target: required(&entry, "target")?,
+            },
+            "hard_link" => TocChange::PutHardLink {
+                path,
+                target: ArchivePath::new(required(&entry, "target")?)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
             },
             "windows_reparse_point" => {
                 let tag = entry

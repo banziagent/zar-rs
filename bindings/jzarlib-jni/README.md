@@ -37,8 +37,8 @@ and encrypts the new commit; `passwords` supplies per-commit history passwords.
 Null algorithm or scope selects the default. Callers must clear their arrays.
 
 `jzarlib-jni` is the Java Native Interface binding to the `czarlib` C ABI. It
-provides the archive operations and JSON contract as the C wrapper: create,
-add, remove, custom metadata, join, undo, encrypt/decrypt commit ranges, check,
+ provides the archive operations and JSON contract as the C wrapper: create,
+ add, export, remove, custom metadata, join, undo, encrypt/decrypt commit ranges, check,
 info, list, grep, filesystem extract, and in-memory extract. See
 [`czarlib/README.md`](../czarlib/README.md) for operation request fields,
 filters, encryption options, and limitations. Create and Add requests may

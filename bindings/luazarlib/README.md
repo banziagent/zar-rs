@@ -73,7 +73,8 @@ and request and response fields are documented in the
 `update_custom_metadata`, `update_commit_details`, `join_archive`, `undo_archive`,
 `encrypt_archive_commits`, `change_encryption_for_commits`, `decrypt_archive_commits`, `check_archive`,
 `info_archive`, `cross_commit_references`, `list_archive`, `diff_archive`, `grep_archive`, `extract_archive`,
-and `extract_archive_to_memory`.
+`extract_archive_to_memory`, and `export_archive` when `czarlib` is built with
+the `archive-export` feature.
 
 `execute(operation, request)` supports the same table interface.
 `execute_json(operation, request_json)` instead accepts and returns JSON

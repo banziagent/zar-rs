@@ -72,11 +72,40 @@ archive paths; `entries` contains non-file objects:
   ],
   "entry_metadata": [
     {"path": "empty", "platform": "unix", "owner": 1000, "group": 1000,
-     "permissions": 448, "modified_unix_millis": 1700000000000,
+"permissions": 448, "modified_unix_millis": 1700000000000,
      "created_unix_millis": null, "accessed_unix_millis": null}
   ]
 }
 ```
+
+Create and add requests accept `input_passwords`, an object keyed by the exact
+input path. Values are UTF-8 strings or byte arrays and apply only to encrypted
+ZIP/7z source files, not to ZAR commit history. For example:
+
+```json
+{"archive":"backup.zar","paths":["secret.zip"],
+ "input_passwords":{"secret.zip":[255,0,128]}}
+```
+
+The `export_archive` operation is available in builds with the `archive-export`
+feature (enabled by default for `czarlib`). It accepts `archive` and `output`,
+plus optional `to`, `compression_level` (0–9), `compression_method`,
+`seven_zip_filter`, `output_password`, `password`, `passwords`, and `overwrite`.
+`output_password` protects the exported ZIP/7z; `password` and `passwords`
+unlock encrypted source ZAR commits. Export format is selected by output suffix:
+ZIP (`.zip`), 7z (`.7z`), or supported TAR suffixes.
+Password encryption is available for ZIP and 7z only. For example:
+
+```json
+{"archive":"backup.zar","output":"backup.zip","output_password":"secure-output-password",
+ "compression_method":"deflate"}
+```
+
+`compression_method` accepts `deflate`, `deflate64`, `bzip2`, `zstandard`, `xz`,
+`ppmd`, `lzma`, `lzma2`, `brotli`, `lz4`, `copy`, or `gzip`; invalid format/method
+combinations are rejected. 7z filters accept `bcj-x86`, `bcj-ppc`, `bcj-ia64`,
+`bcj-arm`, `bcj-arm64`, `bcj-arm-thumb`, `bcj-sparc`, `bcj-risc-v`, `bcj2`, and
+`delta`. A failure leaves the old destination untouched.
 
 Metadata requires `path` and `platform`; the other fields are optional.
 Owner, group and permissions are unsigned 32-bit integers; times are signed

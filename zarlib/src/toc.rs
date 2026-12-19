@@ -263,7 +263,11 @@ impl Toc {
         }
     }
 
-    pub(crate) fn hard_link_group(&self, path: &ArchivePath) -> Option<u64> {
+    /// Returns the TOC-local identifier shared by entries in a hard-link group.
+    ///
+    /// The identifier is meaningful only while comparing paths in this TOC; it
+    /// is not stable across commits, archive rewrites, or serialization.
+    pub fn hard_link_group(&self, path: &ArchivePath) -> Option<u64> {
         self.hard_link_groups.get(path).copied()
     }
 

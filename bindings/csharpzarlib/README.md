@@ -18,7 +18,7 @@ For events, operation support and partial-output caveats, see the
 [C callback contract](../czarlib/include/czarlib.h).
 
 C# (.NET 10) wrapper for ZAR. It P/Invokes the `czarlib` JSON C ABI and exposes
-archive operations for create, add, remove, custom metadata, join, undo,
+archive operations for create, add, export, remove, custom metadata, join, undo,
 encrypt/decrypt commit ranges, check, info, list, grep, extract and in-memory extract.
 Request and response fields are documented in
 [../czarlib/README.md](../czarlib/README.md).

@@ -355,8 +355,10 @@ pub fn create_archive_from_readers_with_metadata(
 
 /// Creates a single-commit archive with non-file entries and entry metadata.
 ///
-/// `entries` may contain only directory, symbolic link, named pipe, and device
-/// additions. Paths must be unique across all inputs and entries.
+/// `entries` may contain directory, symbolic link, hard-link, reparse point,
+/// named pipe, Unix socket, and device additions. Hard links must target a
+/// regular file provided by `inputs` or a prior hard-link entry. Paths must be
+/// unique across all inputs and entries.
 pub fn create_archive_from_readers_with_entries(
     archive: &mut (impl Write + Seek),
     inputs: &mut [StreamInput<'_>],
@@ -392,6 +394,7 @@ pub fn create_archive_from_readers_with_entries(
         let path = match entry {
             TocChange::PutDirectory { path }
             | TocChange::PutSymlink { path, .. }
+            | TocChange::PutHardLink { path, .. }
             | TocChange::PutWindowsReparsePoint { path, .. }
             | TocChange::PutNamedPipe { path }
             | TocChange::PutUnixSocket { path }
@@ -400,6 +403,11 @@ pub fn create_archive_from_readers_with_entries(
         };
         if !seen.insert(path.clone()) {
             return Err(format!("duplicate archive path: {path}").into());
+        }
+        if let TocChange::PutHardLink { target, .. } = entry
+            && !seen.contains(target)
+        {
+            return Err(format!("hard-link target is not an earlier input: {target}").into());
         }
         placeholder.push(entry.clone());
     }

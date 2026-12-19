@@ -371,6 +371,17 @@ fn password_set(
     Ok(result)
 }
 
+fn input_archive_passwords(
+    passwords: Option<HashMap<String, Vec<u8>>>,
+) -> operations::InputArchivePasswords {
+    let mut result = operations::InputArchivePasswords::default();
+    for (path, password) in passwords.unwrap_or_default() {
+        let password = Zeroizing::new(password);
+        result.insert(PathBuf::from(path), password.as_slice());
+    }
+    result
+}
+
 fn commit_id(id: &[u8; 4]) -> String {
     format!("{:08x}", u32::from_le_bytes(*id))
 }
@@ -400,6 +411,7 @@ fn commit_id(id: &[u8; 4]) -> String {
     encryption_scope = "header-and-data",
     commit_name = None,
     commit_description = None,
+    input_passwords = None,
     on_progress = None,
     is_cancelled = None
 ))]
@@ -428,6 +440,7 @@ fn create_archive<'py>(
     encryption_scope: &str,
     commit_name: Option<String>,
     commit_description: Option<String>,
+    input_passwords: Option<HashMap<String, Vec<u8>>>,
     on_progress: Option<Py<PyAny>>,
     is_cancelled: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -441,11 +454,12 @@ fn create_archive<'py>(
     )?;
     let aead = content_aead(aead)?;
     let encryption_scope = parse_encryption_scope(encryption_scope)?;
+    let input_passwords = input_archive_passwords(input_passwords);
     let control = PythonProgress::new(py, on_progress, is_cancelled, None)?;
     let report = finish_control(
         &control,
         py.detach(|| {
-            operations::create_archive_with_commit_details(
+            operations::create_archive_with_commit_details_and_input_passwords(
                 &archive,
                 &paths,
                 strict,
@@ -471,6 +485,7 @@ fn create_archive<'py>(
                     name: commit_name.as_deref(),
                     description: commit_description.as_deref(),
                 },
+                &input_passwords,
             )
             .map_err(|error| error.to_string())
         }),
@@ -511,6 +526,7 @@ fn create_archive<'py>(
     aead = "aes-256-gcm",
     encryption_scope = "header-and-data",
     passwords = None,
+    input_passwords = None,
     commit_name = None,
     commit_description = None,
     base = None,
@@ -541,6 +557,7 @@ fn add_archive<'py>(
     aead: &str,
     encryption_scope: &str,
     passwords: Option<HashMap<String, Vec<u8>>>,
+    input_passwords: Option<HashMap<String, Vec<u8>>>,
     commit_name: Option<String>,
     commit_description: Option<String>,
     base: Option<PathBuf>,
@@ -567,6 +584,7 @@ fn add_archive<'py>(
     let aead = content_aead(aead)?;
     let scope = parse_encryption_scope(encryption_scope)?;
     let passwords = password_set(password.clone(), passwords)?;
+    let input_passwords = input_archive_passwords(input_passwords);
     let encryption = password.as_deref().map(|password| (password, aead, scope));
     let control = PythonProgress::new(py, on_progress, is_cancelled, None)?;
     let warnings = WarningCollector::new(control.as_ref().map(|value| value as &dyn Progress));
@@ -588,7 +606,7 @@ fn add_archive<'py>(
                 description: commit_description.as_deref(),
             };
             if let Some(base) = &base {
-                operations::add_overlay_with_commit_details(
+                operations::add_overlay_with_commit_details_and_input_passwords(
                     base,
                     &archive,
                     &paths,
@@ -600,9 +618,10 @@ fn add_archive<'py>(
                     encryption,
                     &passwords,
                     details,
+                    &input_passwords,
                 )
             } else {
-                operations::add_archive_with_commit_details(
+                operations::add_archive_with_commit_details_and_input_passwords(
                     &archive,
                     &paths,
                     options,
@@ -612,6 +631,7 @@ fn add_archive<'py>(
                     encryption,
                     &passwords,
                     details,
+                    &input_passwords,
                 )
             }
             .map_err(|error| error.to_string())
@@ -620,6 +640,96 @@ fn add_archive<'py>(
     let result = PyDict::new(py);
     result.set_item("warnings", warnings.take())?;
     Ok(result)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    archive, output, *, to = None, compression_level = 6, compression_method = None,
+    seven_zip_filter = None, output_password = None, passwords = None, overwrite = false,
+    on_progress = None, is_cancelled = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn export_archive(
+    py: Python<'_>,
+    archive: PathBuf,
+    output: PathBuf,
+    to: Option<String>,
+    compression_level: u8,
+    compression_method: Option<&str>,
+    seven_zip_filter: Option<&str>,
+    output_password: Option<String>,
+    passwords: Option<HashMap<String, Vec<u8>>>,
+    overwrite: bool,
+    on_progress: Option<Py<PyAny>>,
+    is_cancelled: Option<Py<PyAny>>,
+) -> PyResult<()> {
+    if compression_level > 9 {
+        return Err(value_error("compression_level must be between 0 and 9"));
+    }
+    let compression_method = compression_method
+        .map(parse_export_compression_method)
+        .transpose()?;
+    let seven_zip_filter = seven_zip_filter.map(parse_seven_zip_filter).transpose()?;
+    let archive = archive_string(archive)?;
+    let passwords = password_set(None, passwords)?;
+    let output_password = output_password.map(Zeroizing::new);
+    let control = PythonProgress::new(py, on_progress, is_cancelled, None)?;
+    finish_control(
+        &control,
+        py.detach(|| {
+            operations::export_archive_with_progress(
+                &archive,
+                &output,
+                operations::ExportOptions {
+                    to: to.as_deref(),
+                    compression_level,
+                    compression_method,
+                    seven_zip_filter,
+                    password: output_password.as_deref().map(String::as_str),
+                    overwrite,
+                },
+                &passwords,
+                control.as_ref().map(|value| value as &dyn Progress),
+            )
+            .map_err(|error| error.to_string())
+        }),
+    )
+}
+
+fn parse_export_compression_method(value: &str) -> PyResult<operations::ExportCompressionMethod> {
+    use operations::ExportCompressionMethod as Method;
+    match value {
+        "deflate" => Ok(Method::Deflate),
+        "deflate64" => Ok(Method::Deflate64),
+        "bzip2" => Ok(Method::Bzip2),
+        "zstandard" => Ok(Method::Zstandard),
+        "xz" => Ok(Method::Xz),
+        "ppmd" => Ok(Method::Ppmd),
+        "lzma" => Ok(Method::Lzma),
+        "lzma2" => Ok(Method::Lzma2),
+        "brotli" => Ok(Method::Brotli),
+        "lz4" => Ok(Method::Lz4),
+        "copy" => Ok(Method::Copy),
+        "gzip" => Ok(Method::Gzip),
+        _ => Err(value_error("unsupported export compression_method")),
+    }
+}
+
+fn parse_seven_zip_filter(value: &str) -> PyResult<operations::SevenZipFilter> {
+    use operations::SevenZipFilter as Filter;
+    match value {
+        "bcj-x86" => Ok(Filter::BcjX86),
+        "bcj-ppc" => Ok(Filter::BcjPpc),
+        "bcj-ia64" => Ok(Filter::BcjIa64),
+        "bcj-arm" => Ok(Filter::BcjArm),
+        "bcj-arm64" => Ok(Filter::BcjArm64),
+        "bcj-arm-thumb" => Ok(Filter::BcjArmThumb),
+        "bcj-sparc" => Ok(Filter::BcjSparc),
+        "bcj-risc-v" => Ok(Filter::BcjRiscV),
+        "bcj2" => Ok(Filter::Bcj2),
+        "delta" => Ok(Filter::Delta),
+        _ => Err(value_error("unsupported 7z filter")),
+    }
 }
 
 #[pyfunction]
@@ -2406,11 +2516,16 @@ fn extract_archive<'py>(
                 file.set_item("target", target)?;
             }
             ExtractedKind::WindowsReparsePoint {
-                tag, is_directory, ..
+                tag,
+                data,
+                is_directory,
+                allow_external_targets,
             } => {
                 file.set_item("type", "windows_reparse_point")?;
                 file.set_item("tag", tag)?;
+                file.set_item("data", data)?;
                 file.set_item("is_directory", is_directory)?;
+                file.set_item("allow_external_targets", allow_external_targets)?;
             }
             ExtractedKind::NamedPipe => file.set_item("type", "named_pipe")?,
             ExtractedKind::UnixSocket => file.set_item("type", "unix_socket")?,
@@ -2800,6 +2915,9 @@ fn toc_dicts<'py>(
                 record.set_item("details", py.None())?;
             }
         }
+        if let Some(group) = toc.hard_link_group(path) {
+            record.set_item("hard_link_group", group)?;
+        }
         output.append(record)?;
     }
     Ok(output)
@@ -2821,6 +2939,7 @@ fn _pyzarlib(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(stream::extract_file_to_stream, module)?)?;
     module.add_function(wrap_pyfunction!(stream::inspect_archive_stream, module)?)?;
     module.add_function(wrap_pyfunction!(add_archive, module)?)?;
+    module.add_function(wrap_pyfunction!(export_archive, module)?)?;
     module.add_function(wrap_pyfunction!(remove_archive, module)?)?;
     module.add_function(wrap_pyfunction!(rename_archive_entries, module)?)?;
     module.add_function(wrap_pyfunction!(create_overlay_archive, module)?)?;

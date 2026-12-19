@@ -104,6 +104,51 @@ public struct EncodingOptions: Sendable, Hashable {
     }
 }
 
+/// Options for ``ZARArchive/export(to:options:)``.
+public struct ExportOptions: Sendable, Hashable {
+    public var to: CommitID?
+    public var compressionLevel: UInt8
+    public var compressionMethod: ExportCompressionMethod?
+    public var sevenZipFilter: SevenZipFilter?
+    public var outputPassword: String?
+    public var passwords: PasswordSet
+    public var overwrite: Bool
+
+    public init(
+        to: CommitID? = nil, compressionLevel: UInt8 = 6,
+        compressionMethod: ExportCompressionMethod? = nil,
+        sevenZipFilter: SevenZipFilter? = nil, outputPassword: String? = nil,
+        passwords: PasswordSet = .none, overwrite: Bool = false
+    ) {
+        self.to = to
+        self.compressionLevel = compressionLevel
+        self.compressionMethod = compressionMethod
+        self.sevenZipFilter = sevenZipFilter
+        self.outputPassword = outputPassword
+        self.passwords = passwords
+        self.overwrite = overwrite
+    }
+}
+
+/// Compression methods supported by the external archive exporter.
+public enum ExportCompressionMethod: String, Sendable, Hashable, CaseIterable {
+    case deflate, deflate64, bzip2, zstandard, xz, ppmd, lzma, lzma2, brotli, lz4, copy, gzip
+}
+
+/// Optional 7z precompression filter.
+public enum SevenZipFilter: String, Sendable, Hashable, CaseIterable {
+    case bcjX86 = "bcj-x86"
+    case bcjPpc = "bcj-ppc"
+    case bcjIa64 = "bcj-ia64"
+    case bcjArm = "bcj-arm"
+    case bcjArm64 = "bcj-arm64"
+    case bcjArmThumb = "bcj-arm-thumb"
+    case bcjSparc = "bcj-sparc"
+    case bcjRiscV = "bcj-risc-v"
+    case bcj2
+    case delta
+}
+
 /// fnmatch-style include and exclude patterns for files and folders.
 public struct PathFilters: Sendable, Hashable {
     public var includeFiles: [String]
@@ -226,6 +271,8 @@ public struct CreateOptions: Sendable, Hashable {
     public var savedMetadata: SavedMetadata
     /// Store named pipes, Unix sockets, and device nodes.
     public var includeSpecialFiles: Bool
+    /// Passwords for encrypted ZIP and 7z files listed in the input paths, keyed by input path.
+    public var inputPasswords: [String: [UInt8]]
     /// Replace an existing archive file.
     public var overwrite: Bool
     /// Fail on unreadable inputs instead of skipping them with a warning.
@@ -236,7 +283,7 @@ public struct CreateOptions: Sendable, Hashable {
         commitName: String? = nil, commitDescription: String? = nil,
         encoding: EncodingOptions = .init(), encryption: Encryption? = nil,
         filters: PathFilters = .none, savedMetadata: SavedMetadata = [],
-        includeSpecialFiles: Bool = false, overwrite: Bool = false,
+        includeSpecialFiles: Bool = false, inputPasswords: [String: [UInt8]] = [:], overwrite: Bool = false,
         strict: Bool = false, verbose: Bool = false
     ) {
         self.commitName = commitName
@@ -246,6 +293,7 @@ public struct CreateOptions: Sendable, Hashable {
         self.filters = filters
         self.savedMetadata = savedMetadata
         self.includeSpecialFiles = includeSpecialFiles
+        self.inputPasswords = inputPasswords
         self.overwrite = overwrite
         self.strict = strict
         self.verbose = verbose
@@ -264,13 +312,15 @@ public struct AddOptions: Sendable, Hashable {
     public var filters: PathFilters
     public var savedMetadata: SavedMetadata
     public var includeSpecialFiles: Bool
+    /// Passwords for encrypted ZIP and 7z files listed in the input paths, keyed by input path.
+    public var inputPasswords: [String: [UInt8]]
     public var strict: Bool
     public var verbose: Bool
 
     public init(
         commitName: String? = nil, commitDescription: String? = nil,
         encoding: EncodingOptions = .init(), encryption: Encryption? = nil,
-        passwords: PasswordSet = .none, filters: PathFilters = .none,
+        passwords: PasswordSet = .none, inputPasswords: [String: [UInt8]] = [:], filters: PathFilters = .none,
         savedMetadata: SavedMetadata = [], includeSpecialFiles: Bool = false,
         strict: Bool = false, verbose: Bool = false
     ) {
@@ -279,6 +329,7 @@ public struct AddOptions: Sendable, Hashable {
         self.encoding = encoding
         self.encryption = encryption
         self.passwords = passwords
+        self.inputPasswords = inputPasswords
         self.filters = filters
         self.savedMetadata = savedMetadata
         self.includeSpecialFiles = includeSpecialFiles
@@ -297,6 +348,12 @@ public struct ExtractOptions: Sendable, Hashable {
     public var restoreMetadata: Bool
     public var restoreSymlinks: Bool
     public var restoreDevices: Bool
+    /// Permit absolute or extraction-root-escaping link targets.
+    public var allowExternalLinkTargets: Bool
+    /// Skip validation of unselected, unreferenced archive frames.
+    public var skipUnselectedFrameValidation: Bool
+    /// Validate frame checksums again when payloads are read.
+    public var validateOnRead: Bool
     /// Remove the top-level directory shared by all extracted paths.
     public var stripTopLevel: Bool
     /// Plan the extraction without writing files.
@@ -307,6 +364,8 @@ public struct ExtractOptions: Sendable, Hashable {
         filters: PathFilters = .none, collision: CollisionPolicy = .rename,
         existing: ExistingFilePolicy = .error, restoreMetadata: Bool = false,
         restoreSymlinks: Bool = false, restoreDevices: Bool = false,
+        allowExternalLinkTargets: Bool = false, skipUnselectedFrameValidation: Bool = false,
+        validateOnRead: Bool = true,
         stripTopLevel: Bool = false, dryRun: Bool = false
     ) {
         self.selection = selection
@@ -317,6 +376,9 @@ public struct ExtractOptions: Sendable, Hashable {
         self.restoreMetadata = restoreMetadata
         self.restoreSymlinks = restoreSymlinks
         self.restoreDevices = restoreDevices
+        self.allowExternalLinkTargets = allowExternalLinkTargets
+        self.skipUnselectedFrameValidation = skipUnselectedFrameValidation
+        self.validateOnRead = validateOnRead
         self.stripTopLevel = stripTopLevel
         self.dryRun = dryRun
     }

@@ -256,6 +256,20 @@ fn passwords(request: &Value) -> Result<operations::PasswordSet, String> {
     Ok(result)
 }
 
+fn input_archive_passwords(request: &Value) -> Result<operations::InputArchivePasswords, String> {
+    let mut result = operations::InputArchivePasswords::default();
+    if let Some(entries) = request.get("input_passwords") {
+        let entries = entries
+            .as_object()
+            .ok_or("'input_passwords' must be an object keyed by input path")?;
+        for (input_path, value) in entries {
+            let value = password_value(value, "input_passwords value")?;
+            result.insert(PathBuf::from(input_path), value.as_slice());
+        }
+    }
+    Ok(result)
+}
+
 fn content_aead(request: &Value) -> Result<ContentAead, String> {
     parse_content_aead(
         request
@@ -301,7 +315,8 @@ fn create(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, Str
     let filters = filters(request)?;
     let aead = content_aead(request)?;
     let scope = encryption_scope(request)?;
-    let report = operations::create_archive_with_commit_details(
+    let input_passwords = input_archive_passwords(request)?;
+    let report = operations::create_archive_with_commit_details_and_input_passwords(
         archive,
         &input_paths,
         bool_option(request, "strict", false)?,
@@ -327,6 +342,7 @@ fn create(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, Str
             name: optional_string(request, "commit_name")?,
             description: optional_string(request, "commit_description")?,
         },
+        &input_passwords,
     )
     .map_err(|error| error.to_string())?;
     Ok(json!({
@@ -352,6 +368,7 @@ fn add(request: &Value, overlay: bool, progress: Option<&dyn Progress>) -> Resul
     let aead = content_aead(request)?;
     let scope = encryption_scope(request)?;
     let passwords = passwords(request)?;
+    let input_passwords = input_archive_passwords(request)?;
     let input_options = AddInputOptions {
         save_metadata: bool_option(request, "save_metadata", false)?,
         save_modification_time: bool_option(request, "save_modification_time", false)?,
@@ -375,7 +392,7 @@ fn add(request: &Value, overlay: bool, progress: Option<&dyn Progress>) -> Resul
             .map(ArchivePath::new)
             .transpose()
             .map_err(|error| error.to_string())?;
-        operations::add_overlay_with_commit_details(
+        operations::add_overlay_with_commit_details_and_input_passwords(
             base,
             archive,
             &input_paths,
@@ -387,9 +404,10 @@ fn add(request: &Value, overlay: bool, progress: Option<&dyn Progress>) -> Resul
             encryption,
             &passwords,
             details,
+            &input_passwords,
         )
     } else {
-        operations::add_archive_with_commit_details(
+        operations::add_archive_with_commit_details_and_input_passwords(
             archive,
             &input_paths,
             options,
@@ -399,10 +417,90 @@ fn add(request: &Value, overlay: bool, progress: Option<&dyn Progress>) -> Resul
             encryption,
             &passwords,
             details,
+            &input_passwords,
         )
     }
     .map_err(|error| error.to_string())?;
     Ok(json!({ "warnings": warnings.take() }))
+}
+
+#[cfg(feature = "archive-export")]
+fn export_archive(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, String> {
+    let archive = required_string(request, "archive")?;
+    let output = PathBuf::from(required_string(request, "output")?);
+    let to = optional_string(request, "to")?;
+    let compression_level = integer_option(request, "compression_level", 6_u8)?;
+    if compression_level > 9 {
+        return Err("'compression_level' must be between 0 and 9".to_owned());
+    }
+    let compression_method = optional_string(request, "compression_method")?
+        .map(parse_export_compression_method)
+        .transpose()?;
+    let seven_zip_filter = optional_string(request, "seven_zip_filter")?
+        .map(parse_seven_zip_filter)
+        .transpose()?;
+    let password = match request.get("output_password") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(Zeroizing::new(value.clone())),
+        _ => return Err("'output_password' must be a string or null".to_owned()),
+    };
+    let passwords = passwords(request)?;
+    operations::export_archive_with_progress(
+        archive,
+        &output,
+        operations::ExportOptions {
+            to,
+            compression_level,
+            compression_method,
+            seven_zip_filter,
+            password: password.as_deref().map(String::as_str),
+            overwrite: bool_option(request, "overwrite", false)?,
+        },
+        &passwords,
+        progress,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(Value::Null)
+}
+
+#[cfg(feature = "archive-export")]
+fn parse_export_compression_method(
+    value: &str,
+) -> Result<operations::ExportCompressionMethod, String> {
+    use operations::ExportCompressionMethod as Method;
+    match value {
+        "deflate" => Ok(Method::Deflate),
+        "deflate64" => Ok(Method::Deflate64),
+        "bzip2" => Ok(Method::Bzip2),
+        "zstandard" => Ok(Method::Zstandard),
+        "xz" => Ok(Method::Xz),
+        "ppmd" => Ok(Method::Ppmd),
+        "lzma" => Ok(Method::Lzma),
+        "lzma2" => Ok(Method::Lzma2),
+        "brotli" => Ok(Method::Brotli),
+        "lz4" => Ok(Method::Lz4),
+        "copy" => Ok(Method::Copy),
+        "gzip" => Ok(Method::Gzip),
+        _ => Err("'compression_method' is not a supported export method".to_owned()),
+    }
+}
+
+#[cfg(feature = "archive-export")]
+fn parse_seven_zip_filter(value: &str) -> Result<operations::SevenZipFilter, String> {
+    use operations::SevenZipFilter as Filter;
+    match value {
+        "bcj-x86" => Ok(Filter::BcjX86),
+        "bcj-ppc" => Ok(Filter::BcjPpc),
+        "bcj-ia64" => Ok(Filter::BcjIa64),
+        "bcj-arm" => Ok(Filter::BcjArm),
+        "bcj-arm64" => Ok(Filter::BcjArm64),
+        "bcj-arm-thumb" => Ok(Filter::BcjArmThumb),
+        "bcj-sparc" => Ok(Filter::BcjSparc),
+        "bcj-risc-v" => Ok(Filter::BcjRiscV),
+        "bcj2" => Ok(Filter::Bcj2),
+        "delta" => Ok(Filter::Delta),
+        _ => Err("'seven_zip_filter' is not a supported 7z filter".to_owned()),
+    }
 }
 
 fn update_commit_details(request: &Value) -> Result<Value, String> {
@@ -1480,6 +1578,9 @@ fn toc_json(
                     );
                 }
             }
+            if let Some(group) = toc.hard_link_group(path) {
+                item["hard_link_group"] = json!(group);
+            }
             item
         })
         .collect::<Vec<_>>();
@@ -1642,11 +1743,19 @@ fn extract(request: &Value, progress: Option<&dyn Progress>) -> Result<Value, St
                     item.insert("target".to_owned(), json!(target));
                 }
                 operations::ExtractedKind::WindowsReparsePoint {
-                    tag, is_directory, ..
+                    tag,
+                    data,
+                    is_directory,
+                    allow_external_targets,
                 } => {
                     item.insert("type".to_owned(), json!("windows_reparse_point"));
                     item.insert("tag".to_owned(), json!(tag));
+                    item.insert("data".to_owned(), json!(data));
                     item.insert("is_directory".to_owned(), json!(is_directory));
+                    item.insert(
+                        "allow_external_targets".to_owned(),
+                        json!(allow_external_targets),
+                    );
                 }
                 operations::ExtractedKind::NamedPipe => {
                     item.insert("type".to_owned(), json!("named_pipe"));
@@ -1725,6 +1834,7 @@ fn execute(
                 | "check_archive"
                 | "grep_archive"
                 | "extract_archive"
+                | "export_archive"
                 | "join_archive_bytes"
                 | "extract_archive_bytes"
                 | "list_archive_bytes"
@@ -1775,6 +1885,10 @@ fn execute(
         "diff_archive" => diff(request),
         "grep_archive" => grep(request, progress),
         "extract_archive" => extract(request, progress),
+        #[cfg(feature = "archive-export")]
+        "export_archive" => export_archive(request, progress),
+        #[cfg(not(feature = "archive-export"))]
+        "export_archive" => Err("export_archive requires the archive-export feature".to_owned()),
         "extract_archive_to_memory" => extract_to_memory(request),
         "extract_archive_bytes" => bounded_archive_bytes_operation(request, "extract", progress),
         "list_archive_bytes" => bounded_archive_bytes_operation(request, "list", progress),
@@ -4357,6 +4471,44 @@ mod tests {
         .unwrap();
         let contents: serde_json::Value = serde_json::from_str(&contents).unwrap();
         assert_eq!(contents["inside/file.txt"], serde_json::json!(b"from JSON"));
+    }
+
+    #[test]
+    fn export_json_and_encrypted_zip_import_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.txt");
+        let archive = directory.path().join("source.zar");
+        let exported = directory.path().join("exported.zip");
+        let imported = directory.path().join("imported.zar");
+        std::fs::write(&input, b"export and import parity").unwrap();
+
+        execute_json(
+            "create_archive",
+            &json!({"archive": archive, "paths": [input]}).to_string(),
+        )
+        .unwrap();
+        execute_json(
+            "export_archive",
+            &json!({"archive": archive, "output": exported, "output_password": "zip-pass"})
+                .to_string(),
+        )
+        .unwrap();
+
+        let import_request = json!({
+            "archive": imported,
+            "paths": [exported],
+            "input_passwords": {(exported.to_string_lossy().to_string()): "zip-pass"},
+        });
+        execute_json("create_archive", &import_request.to_string()).unwrap();
+        let result: Value = serde_json::from_str(
+            &execute_json(
+                "extract_archive_to_memory",
+                &json!({"archive": imported}).to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["input.txt"], json!(b"export and import parity"));
     }
 
     #[test]

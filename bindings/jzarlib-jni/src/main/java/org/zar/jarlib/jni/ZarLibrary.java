@@ -625,6 +625,10 @@ public final class ZarLibrary {
         return executeJson("add_archive", requestJson);
     }
 
+    public static String exportArchive(String requestJson) throws ZarException {
+        return executeJson("export_archive", requestJson);
+    }
+
     public static String addOverlay(String requestJson) throws ZarException {
         return executeJson("add_overlay", requestJson);
     }

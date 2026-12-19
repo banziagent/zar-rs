@@ -23,6 +23,8 @@ filters, and archive semantics are shared with `czarlib`. Create and Add
 requests may include `.zip`, `.7z`, `.tar`, `.tar.gz`, or `.tgz` source paths;
 their contents are imported into the resulting ZAR using the source archive's
 internal paths.
+The dispatcher also supports `export_archive` when `czarlib` is built with
+`--features archive-export`; see the C JSON schema for its request fields.
 
 Overlay workflows are available through `execute_json`, including `add_overlay`,
 `remove_overlay_entries`, `list_archive_with_overlay`, overlay metadata and

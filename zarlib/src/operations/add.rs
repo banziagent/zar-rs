@@ -591,6 +591,38 @@ pub fn add_overlay_with_commit_details(
     )
 }
 
+/// Adds entries to an overlay while supplying passwords for encrypted ZIP and 7z inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn add_overlay_with_commit_details_and_input_passwords(
+    base: &str,
+    overlay: &str,
+    paths: &[PathBuf],
+    folder: Option<&ArchivePath>,
+    options: EncodingOptions,
+    progress: Option<&dyn Progress>,
+    input_options: AddInputOptions,
+    filters: &FilterSet,
+    encryption: Option<(&[u8], ContentAead, EncryptionScope)>,
+    passwords: &PasswordSet,
+    details: super::CommitDetails<'_>,
+    input_passwords: &InputArchivePasswords,
+) -> Result<(), Box<dyn std::error::Error>> {
+    add_with_base_and_input_passwords(
+        overlay,
+        paths,
+        options,
+        progress,
+        input_options,
+        filters,
+        encryption,
+        passwords,
+        Some(base),
+        folder,
+        details,
+        input_passwords,
+    )
+}
+
 /// Adds entries to an overlay, validating the resulting state against its base archive.
 #[allow(clippy::too_many_arguments)]
 pub fn add_overlay_with_encoding_progress_and_filters_and_encryption(

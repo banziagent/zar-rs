@@ -17,7 +17,7 @@ extern "C" {
  *   update_custom_metadata, update_commit_details, join_archive, undo_archive, remove_archive_commits,
  *   encrypt_archive_commits, change_encryption_for_commits, decrypt_archive_commits, check_archive,
  *   info_archive, cross_commit_references, list_archive, diff_archive, grep_archive, extract_archive,
- *   extract_archive_to_memory
+ *   extract_archive_to_memory, export_archive (when built with archive-export)
  *
  * Returns 0 on success and stores an allocated JSON response in response_json.
  * Returns 1 for an operation/request error and stores the message in
@@ -86,6 +86,7 @@ typedef struct {
  * remove_archive_bytes, rename_archive_bytes, update_custom_metadata_bytes,
  * remove_archive_commits_bytes, update_commit_details_bytes,
  * change_archive_encryption_bytes, and append_archive_bytes.
+ *   export_archive is callback-enabled in archive-export builds.
  * For these bounded byte operations, ADVANCE counts actual archive bytes read,
  * including repeated reads; overwrite callbacks are rejected. Other operations
  * return an error rather than silently ignoring callbacks. Cancellation is cooperative;

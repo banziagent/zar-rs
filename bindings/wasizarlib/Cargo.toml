@@ -12,6 +12,7 @@ default = ["recovery"]
 streaming = []
 recovery = ["streaming"]
 controls = ["streaming"]
+archive-export = ["czarlib/archive-export", "zarlib/archive-export"]
 
 [dependencies]
 czarlib = { path = "../czarlib", default-features = false }

@@ -10,8 +10,9 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-default = ["mimalloc"]
+default = ["mimalloc", "archive-export"]
 mimalloc = ["dep:mimalloc"]
+archive-export = ["zarlib/archive-export"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]

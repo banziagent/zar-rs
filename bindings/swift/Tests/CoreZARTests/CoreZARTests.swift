@@ -368,4 +368,18 @@ final class CoreZARTests: XCTestCase {
         XCTAssertEqual(result.entries[0].path, "unix.sock")
         XCTAssertEqual(result.entries[0].kind, .unixSocket)
     }
+
+    func testArchiveEntryDecodesReparsePointAndHardLinkGroup() throws {
+        let response = JSONValue.object([
+            ("path", .string("alias")),
+            ("type", .string("windows_reparse_point")),
+            ("tag", .int(2684354563)),
+            ("data", .bytes([1, 2, 255])),
+            ("is_directory", .bool(false)),
+            ("hard_link_group", .uint(7)),
+        ])
+        let entry = try ArchiveEntry(json: JSONReader(response))
+        XCTAssertEqual(entry.hardLinkGroup, 7)
+        XCTAssertEqual(entry.kind, .windowsReparsePoint(tag: 2684354563, data: [1, 2, 255], isDirectory: false))
+    }
 }
