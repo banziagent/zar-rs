@@ -317,6 +317,7 @@
       <div class="nav-links">
         <a href="#features">Features</a>
         <a href="#tools">Tools</a>
+        <a href="#bindings">Bindings</a>
         <a href="#quick-start">Quick start</a>
         <a href="#resources">Resources</a>
       </div>
@@ -404,11 +405,6 @@
             interface.</p>
         </article>
         <article class="card">
-          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/pyzarlib">pyzarlib — Python API</a></h3>
-          <p>Use the Rust archive engine from Python; the package also includes the <code>zarc-py</code> command-line
-            interface.</p>
-        </article>
-        <article class="card">
           <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/zarmount">zarmount — virtual filesystem</a></h3>
           <p>Mount ZAR archives read-only with FUSE on Linux or ProjFS on Windows. Select the latest or an earlier
             commit.</p>
@@ -422,8 +418,79 @@
           <p>Provide local MCP tools to inspect and manage archives with read-only and tool-allowlist modes.</p>
         </article>
         <article class="card">
-          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/apps/zarserver">zarserver and zarclient — remote access</a></h3>
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/apps/zarserver">zarserver and zarclient — remote
+              access</a></h3>
           <p>Access ZAR archives remotely through authenticated TLS connections.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="bindings" aria-labelledby="bindings-title">
+      <h2 id="bindings-title">Language bindings and runtimes</h2>
+      <p class="section-intro">Use ZAR from Python, native and managed languages, Android, or WebAssembly. See the
+        <a href="https://github.com/brmmm3/zar-rs/blob/master/doc/bindings.md">bindings overview</a> for shared runtime
+        notes; each package guide includes setup details and examples.
+      </p>
+      <div class="grid">
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/pyzarlib">pyzarlib — Python</a></h3>
+          <p>PyO3 extension package with archive operations and a Python command-line interface. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/pyzarlib/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/czarlib">czarlib — C</a></h3>
+          <p>C ABI for archive operations, with JSON and streaming interfaces. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/czarlib/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/cxxzarlib">cxxzarlib — C++</a></h3>
+          <p>C++ interface built on a CXX bridge. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/cxxzarlib/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/gozarlib">gozarlib — Go</a></h3>
+          <p>Go wrapper using cgo and the C library. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/gozarlib/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/luazarlib">luazarlib — Lua</a></h3>
+          <p>Lua 5.4 module for archive operations. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/luazarlib/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3>Java — jzarlib-ffm and jzarlib-jni</h3>
+          <p>Choose the Foreign Function &amp; Memory API or JNI implementation. Read the <a
+              href="https://github.com/brmmm3/zar-rs/tree/master/bindings/jzarlib-ffm">FFM guide</a> and <a
+              href="https://github.com/brmmm3/zar-rs/tree/master/bindings/jzarlib-jni">JNI guide</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/android">zarlib-android — Kotlin /
+              Android</a></h3>
+          <p>Android AAR with JNI libraries for arm64 and x86_64. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/android/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/csharpzarlib">csharpzarlib — C#</a></h3>
+          <p>.NET API over the C library using P/Invoke. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/csharpzarlib/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/swift">CoreZAR — Swift</a></h3>
+          <p>Swift package over the C ABI. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/swift/API.md">API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/wasizarlib">wasizarlib — WebAssembly /
+              WASI</a></h3>
+          <p>WASI Preview 2 component with a WIT interface. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/wasizarlib/API.md">WASI API reference</a>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="https://github.com/brmmm3/zar-rs/tree/master/bindings/wasizarlib/nodejs">wasizarlib — Node.js</a>
+          </h3>
+          <p>Run the WASI component with Jco and the Preview 2 shim. See the <a
+              href="https://github.com/brmmm3/zar-rs/blob/master/bindings/wasizarlib/nodejs/API.md">Node.js API
+              reference</a>.</p>
         </article>
       </div>
     </section>
@@ -466,7 +533,8 @@ zarc extract backup.zar --output ./restored/</code></pre>
       <h2 id="resources-title">Documentation and project links</h2>
       <div class="resources">
         <div class="resource">
-          <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/doc/installing.md">Installation guide</a></strong>
+          <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/doc/installing.md">Installation
+              guide</a></strong>
           <p>Installers, packages, Cargo installation, and release compatibility.</p>
         </div>
         <div class="resource">
@@ -496,20 +564,23 @@ zarc extract backup.zar --output ./restored/</code></pre>
           <p>Linux FUSE and Windows ProjFS setup, read-only mounts, history, and limitations.</p>
         </div>
         <div class="resource">
-          <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/zarlib-gui/README.md">Desktop manager guide</a></strong>
+          <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/zarlib-gui/README.md">Desktop manager
+              guide</a></strong>
           <p>Using the zarg archive manager.</p>
         </div>
         <div class="resource">
-          <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/bindings/pyzarlib/README.md">Python API guide</a></strong>
+          <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/bindings/pyzarlib/README.md">Python API
+              guide</a></strong>
           <p>Install and use the PyO3-based Python package and its command-line interface.</p>
         </div>
         <div class="resource">
           <strong><a href="https://github.com/brmmm3/zar-rs/blob/master/doc/bindings.md">Language
               bindings</a></strong>
-          <p>Python, C, C++, Go, Java, C#, Lua, Swift, and WebAssembly / Node.js packages.</p>
+          <p>Python, C, C++, Go, Lua, Java (FFM and JNI), Kotlin / Android, C#, Swift, WASI, and Node.js packages.</p>
         </div>
         <div class="resource">
-          <strong><a href="https://github.com/brmmm3/zar-rs/tree/master/apps/zarserver">Remote archive access</a></strong>
+          <strong><a href="https://github.com/brmmm3/zar-rs/tree/master/apps/zarserver">Remote archive
+              access</a></strong>
           <p>Server and client documentation for authenticated access to remote archives.</p>
         </div>
         <div class="resource">
