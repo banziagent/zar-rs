@@ -69,10 +69,11 @@ python scripts/benchmark_extract_create.py
 The script uses `testdata/linux-6.18.67-built.zar` by default and writes
 `doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. It measures
 creation of ZIP, 7z, RAR, TAR, TAR.GZ, TAR.XZ, and ZAR with their native
-command-line tools. It also benchmarks `zarc create` directly for each supported
-external output format: ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ. TGZ and TXZ
-aliases are not benchmarked separately. Its compression levels match the
-native-tool cases where comparable: ZIP 6, 7z 5,
+command-line tools. It also benchmarks `zarc export` from the source ZAR for each
+supported foreign output format: ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ. Export
+uses `--existing overwrite` for repeated iterations and `--collision rename` on
+Windows. TGZ and TXZ aliases are not benchmarked separately. Its compression
+levels match the native-tool cases where comparable: ZIP 6, 7z 5,
 RAR `-m3` (`zarc` level 6), and gzip/xz TAR variants 6; TAR is uncompressed.
 Extraction tests use native command-line tools plus `zarc`'s import/extract path.
 An additional untimed RAR fixture supports extraction with `unrar`/`rar` and

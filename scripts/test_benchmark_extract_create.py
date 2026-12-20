@@ -90,6 +90,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             "zarc": "/usr/bin/zarc",
         }
         source = Path("/tmp/source")
+        source_archive = Path("/tmp/input.zar")
         archive = Path("/tmp/out/archive.zip")
         command, cwd = benchmark.create_command("zip", archive, source, tools)
         self.assertEqual(command[:4], ["/usr/bin/zip", "-q", "-r", "-6"])
@@ -99,30 +100,44 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(command[:2], ["/usr/bin/tar", "-cJf"])
         self.assertIsNone(cwd)
 
-        command, cwd = benchmark.create_command(
-            "7z", Path("/tmp/out/a.7z"), source, tools, creator="zarc"
-        )
+        with patch.object(benchmark.os, "name", "posix"):
+            command, cwd = benchmark.create_command(
+                "7z",
+                Path("/tmp/out/a.7z"),
+                source,
+                tools,
+                creator="zarc",
+                source_archive=source_archive,
+            )
         self.assertEqual(
             command,
             [
                 "/usr/bin/zarc",
-                "create",
+                "export",
                 "--no-config",
                 "--no-progress",
+                "--existing",
+                "overwrite",
                 "--compression-level",
                 "5",
+                "/tmp/input.zar",
                 "/tmp/out/a.7z",
-                "source",
             ],
         )
-        self.assertEqual(cwd, source.parent)
+        self.assertIsNone(cwd)
 
-        command, cwd = benchmark.create_command(
-            "tar.xz", Path("/tmp/out/a.tar.xz"), source, tools, creator="zarc"
-        )
+        with patch.object(benchmark.os, "name", "posix"):
+            command, cwd = benchmark.create_command(
+                "tar.xz",
+                Path("/tmp/out/a.tar.xz"),
+                source,
+                tools,
+                creator="zarc",
+                source_archive=source_archive,
+            )
         self.assertIn(["--compression-level", "6"], [command[i : i + 2] for i in range(len(command) - 1)])
-        self.assertEqual(command[-2:], ["/tmp/out/a.tar.xz", "source"])
-        self.assertEqual(cwd, source.parent)
+        self.assertEqual(command[-2:], ["/tmp/input.zar", "/tmp/out/a.tar.xz"])
+        self.assertIsNone(cwd)
 
         command, cwd = benchmark.create_command("tar", Path("/tmp/out/a.tar"), source, tools)
         self.assertEqual(command[:2], ["/usr/bin/tar", "-cf"])
@@ -138,12 +153,18 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         )
         self.assertEqual(cwd, source.parent)
 
-        command, cwd = benchmark.create_command(
-            "rar", Path("/tmp/out/a.rar"), source, tools, creator="zarc"
-        )
+        with patch.object(benchmark.os, "name", "posix"):
+            command, cwd = benchmark.create_command(
+                "rar",
+                Path("/tmp/out/a.rar"),
+                source,
+                tools,
+                creator="zarc",
+                source_archive=source_archive,
+            )
         self.assertIn(["--compression-level", "6"], [command[i : i + 2] for i in range(len(command) - 1)])
-        self.assertEqual(command[-2:], ["/tmp/out/a.rar", "source"])
-        self.assertEqual(cwd, source.parent)
+        self.assertEqual(command[-2:], ["/tmp/input.zar", "/tmp/out/a.rar"])
+        self.assertIsNone(cwd)
 
         command, cwd = benchmark.extraction_command(
             "rar", Path("/tmp/a.rar"), Path("/tmp/out"), tools
@@ -170,6 +191,55 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             [("/usr/bin/unrar", "unrar"), ("/usr/bin/zarc", "zarc")],
         )
 
+    def test_zarc_policies_cover_export_and_windows_extraction(self) -> None:
+        tools = {"zarc": "/usr/bin/zarc"}
+        source = Path("/tmp/source")
+        source_archive = Path("/tmp/input.zar")
+        output = Path("/tmp/out/a.zip")
+        with self.assertRaisesRegex(ValueError, "source_archive"):
+            benchmark.create_command("zip", output, source, tools, creator="zarc")
+
+        with patch.object(benchmark.os, "name", "nt"):
+            command, cwd = benchmark.create_command(
+                "zip",
+                output,
+                source,
+                tools,
+                creator="zarc",
+                source_archive=source_archive,
+            )
+            extract, _ = benchmark.extraction_command(
+                "zar", source_archive, Path("/tmp/extract"), tools
+            )
+        self.assertEqual(
+            command,
+            [
+                "/usr/bin/zarc",
+                "export",
+                "--no-config",
+                "--no-progress",
+                "--existing",
+                "overwrite",
+                "--collision",
+                "rename",
+                "--compression-level",
+                "6",
+                str(source_archive),
+                str(output),
+            ],
+        )
+        self.assertIsNone(cwd)
+        self.assertIn(
+            ["--collision", "rename"],
+            [extract[i : i + 2] for i in range(len(extract) - 1)],
+        )
+
+        with patch.object(benchmark.os, "name", "posix"):
+            extract, _ = benchmark.extraction_command(
+                "zar", source_archive, Path("/tmp/extract"), tools
+            )
+        self.assertNotIn("--collision", extract)
+
     def test_locate_tools_resolves_relative_zarc_for_subprocess_cwds(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             executable = Path(temporary) / "zarc"
@@ -180,22 +250,22 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 tools = benchmark.locate_tools(relative)
             self.assertEqual(Path(tools["zarc"]), executable.resolve())
 
-    def test_creation_specs_include_each_direct_zarc_output_type(self) -> None:
+    def test_creation_specs_include_each_zarc_export_output_type(self) -> None:
         specs = benchmark.creation_specs()
-        direct = [
+        exports = [
             (fmt, creator, command_fmt, required)
             for fmt, creator, command_fmt, required in specs
             if creator == "zarc" and fmt != "zar"
         ]
         self.assertEqual(
-            {fmt for fmt, _, _, _ in direct}, set(benchmark.ZARC_DIRECT_CREATE_FORMATS)
+            {fmt for fmt, _, _, _ in exports}, set(benchmark.ZARC_EXPORT_FORMATS)
         )
-        self.assertTrue(all(required == ["zarc"] for _, _, _, required in direct))
+        self.assertTrue(all(required == ["zarc"] for _, _, _, required in exports))
         self.assertIn(("rar", "native: rar", "rar", ["rar"]), specs)
         self.assertIn(("rar", "zarc", "rar", ["zarc"]), specs)
         self.assertNotIn("tgz", benchmark.SUPPORTED_FORMATS)
         self.assertNotIn("txz", benchmark.SUPPORTED_FORMATS)
-        self.assertEqual(len(direct), len({fmt for fmt, _, _, _ in direct}))
+        self.assertEqual(len(exports), len({fmt for fmt, _, _, _ in exports}))
 
     def test_zarc_levels_match_native_creation_levels(self) -> None:
         self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["zip"], 6)
@@ -427,7 +497,12 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("Repetitions per case: 2", report)
             self.assertIn("Max RSS", report)
             self.assertNotIn("Peak RSS", report)
-            self.assertIn("Every supported direct output format is also created with `zarc create`", report)
+            self.assertIn(
+                "Every supported foreign output format is also exported from the source ZAR "
+                "with `zarc export --existing overwrite`",
+                report,
+            )
+            self.assertIn("Windows adds `--collision rename`", report)
             self.assertIn(
                 "![Archive size, creation time, extraction time, and RAM charts](./charts.svg)",
                 report,

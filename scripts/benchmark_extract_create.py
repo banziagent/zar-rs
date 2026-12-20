@@ -2,9 +2,9 @@
 """Benchmark native archive creation and extraction tools against one ZAR dataset.
 
 The script extracts a source ZAR once, creates ZIP, 7z, RAR, TAR, TAR.GZ,
-TAR.XZ, and ZAR archives with their respective tools and with `zarc create`
-for every supported direct output format, then times native extraction and
-zarc's import/extraction path. TGZ and TXZ aliases are not benchmarked
+TAR.XZ, and ZAR archives with their respective tools and exports every supported
+foreign output format from the source ZAR with `zarc export`, then times native
+extraction and zarc's import/extraction path. TGZ and TXZ aliases are not benchmarked
 separately. An additional RAR archive is prepared outside the timed creation
 suite for extractor comparison. Extraction is checked against the source
 tree's regular-file paths and sizes after each timed run. Timings are wall-clock
@@ -45,7 +45,7 @@ DEFAULT_REPORT = (
 )
 MIB = 1024 * 1024
 SUPPORTED_FORMATS = ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz")
-ZARC_DIRECT_CREATE_FORMATS = SUPPORTED_FORMATS
+ZARC_EXPORT_FORMATS = SUPPORTED_FORMATS
 # Match native benchmark settings: zip -6, 7z -mx=5, rar -m3, and gzip/xz preset 6.
 # ZAR's shared 0-9 level 6 maps to native RAR level 3. Uncompressed TAR has no level.
 ZARC_COMPRESSION_LEVELS = {
@@ -340,16 +340,28 @@ def create_command(
     tools: dict[str, str],
     *,
     creator: str = "native",
+    source_archive: Path | None = None,
 ) -> tuple[list[str], Path | None]:
     parent = source.parent
     name = source.name
-    if creator == "zarc" and fmt in ZARC_DIRECT_CREATE_FORMATS:
-        command = [tools["zarc"], "create", "--no-config", "--no-progress"]
+    if creator == "zarc" and fmt in ZARC_EXPORT_FORMATS:
+        if source_archive is None:
+            raise ValueError("source_archive is required for zarc export benchmarks")
+        command = [
+            tools["zarc"],
+            "export",
+            "--no-config",
+            "--no-progress",
+            "--existing",
+            "overwrite",
+        ]
+        if os.name == "nt":
+            command.extend(["--collision", "rename"])
         level = zarc_compression_level(fmt)
         if level is not None:
             command.extend(["--compression-level", str(level)])
-        command.extend([str(archive), name])
-        return command, parent
+        command.extend([str(source_archive), str(archive)])
+        return command, None
     if fmt == "zip":
         return [tools["zip"], "-q", "-r", "-6", "-y", str(archive), name], parent
     if fmt == "7z":
@@ -403,10 +415,10 @@ def creation_specs() -> list[tuple[str, str, str, list[str]]]:
         ("tar.xz", "native: tar", "tar.xz", ["tar"]),
         ("zar", "zarc", "zar", ["zarc"]),
     ]
-    direct = [(fmt, "zarc", fmt, ["zarc"]) for fmt in ZARC_DIRECT_CREATE_FORMATS]
+    direct = [(fmt, "zarc", fmt, ["zarc"]) for fmt in ZARC_EXPORT_FORMATS]
     for i in reversed(range(len(native))):
         try:
-            idx = ZARC_DIRECT_CREATE_FORMATS.index(native[i][0])
+            idx = ZARC_EXPORT_FORMATS.index(native[i][0])
             native.insert(i + 1, direct[idx])
         except ValueError:
             continue
@@ -429,15 +441,11 @@ def extraction_command(
         rar = tools.get("unrar") or tools["rar"]
         return [rar, "x", "-idq", str(archive), f"{destination}{os.sep}"], None
     if fmt == "zar":
-        return [
-            tools["zarc"],
-            "extract",
-            "--no-config",
-            "--no-progress",
-            "--output",
-            str(destination),
-            str(archive),
-        ], None
+        command = [tools["zarc"], "extract", "--no-config", "--no-progress"]
+        if os.name == "nt":
+            command.extend(["--collision", "rename"])
+        command.extend(["--output", str(destination), str(archive)])
+        return command, None
     raise ValueError(f"unsupported extraction format: {fmt}")
 
 
@@ -975,8 +983,8 @@ def markdown_report(
             "",
             "## Notes",
             "",
-            "- RAR creation is timed with native `rar` and `zarc create`; an additional untimed RAR fixture supports extractor comparison.",
-            "- Every supported direct output format is also created with `zarc create`; those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
+            "- RAR creation is timed with native `rar` and `zarc export`; an additional untimed RAR fixture supports extractor comparison.",
+            "- Every supported foreign output format is also exported from the source ZAR with `zarc export --existing overwrite`; Windows adds `--collision rename`. Those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
             "- Extraction rows compare each format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
@@ -1041,16 +1049,10 @@ def benchmark(
         source_extract = work / "source"
         source_extract.mkdir()
         report_progress("setup", 1, 3, f"extract source ZAR: {archive.name}")
+        command, cwd = extraction_command("zar", archive, source_extract, tools)
         run(
-            [
-                tools["zarc"],
-                "extract",
-                "--no-config",
-                "--no-progress",
-                "--output",
-                str(source_extract),
-                str(archive),
-            ],
+            command,
+            cwd=cwd,
             task=f"extracting source archive {archive.name}",
         )
         source = source_root(source_extract)
@@ -1125,6 +1127,7 @@ def benchmark(
             )
             creator_filename = "native" if tool_name.startswith("native:") else "zarc"
             output = archive_root / f"source-{creator_filename}.{fmt}"
+            zarc_export = tool_name == "zarc" and fmt != "zar"
             try:
                 for iteration in range(repetitions):
                     report_progress(
@@ -1133,15 +1136,17 @@ def benchmark(
                         len(create_specs),
                         f"{fmt}/{tool_name} iteration {iteration + 1}/{repetitions}: running",
                     )
-                    output.unlink(missing_ok=True)
+                    # Exercise export's overwrite policy on repeated runs. Native
+                    # tools and ZAR creation still require a clean output path.
+                    if not zarc_export:
+                        output.unlink(missing_ok=True)
                     command, cwd = create_command(
                         command_format,
                         output,
                         source,
                         tools,
-                        creator=(
-                            "zarc" if tool_name == "zarc" and fmt != "zar" else "native"
-                        ),
+                        creator="zarc" if zarc_export else "native",
+                        source_archive=archive,
                     )
                     print("Run command:", " ".join(command))
                     start = time.perf_counter()
