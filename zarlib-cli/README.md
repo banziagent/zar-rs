@@ -328,6 +328,7 @@ zarc export backup.zar backup.zip --compression-method deflate
 zarc export backup.zar backup.7z --compression-method lzma2 --filter bcj-x86
 zarc export backup.zar backup.rar --compression-method rar
 zarc export backup.zar backup.tar.bz2 --compression-method bzip2 --compression-level 9
+zarc export backup.zar backup.zip --collision rename --existing skip
 ```
 
 Export writes the selected archive state (latest by default, or `--to COMMIT_ID`).
@@ -343,6 +344,14 @@ Compression level defaults to 6; use `--output-password` to encrypt ZIP/7-Zip
 output or RAR member data and headers. RAR preserves symlinks and Unix special
 entry types, but not Windows reparse points or device numbers (imported devices
 use `0:0`).
+
+- `--collision POLICY`: handle case-only path collisions on case-insensitive
+  filesystems: `error` (default), `rename`, `first`, `latest`, or interactive `ask`.
+- `--existing POLICY`: handle an existing output file: `error` (default),
+  `overwrite`, `skip`, or interactive `ask`. Skip leaves the destination unchanged
+  and reports that export was skipped. The legacy `--overwrite` flag is a shortcut
+  for `--existing overwrite` and cannot be combined with an explicit `--existing`.
+  `ask` requires an interactive terminal.
 
 ### Append, remove, and compact commits
 

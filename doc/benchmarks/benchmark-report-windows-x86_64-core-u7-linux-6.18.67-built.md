@@ -41,23 +41,23 @@ Symbolic links excluded from path/size verification: 0
 
 <details><summary>tar (encrypted=True, hot cache), run 1, compression: FAILED</summary>
 <pre>Command failed with exit code 3: C:\Program Files\OpenSSL-Win64\bin\openssl.EXE cms -encrypt -binary -aes-256-gcm -in C:\Workspace\Rust\zar-rs\testresults\zar-benchmark-ipo49gqw\encrypted-source.tar -out C:\Workspace\Rust\zar-rs\testresults\benchmark-archives\linux-6.18.67-built-tar-encrypted.tar.cms -outform DER C:\Workspace\Rust\zar-rs\testresults\zar-benchmark-ipo49gqw\benchmark-cert.pem
-EC9B0000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
-EC9B0000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
-EC9B0000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+EC9B0000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+EC9B0000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+EC9B0000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
 </pre>
 </details>
 <details><summary>tar (encrypted=True, hot cache), run 2, compression: FAILED</summary>
 <pre>Command failed with exit code 3: C:\Program Files\OpenSSL-Win64\bin\openssl.EXE cms -encrypt -binary -aes-256-gcm -in C:\Workspace\Rust\zar-rs\testresults\zar-benchmark-ipo49gqw\encrypted-source.tar -out C:\Workspace\Rust\zar-rs\testresults\benchmark-archives\linux-6.18.67-built-tar-encrypted.tar.cms -outform DER C:\Workspace\Rust\zar-rs\testresults\zar-benchmark-ipo49gqw\benchmark-cert.pem
-38130000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
-38130000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
-38130000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+38130000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+38130000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+38130000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
 </pre>
 </details>
 <details><summary>tar (encrypted=True, cold cache), run 1, compression: FAILED</summary>
 <pre>Command failed with exit code 3: C:\Program Files\OpenSSL-Win64\bin\openssl.EXE cms -encrypt -binary -aes-256-gcm -in C:\Workspace\Rust\zar-rs\testresults\zar-benchmark-ipo49gqw\encrypted-source.tar -out C:\Workspace\Rust\zar-rs\testresults\benchmark-archives\linux-6.18.67-built-tar-encrypted.tar.cms -outform DER C:\Workspace\Rust\zar-rs\testresults\zar-benchmark-ipo49gqw\benchmark-cert.pem
-58760000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
-58760000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
-58760000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+58760000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+58760000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
+58760000:error:03880106:memory buffer routines:BUF_MEM_grow_clean:passed invalid argument:crypto\buffer\buffer.c:125:
 </pre>
 </details>
 

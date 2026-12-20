@@ -1236,7 +1236,24 @@ USAGE EXAMPLES:
         output_password: bool,
         #[arg(long = "output-password-stdin", conflicts_with_all = ["password", "password_stdin", "password_for", "output_password"], help = "Read the exported archive password from standard input")]
         output_password_stdin: bool,
-        #[arg(long, help = "Replace the output file if it already exists")]
+        #[arg(
+            long,
+            value_name = "POLICY",
+            default_value = "error",
+            help = "Policy for case-only path collisions on case-insensitive filesystems: error (default), rename, first, latest, or ask"
+        )]
+        collision: String,
+        #[arg(
+            long,
+            value_name = "POLICY",
+            conflicts_with = "overwrite",
+            help = "Policy for an existing output file: error (default), overwrite, skip, or ask"
+        )]
+        existing: Option<String>,
+        #[arg(
+            long,
+            help = "Replace the output file if it already exists (shortcut for --existing overwrite)"
+        )]
         overwrite: bool,
         #[arg(long, help = "Suppress progress bars and transfer summaries")]
         no_progress: bool,

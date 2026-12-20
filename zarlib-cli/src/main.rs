@@ -2323,9 +2323,17 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             password_for,
             output_password,
             output_password_stdin,
+            collision,
+            existing,
             overwrite,
             no_progress,
         } => {
+            let collision = parse_cli_collision_policy(&collision)?;
+            let existing = match existing {
+                Some(value) => parse_cli_existing_policy(&value)?,
+                None if overwrite => ExistingPolicy::Overwrite,
+                None => ExistingPolicy::Error,
+            };
             let passwords = if password_stdin {
                 PasswordSet::new(Some(read_password_stdin()?.into_bytes()))
             } else {
@@ -2341,7 +2349,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                 None
             };
             let progress_callback = CliProgress::new(!no_progress);
-            export_archive_with_progress(
+            let outcome = export_archive_with_progress_outcome(
                 &archive,
                 &output,
                 ExportOptions {
@@ -2351,11 +2359,18 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     seven_zip_filter: filter.map(Into::into),
                     password: output_password.as_ref().map(|password| password.as_str()),
                     overwrite,
+                    collision_policy: collision,
+                    existing_policy: existing,
                 },
                 &passwords,
                 Some(&progress_callback as &dyn Progress),
             )?;
-            println!("Exported {} to {}", archive, output.display());
+            match outcome {
+                ExportOutcome::Exported => println!("Exported {} to {}", archive, output.display()),
+                ExportOutcome::Skipped => {
+                    println!("Skipped export; destination exists: {}", output.display())
+                }
+            }
             let elapsed = start.elapsed();
             println!("Time: {}", format_duration(elapsed));
             Ok(0)

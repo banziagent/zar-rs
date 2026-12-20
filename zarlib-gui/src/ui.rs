@@ -2456,10 +2456,12 @@ impl ZargApp {
         compression_method: operations::ExportCompressionMethod,
         seven_zip_filter: Option<operations::SevenZipFilter>,
         output_password: zeroize::Zeroizing<String>,
+        policies: (CollisionPolicy, ExistingPolicy),
     ) {
         if !self.can_export_archive() {
             return;
         }
+        let (collision_policy, existing_policy) = policies;
         let archive_view = match self.temporary_archive_view() {
             Ok(view) => view,
             Err(error) => {
@@ -2501,7 +2503,7 @@ impl ZargApp {
         std::thread::spawn(move || {
             let _archive_view = archive_view;
             let password = (!output_password.is_empty()).then(|| output_password.as_str());
-            let outcome = operations::export_archive_with_progress(
+            let outcome = operations::export_archive_with_progress_outcome(
                 &archive,
                 &output,
                 operations::ExportOptions {
@@ -2510,12 +2512,19 @@ impl ZargApp {
                     compression_method: Some(compression_method),
                     seven_zip_filter,
                     password,
-                    overwrite: true,
+                    overwrite: false,
+                    collision_policy,
+                    existing_policy,
                 },
                 &passwords,
                 Some(&progress),
             )
-            .map(|()| format!("Exported archive to {target}"))
+            .map(|outcome| match outcome {
+                operations::ExportOutcome::Exported => format!("Exported archive to {target}"),
+                operations::ExportOutcome::Skipped => {
+                    format!("Export skipped; destination exists: {target}")
+                }
+            })
             .map_err(|error| format!("Cannot export archive: {error}"));
             finish_with_events(events_tx, outcome);
         });

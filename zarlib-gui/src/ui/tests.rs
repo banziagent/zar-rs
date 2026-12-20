@@ -7038,6 +7038,7 @@ fn export_includes_staged_changes_after_cached_add() {
         operations::ExportCompressionMethod::Gzip,
         None,
         zeroize::Zeroizing::new(String::new()),
+        (CollisionPolicy::Error, ExistingPolicy::Overwrite),
     );
     wait_for_worker(&mut app);
     assert!(app.report.is_none(), "{:?}", app.report);
@@ -7051,6 +7052,50 @@ fn export_includes_staged_changes_after_cached_add() {
     )
     .unwrap();
     assert_eq!(std::fs::read(extracted).unwrap(), b"staged");
+}
+
+#[test]
+fn export_worker_honors_existing_file_policy() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.txt");
+    let archive = directory.path().join("archive.zar");
+    let output = directory.path().join("export.zip");
+    std::fs::write(&input, b"new contents").unwrap();
+    operations::create_archive(archive.to_str().unwrap(), &[input]).unwrap();
+    std::fs::write(&output, b"keep me").unwrap();
+
+    let mut app = ZargApp::default();
+    app.open_archive(archive, None);
+    wait_for_worker(&mut app);
+    app.selected_commit = app.commit_ids.last().unwrap().clone();
+    app.start_export(
+        output.clone(),
+        6,
+        operations::ExportCompressionMethod::Deflate,
+        None,
+        zeroize::Zeroizing::new(String::new()),
+        (CollisionPolicy::Error, ExistingPolicy::Skip),
+    );
+    wait_for_worker(&mut app);
+    assert!(app.status.contains("Export skipped"), "{}", app.status);
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
+
+    app.start_export(
+        output.clone(),
+        6,
+        operations::ExportCompressionMethod::Deflate,
+        None,
+        zeroize::Zeroizing::new(String::new()),
+        (CollisionPolicy::Error, ExistingPolicy::Overwrite),
+    );
+    wait_for_worker(&mut app);
+    assert!(app.status.contains("Exported archive"), "{}", app.status);
+    let imported = directory.path().join("imported.zar");
+    operations::create_archive(imported.to_str().unwrap(), &[output]).unwrap();
+    let files =
+        operations::extract_archive_to_memory(imported.to_str().unwrap(), None, None, None, 0)
+            .unwrap();
+    assert!(files.values().any(|contents| contents == b"new contents"));
 }
 
 #[test]

@@ -687,6 +687,8 @@ fn export_archive(
                     seven_zip_filter,
                     password: output_password.as_deref().map(String::as_str),
                     overwrite,
+                    collision_policy: operations::CollisionPolicy::Error,
+                    existing_policy: operations::ExistingPolicy::Error,
                 },
                 &passwords,
                 control.as_ref().map(|value| value as &dyn Progress),

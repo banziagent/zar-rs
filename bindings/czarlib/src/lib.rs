@@ -455,6 +455,8 @@ fn export_archive(request: &Value, progress: Option<&dyn Progress>) -> Result<Va
             seven_zip_filter,
             password: password.as_deref().map(String::as_str),
             overwrite: bool_option(request, "overwrite", false)?,
+            collision_policy: operations::CollisionPolicy::Error,
+            existing_policy: operations::ExistingPolicy::Error,
         },
         &passwords,
         progress,

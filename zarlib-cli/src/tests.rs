@@ -288,6 +288,80 @@ fn export_command_writes_the_selected_format() {
 }
 
 #[test]
+fn export_options_parse_collision_and_existing_policies() {
+    let cli = Cli::try_parse_from([
+        "zarc",
+        "export",
+        "archive.zar",
+        "backup.zip",
+        "--collision",
+        "rename",
+        "--existing",
+        "skip",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Export { collision, existing, .. }
+            if collision == "rename" && existing.as_deref() == Some("skip")
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "zarc",
+            "export",
+            "archive.zar",
+            "backup.zip",
+            "--existing",
+            "skip",
+            "--overwrite",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn export_command_honors_existing_file_policies() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("hello.txt");
+    let archive = directory.path().join("source.zar");
+    let output = directory.path().join("export.zip");
+    std::fs::write(&input, b"new contents").unwrap();
+    operations::create_archive(archive.to_str().unwrap(), std::slice::from_ref(&input)).unwrap();
+    std::fs::write(&output, b"keep me").unwrap();
+
+    let skipped = Cli::try_parse_from([
+        "zarc",
+        "export",
+        archive.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--existing",
+        "skip",
+        "--no-progress",
+    ])
+    .unwrap();
+    assert_eq!(execute(skipped).unwrap(), 0);
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
+
+    let overwritten = Cli::try_parse_from([
+        "zarc",
+        "export",
+        archive.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--existing",
+        "overwrite",
+        "--no-progress",
+    ])
+    .unwrap();
+    assert_eq!(execute(overwritten).unwrap(), 0);
+    let imported = directory.path().join("imported.zar");
+    operations::create_archive(imported.to_str().unwrap(), std::slice::from_ref(&output)).unwrap();
+    let files =
+        operations::extract_archive_to_memory(imported.to_str().unwrap(), None, None, None, 0)
+            .unwrap();
+    assert!(files.values().any(|contents| contents == b"new contents"));
+}
+
+#[test]
 fn extraction_collision_policy_defaults_to_error() {
     let cli = Cli::try_parse_from(["zarc", "extract", "a.zar"]).unwrap();
     assert!(matches!(

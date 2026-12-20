@@ -686,6 +686,8 @@ desktop entry.
   uncompressed, Gzip, BZip2, XZ, LZMA, and Zstandard outputs. Password protection
   is available for ZIP, 7-Zip, and RAR (not for Deflate64); RAR encrypts data and
   headers. RAR rejects Windows reparse points and does not preserve device numbers.
+  Case collision and existing-file policies are selectable, and the destination
+  warning reflects whether export will overwrite, skip, fail, or ask.
 - Sort archive contents by name, modification, creation, or access time,
   compressed size, uncompressed size, ratio, or type. Time-based sort options
   appear only when the displayed archive revision contains that timestamp.

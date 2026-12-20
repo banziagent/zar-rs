@@ -7,6 +7,8 @@ pub(in crate::ui) struct ExportDialog {
     compression_method: operations::ExportCompressionMethod,
     seven_zip_filter: Option<operations::SevenZipFilter>,
     compression_level: u8,
+    collision: usize,
+    existing: usize,
     password: Zeroizing<String>,
     browse_receiver: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
 }
@@ -24,6 +26,8 @@ impl ExportDialog {
             compression_method,
             seven_zip_filter: None,
             compression_level: 6,
+            collision: 0,
+            existing: 0,
             password: Zeroizing::new(String::new()),
             browse_receiver: None,
         }
@@ -56,6 +60,20 @@ impl ExportDialog {
 
     fn destination_exists(&self) -> bool {
         Path::new(self.destination.trim()).is_file()
+    }
+
+    fn existing_destination_message(&self) -> Option<&'static str> {
+        if !self.destination_exists() {
+            return None;
+        }
+        Some(match existing_policy(self.existing) {
+            ExistingPolicy::Overwrite => "This file already exists and will be overwritten.",
+            ExistingPolicy::Skip => "This file already exists; export will be skipped.",
+            ExistingPolicy::Error => "This file already exists; export will fail.",
+            ExistingPolicy::Ask => {
+                "This file already exists; you will be asked before overwriting."
+            }
+        })
     }
 }
 
@@ -101,7 +119,7 @@ impl ZargApp {
         let can_export_archive = self.can_export_archive() && !self.busy;
         let viewport_id = egui::ViewportId::from_hash_of("export-dialog");
         let size_key = "export";
-        let size = self.dialog_size(size_key, [600.0, 390.0]);
+        let size = self.dialog_size(size_key, [600.0, 450.0]);
         let Some(dialog) = self.export_dialog.as_mut() else {
             return;
         };
@@ -158,144 +176,200 @@ impl ZargApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().inner_margin(8))
                     .show(ui, |ui| {
-                        ui.add_enabled_ui(can_export_archive, |ui| {
-                            ui.label("Destination file");
-                            ui.horizontal(|ui| {
-                                let width = (ui.available_width() - 108.0).max(80.0);
-                                ui.add_sized(
-                                    [width, ui.spacing().interact_size.y],
-                                    egui::TextEdit::singleline(&mut dialog.destination),
-                                );
-                                if icon_button(
-                                    ui,
-                                    icons,
-                                    UiIcon::Browse,
-                                    "Browse...",
-                                    !browse_pending,
-                                )
-                                .clicked()
-                                {
-                                    browse = true;
-                                }
-                            });
-                            if dialog.destination_exists() {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    "This file already exists and will be overwritten.",
-                                );
-                            }
-                            ui.add_space(6.0);
-                            let mut format_changed = false;
-                            Self::render_combo_row(ui, "Archive type", |ui| {
-                                egui::ComboBox::from_id_salt("export-format")
-                                    .selected_text(dialog.format.label())
-                                    .show_ui(ui, |ui| {
-                                        for format in operations::ExportFormat::ALL {
-                                            format_changed |= ui
-                                                .selectable_value(
-                                                    &mut dialog.format,
-                                                    format,
-                                                    format.label(),
-                                                )
-                                                .changed();
-                                        }
-                                    });
-                            });
-                            if format_changed {
-                                dialog.compression_method =
-                                    operations::ExportCompressionMethod::default_for(dialog.format);
-                                if !dialog.destination.trim().is_empty() {
-                                    dialog.destination = path_with_format(
-                                        Path::new(dialog.destination.trim()),
-                                        dialog.format,
-                                        dialog.compression_method,
-                                    )
-                                    .to_string_lossy()
-                                    .into_owned();
-                                }
-                                if dialog.format != operations::ExportFormat::SevenZip {
-                                    dialog.seven_zip_filter = None;
-                                }
-                            }
-                            if format_changed && !dialog.format.supports_password() {
-                                dialog.password.clear();
-                            }
-                            let mut compression_changed = false;
-                            Self::render_combo_row(ui, "Compression method", |ui| {
-                                egui::ComboBox::from_id_salt("export-compression-method")
-                                    .selected_text(dialog.compression_method.label())
-                                    .show_ui(ui, |ui| {
-                                        for method in operations::ExportCompressionMethod::choices(
-                                            dialog.format,
-                                        ) {
-                                            compression_changed |= ui
-                                                .selectable_value(
-                                                    &mut dialog.compression_method,
-                                                    *method,
-                                                    method.label(),
-                                                )
-                                                .changed();
-                                        }
-                                    });
-                            });
-                            if compression_changed && !dialog.destination.trim().is_empty() {
-                                dialog.destination = path_with_format(
-                                    Path::new(dialog.destination.trim()),
-                                    dialog.format,
-                                    dialog.compression_method,
-                                )
-                                .to_string_lossy()
-                                .into_owned();
-                            }
-                            if dialog.format == operations::ExportFormat::SevenZip {
-                                let mut selected_filter = dialog.seven_zip_filter;
-                                Self::render_combo_row(ui, "7z filter", |ui| {
-                                    egui::ComboBox::from_id_salt("export-7z-filter")
-                                        .selected_text(
-                                            selected_filter.map_or("None", |filter| filter.label()),
+                        egui::ScrollArea::vertical()
+                            .id_salt("export-form-scroll")
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(can_export_archive, |ui| {
+                                    ui.label("Destination file");
+                                    ui.horizontal(|ui| {
+                                        let width = (ui.available_width() - 108.0).max(80.0);
+                                        ui.add_sized(
+                                            [width, ui.spacing().interact_size.y],
+                                            egui::TextEdit::singleline(&mut dialog.destination),
+                                        );
+                                        if icon_button(
+                                            ui,
+                                            icons,
+                                            UiIcon::Browse,
+                                            "Browse...",
+                                            !browse_pending,
                                         )
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut selected_filter, None, "None");
-                                            for filter in operations::SevenZipFilter::ALL {
-                                                ui.selectable_value(
-                                                    &mut selected_filter,
-                                                    Some(filter),
-                                                    filter.label(),
-                                                );
-                                            }
-                                        });
-                                });
-                                dialog.seven_zip_filter = selected_filter;
-                            }
-                            Self::render_combo_row(ui, "Compression level", |ui| {
-                                egui::ComboBox::from_id_salt("export-compression-level")
-                                    .selected_text(dialog.compression_level.to_string())
-                                    .show_ui(ui, |ui| {
-                                        for level in 0..=9 {
-                                            ui.selectable_value(
-                                                &mut dialog.compression_level,
-                                                level,
-                                                level.to_string(),
-                                            );
+                                        .clicked()
+                                        {
+                                            browse = true;
                                         }
                                     });
+                                    if let Some(message) = dialog.existing_destination_message() {
+                                        ui.colored_label(ui.visuals().warn_fg_color, message);
+                                    }
+                                    ui.add_space(6.0);
+                                    let mut format_changed = false;
+                                    Self::render_combo_row(ui, "Archive type", |ui| {
+                                        egui::ComboBox::from_id_salt("export-format")
+                                            .selected_text(dialog.format.label())
+                                            .show_ui(ui, |ui| {
+                                                for format in operations::ExportFormat::ALL {
+                                                    format_changed |= ui
+                                                        .selectable_value(
+                                                            &mut dialog.format,
+                                                            format,
+                                                            format.label(),
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                    });
+                                    if format_changed {
+                                        dialog.compression_method =
+                                            operations::ExportCompressionMethod::default_for(
+                                                dialog.format,
+                                            );
+                                        if !dialog.destination.trim().is_empty() {
+                                            dialog.destination = path_with_format(
+                                                Path::new(dialog.destination.trim()),
+                                                dialog.format,
+                                                dialog.compression_method,
+                                            )
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        }
+                                        if dialog.format != operations::ExportFormat::SevenZip {
+                                            dialog.seven_zip_filter = None;
+                                        }
+                                    }
+                                    if format_changed && !dialog.format.supports_password() {
+                                        dialog.password.clear();
+                                    }
+                                    let mut compression_changed = false;
+                                    Self::render_combo_row(ui, "Compression method", |ui| {
+                                        egui::ComboBox::from_id_salt("export-compression-method")
+                                            .selected_text(dialog.compression_method.label())
+                                            .show_ui(ui, |ui| {
+                                                for method in
+                                                    operations::ExportCompressionMethod::choices(
+                                                        dialog.format,
+                                                    )
+                                                {
+                                                    compression_changed |= ui
+                                                        .selectable_value(
+                                                            &mut dialog.compression_method,
+                                                            *method,
+                                                            method.label(),
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                    });
+                                    if compression_changed && !dialog.destination.trim().is_empty()
+                                    {
+                                        dialog.destination = path_with_format(
+                                            Path::new(dialog.destination.trim()),
+                                            dialog.format,
+                                            dialog.compression_method,
+                                        )
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    }
+                                    if dialog.format == operations::ExportFormat::SevenZip {
+                                        let mut selected_filter = dialog.seven_zip_filter;
+                                        Self::render_combo_row(ui, "7z filter", |ui| {
+                                            egui::ComboBox::from_id_salt("export-7z-filter")
+                                                .selected_text(
+                                                    selected_filter
+                                                        .map_or("None", |filter| filter.label()),
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        &mut selected_filter,
+                                                        None,
+                                                        "None",
+                                                    );
+                                                    for filter in operations::SevenZipFilter::ALL {
+                                                        ui.selectable_value(
+                                                            &mut selected_filter,
+                                                            Some(filter),
+                                                            filter.label(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                        dialog.seven_zip_filter = selected_filter;
+                                    }
+                                    Self::render_combo_row(ui, "Compression level", |ui| {
+                                        egui::ComboBox::from_id_salt("export-compression-level")
+                                            .selected_text(dialog.compression_level.to_string())
+                                            .show_ui(ui, |ui| {
+                                                for level in 0..=9 {
+                                                    ui.selectable_value(
+                                                        &mut dialog.compression_level,
+                                                        level,
+                                                        level.to_string(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                                    Self::render_combo_row(ui, "Case collision policy", |ui| {
+                                        egui::ComboBox::from_id_salt(
+                                            "export-case-collision-policy",
+                                        )
+                                        .selected_text(
+                                            ["Error", "Latest", "First", "Rename", "Ask"]
+                                                [dialog.collision],
+                                        )
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
+                                                for (index, label) in
+                                                    ["Error", "Latest", "First", "Rename", "Ask"]
+                                                        .into_iter()
+                                                        .enumerate()
+                                                {
+                                                    ui.selectable_value(
+                                                        &mut dialog.collision,
+                                                        index,
+                                                        label,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    Self::render_combo_row(ui, "Existing file policy", |ui| {
+                                        egui::ComboBox::from_id_salt("export-existing-file-policy")
+                                            .selected_text(
+                                                ["Overwrite", "Skip", "Error", "Ask"]
+                                                    [dialog.existing],
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for (index, label) in
+                                                    ["Overwrite", "Skip", "Error", "Ask"]
+                                                        .into_iter()
+                                                        .enumerate()
+                                                {
+                                                    ui.selectable_value(
+                                                        &mut dialog.existing,
+                                                        index,
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                    });
+                                    ui.label("Password");
+                                    ui.add_enabled_ui(dialog.format.supports_password(), |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut *dialog.password)
+                                                .desired_width(ui.available_width())
+                                                .password(true)
+                                                .hint_text("Optional password"),
+                                        );
+                                    });
+                                    if !dialog.format.supports_password() {
+                                        ui.weak("TAR archives do not support password encryption.");
+                                    }
+                                    if let Some(error) = validation_error {
+                                        ui.colored_label(ui.visuals().error_fg_color, error);
+                                    }
+                                });
                             });
-                            ui.label("Password");
-                            ui.add_enabled_ui(dialog.format.supports_password(), |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut *dialog.password)
-                                        .desired_width(ui.available_width())
-                                        .password(true)
-                                        .hint_text("Optional password"),
-                                );
-                            });
-                            if !dialog.format.supports_password() {
-                                ui.weak("TAR archives do not support password encryption.");
-                            }
-                            if let Some(error) = validation_error {
-                                ui.colored_label(ui.visuals().error_fg_color, error);
-                            }
-                        });
                         if !can_export_archive {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
@@ -320,6 +394,10 @@ impl ZargApp {
                 dialog.compression_method,
                 dialog.seven_zip_filter,
                 dialog.password,
+                (
+                    collision_policy(dialog.collision),
+                    existing_policy(dialog.existing),
+                ),
             );
         }
     }
@@ -392,6 +470,18 @@ impl ZargApp {
 mod tests {
     use super::*;
 
+    fn collect_text(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn selecting_export_type_replaces_compound_suffix() {
         assert_eq!(
@@ -448,6 +538,86 @@ mod tests {
 
         std::fs::write(&destination, b"existing archive").unwrap();
         assert!(dialog.destination_exists());
+    }
+
+    #[test]
+    fn export_policy_defaults_mappings_and_destination_messages() {
+        let mut dialog = ExportDialog::new("archive.zar");
+        assert_eq!(collision_policy(dialog.collision), CollisionPolicy::Error);
+        assert_eq!(existing_policy(dialog.existing), ExistingPolicy::Overwrite);
+
+        dialog.collision = 3;
+        dialog.existing = 1;
+        assert_eq!(collision_policy(dialog.collision), CollisionPolicy::Rename);
+        assert_eq!(existing_policy(dialog.existing), ExistingPolicy::Skip);
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("existing.zip");
+        std::fs::write(&destination, b"existing").unwrap();
+        dialog.destination = destination.to_string_lossy().into_owned();
+        assert_eq!(
+            dialog.existing_destination_message(),
+            Some("This file already exists; export will be skipped.")
+        );
+        dialog.existing = 2;
+        assert_eq!(
+            dialog.existing_destination_message(),
+            Some("This file already exists; export will fail.")
+        );
+        dialog.existing = 3;
+        assert_eq!(
+            dialog.existing_destination_message(),
+            Some("This file already exists; you will be asked before overwriting.")
+        );
+        dialog.existing = 0;
+        assert_eq!(
+            dialog.existing_destination_message(),
+            Some("This file already exists and will be overwritten.")
+        );
+    }
+
+    #[test]
+    fn export_dialog_renders_policy_controls_and_selected_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("existing.zip");
+        std::fs::write(&destination, b"existing").unwrap();
+        let mut dialog = ExportDialog::new("archive.zar");
+        dialog.destination = destination.to_string_lossy().into_owned();
+        dialog.collision = 3;
+        dialog.existing = 1;
+        let mut app = ZargApp {
+            export_dialog: Some(dialog),
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        context
+            .run_ui(input(), |ui| app.render_export_dialog(ui.ctx()))
+            .drop_without_applying_deltas();
+        let output = context.run_ui(input(), |ui| app.render_export_dialog(ui.ctx()));
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            collect_text(&shape.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        for expected in [
+            "Case collision policy",
+            "Existing file policy",
+            "Rename",
+            "Skip",
+            "This file already exists; export will be skipped.",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}"
+            );
+        }
     }
 
     #[test]

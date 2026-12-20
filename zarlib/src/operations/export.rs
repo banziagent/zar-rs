@@ -4,7 +4,7 @@ use super::common::{
     CREATE_BLOCK_SIZE, available_compression_workers, available_memory_bytes,
     compression_worker_count,
 };
-use super::common::{PasswordSet, Progress, ProgressReader};
+use super::common::{OverwriteDecision, PasswordSet, Progress, ProgressReader};
 use super::extract::{CollisionPolicy, ExistingPolicy, ExtractionOptions, PreparedExtraction};
 use super::filters::FilterSet;
 use super::pipeline::{TreeEntry, TreeEntryKind, archive_prefix, filter_tree_entries, scan_tree};
@@ -605,8 +605,12 @@ pub struct ExportOptions<'a> {
     pub seven_zip_filter: Option<SevenZipFilter>,
     /// Optional destination password; supported by ZIP, 7-Zip, and RAR.
     pub password: Option<&'a str>,
-    /// Replace an existing destination file.
+    /// Legacy shortcut for `ExistingPolicy::Overwrite`.
     pub overwrite: bool,
+    /// Policy for case-only path collisions on case-insensitive filesystems.
+    pub collision_policy: CollisionPolicy,
+    /// Policy for an existing output file.
+    pub existing_policy: ExistingPolicy,
 }
 
 impl Default for ExportOptions<'_> {
@@ -618,8 +622,42 @@ impl Default for ExportOptions<'_> {
             seven_zip_filter: None,
             password: None,
             overwrite: false,
+            collision_policy: CollisionPolicy::Error,
+            existing_policy: ExistingPolicy::Error,
         }
     }
+}
+
+/// The result of an export operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportOutcome {
+    /// A new external archive was written.
+    Exported,
+    /// The destination already existed and the selected policy skipped it.
+    Skipped,
+}
+
+#[derive(Clone, Copy)]
+enum ExistingDestinationAction {
+    Absent,
+    Overwrite,
+    Skip,
+}
+
+fn resolve_existing_policy(
+    options: &ExportOptions<'_>,
+) -> Result<ExistingPolicy, Box<dyn std::error::Error>> {
+    if options.overwrite {
+        if options.existing_policy != ExistingPolicy::Error
+            && options.existing_policy != ExistingPolicy::Overwrite
+        {
+            return Err(
+                "overwrite cannot be combined with a different existing-file policy".into(),
+            );
+        }
+        return Ok(ExistingPolicy::Overwrite);
+    }
+    Ok(options.existing_policy)
 }
 
 /// Options for directly creating an external archive from filesystem paths.
@@ -1124,6 +1162,17 @@ pub fn export_archive_with_progress(
     passwords: &PasswordSet,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    export_archive_with_progress_outcome(archive, output, options, passwords, progress).map(|_| ())
+}
+
+/// Exports an archive and reports whether the destination was written or skipped.
+pub fn export_archive_with_progress_outcome(
+    archive: &str,
+    output: &Path,
+    options: ExportOptions<'_>,
+    passwords: &PasswordSet,
+    progress: Option<&dyn Progress>,
+) -> Result<ExportOutcome, Box<dyn std::error::Error>> {
     let format = ExportFormat::from_path(output)?;
     let compression_method = options
         .compression_method
@@ -1140,9 +1189,19 @@ pub fn export_archive_with_progress(
         },
         compression_method,
     )?;
-    validate_export_paths(archive, output, options.overwrite)?;
+    let existing_policy = resolve_existing_policy(&options)?;
     let progress = super::common::ProgressReporter::new(progress);
+    super::extract::validate_interactive_policies(
+        progress.0.is_some_and(Progress::is_interactive),
+        options.collision_policy,
+        existing_policy,
+    )?;
+    validate_export_paths(archive, output)?;
     progress.check_cancelled()?;
+    let existing_action = existing_destination_action(output, existing_policy, &progress)?;
+    if matches!(existing_action, ExistingDestinationAction::Skip) {
+        return Ok(ExportOutcome::Skipped);
+    }
 
     progress.set_message("Validating archive contents");
     let prepared =
@@ -1156,8 +1215,8 @@ pub fn export_archive_with_progress(
         ExtractionOptions {
             dry_run: false,
             to: options.to,
-            collision_policy: CollisionPolicy::Error,
-            existing_policy: ExistingPolicy::Error,
+            collision_policy: options.collision_policy,
+            existing_policy,
             restore_metadata: true,
             restore_symlinks: false,
             allow_external_link_targets: false,
@@ -1290,19 +1349,25 @@ pub fn export_archive_with_progress(
         )?,
     }
     progress.check_cancelled()?;
-    if options.overwrite {
-        temporary_output.persist(output)?;
-    } else {
-        temporary_output.persist_noclobber(output)?;
+    let existing_action =
+        if output.exists() && matches!(existing_action, ExistingDestinationAction::Absent) {
+            existing_destination_action(output, existing_policy, &progress)?
+        } else {
+            existing_action
+        };
+    match existing_action {
+        ExistingDestinationAction::Absent => {
+            temporary_output.persist_noclobber(output)?;
+        }
+        ExistingDestinationAction::Overwrite => {
+            temporary_output.persist(output)?;
+        }
+        ExistingDestinationAction::Skip => return Ok(ExportOutcome::Skipped),
     }
-    Ok(())
+    Ok(ExportOutcome::Exported)
 }
 
-fn validate_export_paths(
-    archive: &str,
-    output: &Path,
-    overwrite: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn validate_export_paths(archive: &str, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let archive = fs::canonicalize(archive)?;
     let output_parent = output
         .parent()
@@ -1322,10 +1387,41 @@ fn validate_export_paths(
     if output.is_dir() {
         return Err("export destination is a directory".into());
     }
-    if !overwrite && output.exists() {
-        return Err(format!("export destination already exists: {}", output.display()).into());
-    }
     Ok(())
+}
+
+fn existing_destination_action(
+    output: &Path,
+    policy: ExistingPolicy,
+    progress: &super::common::ProgressReporter,
+) -> Result<ExistingDestinationAction, Box<dyn std::error::Error>> {
+    if !output.exists() {
+        return Ok(ExistingDestinationAction::Absent);
+    }
+    match policy {
+        ExistingPolicy::Overwrite => Ok(ExistingDestinationAction::Overwrite),
+        ExistingPolicy::Skip => Ok(ExistingDestinationAction::Skip),
+        ExistingPolicy::Error => {
+            Err(format!("export destination already exists: {}", output.display()).into())
+        }
+        ExistingPolicy::Ask => {
+            let decision = progress
+                .0
+                .ok_or_else(|| io::Error::other("interactive confirmation is required"))?
+                .confirm_overwrite(&format!(
+                    "Overwrite `{}`? [y/N/Always/Never] ",
+                    output.display()
+                ))?;
+            match decision {
+                OverwriteDecision::Yes | OverwriteDecision::Always => {
+                    Ok(ExistingDestinationAction::Overwrite)
+                }
+                OverwriteDecision::No | OverwriteDecision::Never => {
+                    Ok(ExistingDestinationAction::Skip)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3856,6 +3952,273 @@ mod tests {
     }
 
     #[test]
+    fn export_existing_policies_return_outcomes_and_preserve_skipped_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("output.zip");
+        fs::write(&source, b"new contents").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        fs::write(&output, b"keep me").unwrap();
+
+        let outcome = export_archive_with_progress_outcome(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                existing_policy: ExistingPolicy::Skip,
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, ExportOutcome::Skipped);
+        assert_eq!(fs::read(&output).unwrap(), b"keep me");
+
+        let outcome = export_archive_with_progress_outcome(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                existing_policy: ExistingPolicy::Overwrite,
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, ExportOutcome::Exported);
+        assert!(zip::ZipArchive::new(File::open(&output).unwrap()).is_ok());
+
+        fs::write(&output, b"keep me").unwrap();
+        let error = export_archive_with_progress_outcome(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                overwrite: true,
+                existing_policy: ExistingPolicy::Skip,
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be combined"));
+        assert_eq!(fs::read(&output).unwrap(), b"keep me");
+
+        let outcome = export_archive_with_progress_outcome(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, ExportOutcome::Exported);
+        assert!(zip::ZipArchive::new(File::open(&output).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn export_existing_ask_policy_honors_confirmation_and_interactivity() {
+        struct Decide(OverwriteDecision);
+        impl Progress for Decide {
+            fn message(&self, _: &str) {}
+            fn advance(&self, _: u64) {}
+            fn is_interactive(&self) -> bool {
+                true
+            }
+            fn confirm_overwrite(
+                &self,
+                _: &str,
+            ) -> Result<OverwriteDecision, Box<dyn std::error::Error>> {
+                Ok(self.0)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("output.zip");
+        fs::write(&source, b"new contents").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+
+        for (decision, expected) in [
+            (OverwriteDecision::No, ExportOutcome::Skipped),
+            (OverwriteDecision::Never, ExportOutcome::Skipped),
+            (OverwriteDecision::Yes, ExportOutcome::Exported),
+            (OverwriteDecision::Always, ExportOutcome::Exported),
+        ] {
+            fs::write(&output, b"keep me").unwrap();
+            let outcome = export_archive_with_progress_outcome(
+                archive.to_str().unwrap(),
+                &output,
+                ExportOptions {
+                    existing_policy: ExistingPolicy::Ask,
+                    ..Default::default()
+                },
+                &PasswordSet::default(),
+                Some(&Decide(decision)),
+            )
+            .unwrap();
+            assert_eq!(outcome, expected);
+            if expected == ExportOutcome::Skipped {
+                assert_eq!(fs::read(&output).unwrap(), b"keep me");
+            } else {
+                assert!(zip::ZipArchive::new(File::open(&output).unwrap()).is_ok());
+            }
+        }
+
+        fs::write(&output, b"keep me").unwrap();
+        let error = export_archive_with_progress_outcome(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                existing_policy: ExistingPolicy::Ask,
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("interactive terminal"));
+        assert_eq!(fs::read(&output).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn export_collision_policies_match_filesystem_case_sensitivity() {
+        fn contents(output: &Path, name: &str) -> Option<Vec<u8>> {
+            let mut archive = zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
+            let mut entry = archive.by_name(name).ok()?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            Some(bytes)
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("collisions.zar");
+        let mut old = Cursor::new(b"old".to_vec());
+        let mut new = Cursor::new(b"new".to_vec());
+        let mut inputs = [
+            super::super::stream::StreamInput {
+                path: "file.txt",
+                reader: &mut old,
+            },
+            super::super::stream::StreamInput {
+                path: "FILE.txt",
+                reader: &mut new,
+            },
+        ];
+        let mut encoded = Cursor::new(Vec::new());
+        super::super::stream::create_archive_from_readers_with_entries(
+            &mut encoded,
+            &mut inputs,
+            &[],
+            &[],
+            super::super::common::EncodingOptions::default(),
+            None,
+        )
+        .unwrap();
+        fs::write(&archive, encoded.into_inner()).unwrap();
+        let case_sensitive = super::super::extract::is_case_sensitive(directory.path()).unwrap();
+
+        for policy in [
+            CollisionPolicy::Error,
+            CollisionPolicy::First,
+            CollisionPolicy::Latest,
+            CollisionPolicy::Rename,
+        ] {
+            let output = directory.path().join(format!("{policy:?}.zip"));
+            let result = export_archive_with_progress_outcome(
+                archive.to_str().unwrap(),
+                &output,
+                ExportOptions {
+                    collision_policy: policy,
+                    ..Default::default()
+                },
+                &PasswordSet::default(),
+                None,
+            );
+            if case_sensitive {
+                assert_eq!(result.unwrap(), ExportOutcome::Exported);
+                assert_eq!(contents(&output, "file.txt").unwrap(), b"old");
+                assert_eq!(contents(&output, "FILE.txt").unwrap(), b"new");
+                continue;
+            }
+            match policy {
+                CollisionPolicy::Error => {
+                    assert!(result.is_err());
+                    assert!(!output.exists());
+                }
+                CollisionPolicy::First => {
+                    assert_eq!(result.unwrap(), ExportOutcome::Exported);
+                    assert_eq!(contents(&output, "file.txt").unwrap(), b"old");
+                    assert!(contents(&output, "FILE.txt").is_none());
+                }
+                CollisionPolicy::Latest => {
+                    assert_eq!(result.unwrap(), ExportOutcome::Exported);
+                    assert_eq!(contents(&output, "FILE.txt").unwrap(), b"new");
+                    assert!(contents(&output, "file.txt").is_none());
+                }
+                CollisionPolicy::Rename => {
+                    assert_eq!(result.unwrap(), ExportOutcome::Exported);
+                    assert_eq!(contents(&output, "file.txt").unwrap(), b"old");
+                    assert_eq!(contents(&output, "FILE (1).txt").unwrap(), b"new");
+                }
+                CollisionPolicy::Ask => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn export_existing_policy_rechecks_destination_before_publication() {
+        struct Race(PathBuf);
+        impl Progress for Race {
+            fn message(&self, _: &str) {}
+            fn advance(&self, _: u64) {}
+            fn start_phase(&self, message: &str, _: u64) {
+                if message == "Writing ZIP archive" {
+                    fs::write(&self.0, b"raced destination").unwrap();
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("output.zip");
+        fs::write(&source, b"new contents").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+
+        let outcome = export_archive_with_progress_outcome(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                existing_policy: ExistingPolicy::Skip,
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            Some(&Race(output.clone())),
+        )
+        .unwrap();
+        assert_eq!(outcome, ExportOutcome::Skipped);
+        assert_eq!(fs::read(&output).unwrap(), b"raced destination");
+    }
+
+    #[test]
     fn rar_copy_method_stores_members() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.txt");
@@ -4293,13 +4656,12 @@ mod tests {
             )
             .contains("does not support password")
         );
-        assert!(validate_export_paths(archive.to_str().unwrap(), &archive, true).is_err());
-        assert!(validate_export_paths(archive.to_str().unwrap(), directory.path(), true).is_err());
+        assert!(validate_export_paths(archive.to_str().unwrap(), &archive).is_err());
+        assert!(validate_export_paths(archive.to_str().unwrap(), directory.path()).is_err());
         assert!(
             validate_export_paths(
                 archive.to_str().unwrap(),
                 &directory.path().join("absent/output.zip"),
-                false
             )
             .is_err()
         );
