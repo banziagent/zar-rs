@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 from scripts import benchmark_extract_create as benchmark
 
@@ -453,10 +454,36 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertIn("highlighted", chart)
         self.assertIn("dimmed", chart)
         self.assertIn("RAM (GiB)", chart)
-        self.assertIn('class="resource-line" data-tool=', chart)
+        self.assertIn('class="resource-line ram-line" data-tool=', chart)
         self.assertIn("points=", chart)
-        self.assertIn('<circle class="resource-line"', chart)
-        self.assertIn("querySelectorAll('.bar-row, .resource-line')", chart)
+        self.assertIn('<circle class="resource-line ram-line"', chart)
+        self.assertIn(
+            "querySelectorAll('.bar-row, .resource-line, .ram-legend-entry')", chart
+        )
+        self.assertIn(
+            "querySelectorAll('.bar-row, .ram-line, .ram-legend-entry')", chart
+        )
+        root = ET.fromstring(chart)
+        lines = [
+            element
+            for element in root.iter()
+            if "ram-line" in element.attrib.get("class", "").split()
+        ]
+        legends = [
+            element
+            for element in root.iter()
+            if "ram-legend-entry" in element.attrib.get("class", "").split()
+        ]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(legends), 2)
+        self.assertEqual(
+            {element.attrib["data-series"] for element in lines},
+            {element.attrib["data-series"] for element in legends},
+        )
+        for element in lines + legends:
+            self.assertEqual(element.attrib["tabindex"], "0")
+            self.assertEqual(element.attrib["role"], "img")
+            self.assertTrue(element.attrib["aria-label"])
         self.assertIn(
             "No RAM samples recorded", benchmark.svg_chart([], [], 0)
         )
@@ -467,6 +494,60 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             benchmark.Result("extract", "rar", "rar (extract fallback)").tool_id,
             "rar",
         )
+
+    def test_svg_ram_legend_wraps_and_expands_panel(self) -> None:
+        results = [
+            benchmark.Result(
+                "create",
+                "zip",
+                f"native: tool{index}",
+                status="ok",
+                seconds=[1.0],
+                archive_bytes=benchmark.MIB,
+            )
+            for index in range(4)
+        ]
+        samples = [
+            benchmark.MemorySample(0, 0.1, 1024**3),
+            benchmark.MemorySample(0, 1.1, 2 * 1024**3),
+        ]
+        results[0].memory_samples.extend(samples)
+        single_row = ET.fromstring(benchmark.svg_chart(results, [], 4 * benchmark.MIB))
+        for result in results[1:]:
+            result.memory_samples.extend(samples)
+        chart = benchmark.svg_chart(results, [], 4 * benchmark.MIB)
+        root = ET.fromstring(chart)
+
+        self.assertEqual(
+            int(root.attrib["height"]) - int(single_row.attrib["height"]), 24
+        )
+        legends = [
+            element
+            for element in root.iter()
+            if "ram-legend-entry" in element.attrib.get("class", "").split()
+        ]
+        self.assertEqual(len(legends), 4)
+        hit_areas = [
+            element
+            for element in root.iter()
+            if element.attrib.get("class") == "legend-hit-area"
+        ]
+        self.assertEqual(len({element.attrib["y"] for element in hit_areas}), 2)
+        for area in hit_areas:
+            bottom = float(area.attrib["y"]) + float(area.attrib["height"])
+            self.assertLessEqual(bottom, int(root.attrib["height"]))
+        next_heading = next(
+            element
+            for element in root.iter()
+            if element.attrib.get("class") == "heading"
+            and element.text == "RAM during extraction"
+        )
+        heading_top = float(next_heading.attrib["y"]) - 19
+        legend_bottom = max(
+            float(area.attrib["y"]) + float(area.attrib["height"])
+            for area in hit_areas
+        )
+        self.assertGreaterEqual(heading_top - legend_bottom, 8)
 
     def test_markdown_reports_measurements_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

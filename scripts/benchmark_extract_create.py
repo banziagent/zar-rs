@@ -671,10 +671,15 @@ def svg_chart(
             parts.append("</g>")
         return "\n".join(parts)
 
-    def memory_panel(title: str, y: int, items: list[Result]) -> str:
-        series = [
-            (item, _memory_series(item)) for item in items if item.status == "ok"
-        ]
+    def memory_panel(
+        title: str, y: int, items: list[Result], panel_id: str
+    ) -> tuple[str, int]:
+        series: list[tuple[Result, list[tuple[float, float]]]] = []
+        for item in items:
+            if item.status == "ok":
+                samples = _memory_series(item)
+                if samples:
+                    series.append((item, samples))
         all_values = [
             value for _, samples in series for _, value in samples
         ]
@@ -688,7 +693,7 @@ def svg_chart(
                 f'<text x="{plot_x}" y="{chart_top + chart_height // 2}" '
                 'class="axis">No RAM samples recorded</text>'
             )
-            return "\n".join(parts)
+            return "\n".join(parts), 250
 
         max_time = max(
             elapsed for _, samples in series for elapsed, _ in samples
@@ -716,9 +721,9 @@ def svg_chart(
                 f'class="axis">{max_time * tick / 4:.1f}s</text>'
             )
 
-        for item, samples in series:
-            if not samples:
-                continue
+        for index, (item, samples) in enumerate(series):
+            series_id = f"{panel_id}-{index}"
+            label = f"{item.archive_format} / {item.tool}"
 
             def _to_px(elapsed: float, value: float) -> tuple[int, int]:
                 x = plot_x + int(plot_width * elapsed / max_time)
@@ -734,26 +739,59 @@ def svg_chart(
             if len(samples) == 1:
                 x, y = _to_px(*samples[0])
                 parts.append(
-                    f'<circle class="resource-line" data-tool="{html.escape(item.tool_id)}" '
-                    f'cx="{x}" cy="{y}" r="4" fill="{color}" stroke="{color}"/>'
+                    f'<circle class="resource-line ram-line" data-tool="{html.escape(item.tool_id)}" '
+                    f'data-series="{series_id}" tabindex="0" role="img" '
+                    f'aria-label="{html.escape(label)}" cx="{x}" cy="{y}" r="4" '
+                    f'fill="{color}" stroke="{color}"/>'
                 )
             else:
                 parts.append(
-                    f'<polyline class="resource-line" data-tool="{html.escape(item.tool_id)}" '
-                    f'points="{points}" fill="none" stroke="{color}" '
-                    f'stroke-width="1.5" stroke-dasharray="{dash}"/>'
+                    f'<polyline class="resource-line ram-line" data-tool="{html.escape(item.tool_id)}" '
+                    f'data-series="{series_id}" tabindex="0" role="img" '
+                    f'aria-label="{html.escape(label)}" points="{points}" fill="none" '
+                    f'stroke="{color}" stroke-width="1.5" stroke-dasharray="{dash}"/>'
                 )
-        parts.append(
-            f'<text x="{plot_x}" y="{chart_bottom + 36}" class="axis" font-weight="600">'
-            "Line colour = archive format; dashed = zarc, solid = native tools</text>"
-        )
-        return "\n".join(parts)
+
+        legend_columns = 3
+        legend_column_width = (width - plot_x - 24) // legend_columns
+        legend_row_height = 24
+        parts.append(f'<g class="ram-legend" role="group" aria-label="{html.escape(title)} legend">')
+        for index, (item, _) in enumerate(series):
+            row, column = divmod(index, legend_columns)
+            entry_x = plot_x + column * legend_column_width
+            entry_y = chart_bottom + 40 + row * legend_row_height
+            series_id = f"{panel_id}-{index}"
+            label = f"{item.archive_format} / {item.tool}"
+            color = colors.get(item.archive_format.split(" ", 1)[0], "#64748b")
+            dash = "6,3" if item.tool_id == "zarc" else ""
+            parts.append(
+                f'<g class="ram-legend-entry" data-tool="{html.escape(item.tool_id)}" '
+                f'data-series="{series_id}" tabindex="0" role="img" '
+                f'aria-label="{html.escape(label)}">'
+            )
+            parts.append(f"<title>{html.escape(label)}</title>")
+            parts.append(
+                f'<rect class="legend-hit-area" x="{entry_x}" y="{entry_y - 15}" '
+                f'width="{legend_column_width - 8}" height="22" rx="2" fill="transparent"/>'
+            )
+            parts.append(
+                f'<line x1="{entry_x + 6}" y1="{entry_y - 4}" x2="{entry_x + 28}" '
+                f'y2="{entry_y - 4}" stroke="{color}" stroke-width="2" '
+                f'stroke-dasharray="{dash}"/>'
+            )
+            parts.append(
+                f'<text x="{entry_x + 36}" y="{entry_y}" class="axis legend-label">'
+                f"{html.escape(label)}</text>"
+            )
+            parts.append("</g>")
+        parts.append("</g>")
+        legend_rows = (len(series) + legend_columns - 1) // legend_columns
+        panel_height = 270 + max(0, legend_rows - 1) * legend_row_height
+        return "\n".join(parts), panel_height
 
     create_panel_height = 80 + row_height * len(create_results)
     extract_panel_height = 80 + row_height * len(extract_results)
     resource_y = top + create_panel_height * 2 + extract_panel_height + 10
-    memory_panel_height = 250
-    height = resource_y + memory_panel_height * 2 + 40
     size_panel = chart_panel("Archive size", "MiB", top, create_results, "size")
     creation_panel = chart_panel(
         "Creation time", "s", top + create_panel_height, create_results, "time"
@@ -765,10 +803,16 @@ def svg_chart(
         extract_results,
         "time",
     )
-    creation_ram_panel = memory_panel("RAM during creation", resource_y, create_results)
-    extraction_ram_panel = memory_panel(
-        "RAM during extraction", resource_y + memory_panel_height, extract_results
+    creation_ram_panel, creation_ram_height = memory_panel(
+        "RAM during creation", resource_y, create_results, "creation"
     )
+    extraction_ram_panel, extraction_ram_height = memory_panel(
+        "RAM during extraction",
+        resource_y + creation_ram_height,
+        extract_results,
+        "extraction",
+    )
+    height = resource_y + creation_ram_height + extraction_ram_height + 40
     operating_system = platform.platform()
     cpu_summary = (
         f"CPU: {platform.processor() or platform.machine()} "
@@ -788,18 +832,23 @@ def svg_chart(
     ]
     interactive_script = """<script><![CDATA[
 (() => {
-  const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line'));
+  const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line, .ram-legend-entry'));
+  const interactives = Array.from(document.querySelectorAll('.bar-row, .ram-line, .ram-legend-entry'));
   const clear = () => rows.forEach(row => row.classList.remove('highlighted', 'dimmed'));
-  const highlight = tool => rows.forEach(row => {
-    const match = row.getAttribute('data-tool') === tool;
+  const highlight = (tool, series) => rows.forEach(row => {
+    const match = series === null
+      ? row.getAttribute('data-tool') === tool
+      : row.getAttribute('data-series') === series;
     row.classList.toggle('highlighted', match);
     row.classList.toggle('dimmed', !match);
   });
-  document.querySelectorAll('.bar-row').forEach(row => {
+  interactives.forEach(row => {
     const tool = row.getAttribute('data-tool');
-    row.addEventListener('mouseenter', () => highlight(tool));
+    const series = row.getAttribute('data-series');
+    const activate = () => highlight(tool, series);
+    row.addEventListener('mouseenter', activate);
     row.addEventListener('mouseleave', clear);
-    row.addEventListener('focus', () => highlight(tool));
+    row.addEventListener('focus', activate);
     row.addEventListener('blur', clear);
   });
 })();
@@ -821,12 +870,14 @@ def svg_chart(
   .axis { font-size: 11px; fill: #64748b; }
   .value { font-size: 12px; font-weight: 600; }
   .grid { stroke: #dbe3ee; stroke-width: 1; }
-  .bar-row, .resource-line { transition: opacity 120ms ease; }
-  .bar-row.dimmed, .resource-line.dimmed { opacity: 0.18; }
+  .bar-row, .resource-line, .ram-legend-entry { transition: opacity 120ms ease; }
+  .bar-row.dimmed, .resource-line.dimmed, .ram-legend-entry.dimmed { opacity: 0.18; }
   .bar-row.highlighted .bar, .bar-row:focus .bar { stroke: #172033; stroke-width: 2; }
   .bar-row.highlighted .value { font-weight: 700; }
-  .bar-row:focus { outline: none; }
-  .resource-line.highlighted { stroke-width: 3; opacity: 1; }
+  .bar-row:focus, .ram-line:focus, .ram-legend-entry:focus { outline: none; }
+  .resource-line.highlighted, .ram-line:focus { stroke-width: 3; opacity: 1; }
+  .ram-legend-entry.highlighted .legend-label, .ram-legend-entry:focus .legend-label { font-weight: 700; fill: #172033; }
+  .ram-legend-entry.highlighted .legend-hit-area, .ram-legend-entry:focus .legend-hit-area { stroke: #172033; stroke-width: 1.5; }
 </style>
 <rect width="100%" height="100%" fill="#ffffff"/>
 """

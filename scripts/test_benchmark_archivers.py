@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, patch
 from urllib.parse import unquote
+from xml.etree import ElementTree as ET
 
 import pytest
 
@@ -1447,6 +1448,96 @@ def test_archive_size_chart_with_one_cache(cache, failed) -> None:
     assert " - cold" not in archive_panel
 
 
+def test_ram_chart_legends_pair_with_lines_and_wrap() -> None:
+    def make_results(sampled: int) -> list[dict[str, object]]:
+        results = []
+        for index, method in enumerate(("tar", "zip", "7z", "rar")):
+            resources = (
+                [(0.1, 10.0, 1.0), (1.1, 20.0, 2.0)] if index < sampled else []
+            )
+            results.append(
+                {
+                    "method": method,
+                    "encrypted": bool(index % 2),
+                    "cache": "hot" if index < 2 else "cold",
+                    "archive_bytes": 1024 * 1024,
+                    "compression_min_seconds": 1,
+                    "compression_max_seconds": 2,
+                    "extraction_min_seconds": 1,
+                    "extraction_max_seconds": 2,
+                    "partial_extraction_min_seconds": 1,
+                    "partial_extraction_max_seconds": 2,
+                    "failures": [],
+                    "compression_resources": resources,
+                    "extraction_resources": resources,
+                }
+            )
+        return results
+
+    hardware = benchmark_archivers.BenchmarkHardware("Linux", "CPU", ())
+    single_row = ET.fromstring(
+        benchmark_archivers.svg_chart(make_results(1), 1024 * 1024, hardware)
+    )
+    root = ET.fromstring(
+        benchmark_archivers.svg_chart(make_results(4), 1024 * 1024, hardware)
+    )
+    assert int(root.attrib["height"]) - int(single_row.attrib["height"]) == 48
+
+    lines = [
+        element
+        for element in root.iter()
+        if "ram-line" in element.attrib.get("class", "").split()
+    ]
+    legends = [
+        element
+        for element in root.iter()
+        if "ram-legend-entry" in element.attrib.get("class", "").split()
+    ]
+    assert len(lines) == len(legends) == 8
+    line_series = {element.attrib["data-series"] for element in lines}
+    assert len(line_series) == 8
+    assert line_series == {element.attrib["data-series"] for element in legends}
+    for element in lines + legends:
+        assert element.attrib["tabindex"] == "0"
+        assert element.attrib["role"] == "img"
+        assert element.attrib["aria-label"]
+    labels = {element.attrib["aria-label"] for element in legends}
+    assert "tar - plain - hot" in labels
+    assert "zip - encrypted - hot" in labels
+    assert "7z - plain - cold" in labels
+    assert "rar - encrypted - cold" in labels
+
+    cpu_lines = [
+        element
+        for element in root.iter()
+        if element.attrib.get("class") == "resource-line"
+    ]
+    assert len(cpu_lines) == 8
+    assert all("data-series" not in element.attrib for element in cpu_lines)
+    hit_areas = [
+        element
+        for element in root.iter()
+        if element.attrib.get("class") == "legend-hit-area"
+    ]
+    assert len(hit_areas) == 8
+    for area in hit_areas:
+        bottom = float(area.attrib["y"]) + float(area.attrib["height"])
+        assert bottom <= int(root.attrib["height"])
+    next_heading = next(
+        element
+        for element in root.iter()
+        if element.attrib.get("class") == "heading"
+        and element.text == "CPU during extraction"
+    )
+    heading_top = float(next_heading.attrib["y"]) - 19
+    legend_bottom = max(
+        float(area.attrib["y"]) + float(area.attrib["height"])
+        for area in hit_areas
+        if float(area.attrib["y"]) < float(next_heading.attrib["y"])
+    )
+    assert heading_top - legend_bottom >= 8
+
+
 def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -> None:
     report_path, chart_path = benchmark_archivers.benchmark_result_paths("linux-4.0.1", "CPU", tmp_path)
     monkeypatch.setattr(benchmark_archivers, "BENCHMARKS_DIR", tmp_path)
@@ -1506,6 +1597,16 @@ def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -
     assert "CPU &amp; RAM" not in chart
     assert 'class="bar-row" data-tool="tar"' in chart
     assert 'class="resource-line" data-tool="tar"' in chart
+    assert (
+        'class="resource-line ram-line" data-tool="tar" '
+        'data-series="ram-compression-0"' in chart
+    )
+    assert (
+        'class="ram-legend-entry" data-tool="tar" '
+        'data-series="ram-compression-0"' in chart
+    )
+    assert "ram-extraction-0" not in chart
+    assert "querySelectorAll('.bar-row, .ram-line, .ram-legend-entry')" in chart
     assert "mouseenter" in chart
     assert "focus" in chart
     assert "highlighted" in chart

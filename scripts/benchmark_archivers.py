@@ -1726,9 +1726,6 @@ def svg_chart(
     bar_panel_height = 80 + row_height * len(results)
     top = 120
     ts_panel_height = 250
-    height = (
-        top + archive_panel_height + bar_panel_height * 3 + ts_panel_height * 4 + 40
-    )
     multiple_caches = len({item["cache"] for item in results}) > 1
     colors = {
         "zarlib": "#2563eb",
@@ -1839,7 +1836,8 @@ def svg_chart(
         metric_name: str,
         unit: str,
         y: int,
-    ) -> str:
+        series_prefix: str | None = None,
+    ) -> tuple[str, int]:
         """Draw one metric's time-series data for a benchmark phase."""
         parts = [
             f'<text x="24" y="{y}" class="heading">{html.escape(title)}</text>',
@@ -1863,7 +1861,7 @@ def svg_chart(
                 f'<text x="{plot_x}" y="{chart_top + chart_height // 2}" '
                 f'class="axis">No resource data recorded</text>'
             )
-            return "\n".join(parts)
+            return "\n".join(parts), ts_panel_height
 
         max_time = max(max_time, 1.0)
         value_max = max(max(all_values), 1.0 if metric_index == 1 else 0.1)
@@ -1895,7 +1893,7 @@ def svg_chart(
                 f'class="axis">{max_time * tick / 4:.1f}s</text>'
             )
 
-        for item in results:
+        for index, item in enumerate(results):
             samples = item.get(resource_key, [])
             if not samples:
                 continue
@@ -1903,6 +1901,17 @@ def svg_chart(
             color = colors.get(method, "#666")
             encrypted = bool(item["encrypted"])
             dash = "6,3" if encrypted else ""
+            label = f"{method} - {'encrypted' if encrypted else 'plain'}"
+            if multiple_caches:
+                label += f" - {item['cache']}"
+            line_class = "resource-line"
+            interaction = ""
+            if series_prefix is not None:
+                line_class += " ram-line"
+                interaction = (
+                    f' data-series="{series_prefix}-{index}" tabindex="0" role="img"'
+                    f' aria-label="{html.escape(label)}"'
+                )
 
             def _to_px(t: float, value: float) -> tuple[int, int]:
                 x = plot_x + int(plot_width * t / max_time) if max_time > 0 else plot_x
@@ -1915,18 +1924,61 @@ def svg_chart(
                 for sample in samples
             )
             parts.append(
-                f'<polyline class="resource-line" data-tool="{html.escape(method)}" points="{points}" fill="none" stroke="{color}" '
+                f'<polyline class="{line_class}" data-tool="{html.escape(method)}"'
+                f'{interaction} points="{points}" fill="none" stroke="{color}" '
                 f'stroke-width="1.5" stroke-dasharray="{dash}"/>'
             )
 
-        legend_x = plot_x
-        legend_y = chart_bottom + 36
-        parts.append(
-            f'<text x="{legend_x}" y="{legend_y}" class="axis" font-weight="600">'
-            f"Line colour = archive format; solid = plain, dashed = encrypted</text>"
-        )
+        if series_prefix is None:
+            parts.append(
+                f'<text x="{plot_x}" y="{chart_bottom + 36}" class="axis" font-weight="600">'
+                "Line colour = archive format; solid = plain, dashed = encrypted</text>"
+            )
+            return "\n".join(parts), ts_panel_height
 
-        return "\n".join(parts)
+        legend_columns = 3
+        legend_column_width = (width - plot_x - 24) // legend_columns
+        legend_row_height = 24
+        parts.append(f'<g class="ram-legend" role="group" aria-label="{html.escape(title)} legend">')
+        legend_index = 0
+        for index, item in enumerate(results):
+            if not item.get(resource_key, []):
+                continue
+            row, column = divmod(legend_index, legend_columns)
+            entry_x = plot_x + column * legend_column_width
+            entry_y = chart_bottom + 40 + row * legend_row_height
+            method = str(item["method"])
+            color = colors.get(method, "#666")
+            encrypted = bool(item["encrypted"])
+            dash = "6,3" if encrypted else ""
+            label = f"{method} - {'encrypted' if encrypted else 'plain'}"
+            if multiple_caches:
+                label += f" - {item['cache']}"
+            parts.append(
+                f'<g class="ram-legend-entry" data-tool="{html.escape(method)}" '
+                f'data-series="{series_prefix}-{index}" tabindex="0" role="img" '
+                f'aria-label="{html.escape(label)}">'
+            )
+            parts.append(f"<title>{html.escape(label)}</title>")
+            parts.append(
+                f'<rect class="legend-hit-area" x="{entry_x}" y="{entry_y - 15}" '
+                f'width="{legend_column_width - 8}" height="22" rx="2" fill="transparent"/>'
+            )
+            parts.append(
+                f'<line x1="{entry_x + 6}" y1="{entry_y - 4}" x2="{entry_x + 28}" '
+                f'y2="{entry_y - 4}" stroke="{color}" stroke-width="2" '
+                f'stroke-dasharray="{dash}"/>'
+            )
+            parts.append(
+                f'<text x="{entry_x + 36}" y="{entry_y}" class="axis legend-label">'
+                f"{html.escape(label)}</text>"
+            )
+            parts.append("</g>")
+            legend_index += 1
+        parts.append("</g>")
+        legend_rows = (legend_index + legend_columns - 1) // legend_columns
+        panel_height = ts_panel_height + 20 + max(0, legend_rows - 1) * legend_row_height
+        return "\n".join(parts), panel_height
 
     archive_panel = chart_panel(
         "Archive size",
@@ -1962,40 +2014,35 @@ def svg_chart(
         maximum_key="partial_extraction_max_seconds",
     )
     resources_y = top + archive_panel_height + bar_panel_height * 3 + 10
-    resource_panels = [
-        _resource_panel(
-            "CPU during compression",
-            "compression_resources",
-            1,
-            "CPU",
-            "%",
-            resources_y,
-        ),
-        _resource_panel(
+    resource_panels: list[str] = []
+    next_resource_y = resources_y
+    resource_specs = [
+        ("CPU during compression", "compression_resources", 1, "CPU", "%", None),
+        (
             "RAM during compression",
             "compression_resources",
             2,
             "RAM",
             "GiB",
-            resources_y + ts_panel_height,
+            "ram-compression",
         ),
-        _resource_panel(
-            "CPU during extraction",
-            "extraction_resources",
-            1,
-            "CPU",
-            "%",
-            resources_y + ts_panel_height * 2,
-        ),
-        _resource_panel(
+        ("CPU during extraction", "extraction_resources", 1, "CPU", "%", None),
+        (
             "RAM during extraction",
             "extraction_resources",
             2,
             "RAM",
             "GiB",
-            resources_y + ts_panel_height * 3,
+            "ram-extraction",
         ),
     ]
+    for title, key, index, name, unit, prefix in resource_specs:
+        panel, panel_height = _resource_panel(
+            title, key, index, name, unit, next_resource_y, series_prefix=prefix
+        )
+        resource_panels.append(panel)
+        next_resource_y += panel_height
+    height = next_resource_y + 40
     # Removed extraneous closing parenthesis
     metadata = [
         '<text x="24" y="24" class="heading">Benchmark system</text>',
@@ -2012,18 +2059,23 @@ def svg_chart(
     )
     interactive_script = """<script><![CDATA[
 (() => {
-  const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line'));
+  const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line, .ram-legend-entry'));
+  const interactives = Array.from(document.querySelectorAll('.bar-row, .ram-line, .ram-legend-entry'));
   const clear = () => rows.forEach(row => row.classList.remove('highlighted', 'dimmed'));
-  const highlight = tool => rows.forEach(row => {
-    const match = row.getAttribute('data-tool') === tool;
+  const highlight = (tool, series) => rows.forEach(row => {
+    const match = series === null
+      ? row.getAttribute('data-tool') === tool
+      : row.getAttribute('data-series') === series;
     row.classList.toggle('highlighted', match);
     row.classList.toggle('dimmed', !match);
   });
-  document.querySelectorAll('.bar-row').forEach(row => {
+  interactives.forEach(row => {
     const tool = row.getAttribute('data-tool');
-    row.addEventListener('mouseenter', () => highlight(tool));
+    const series = row.getAttribute('data-series');
+    const activate = () => highlight(tool, series);
+    row.addEventListener('mouseenter', activate);
     row.addEventListener('mouseleave', clear);
-    row.addEventListener('focus', () => highlight(tool));
+    row.addEventListener('focus', activate);
     row.addEventListener('blur', clear);
   });
 })();
@@ -2047,12 +2099,14 @@ def svg_chart(
   .axis { font-size: 11px; fill: #64748b; }
   .value { font-size: 12px; font-weight: 600; }
   .grid { stroke: #dbe3ee; stroke-width: 1; }
-  .bar-row, .resource-line { transition: opacity 120ms ease; }
-  .bar-row.dimmed, .resource-line.dimmed { opacity: 0.18; }
+  .bar-row, .resource-line, .ram-legend-entry { transition: opacity 120ms ease; }
+  .bar-row.dimmed, .resource-line.dimmed, .ram-legend-entry.dimmed { opacity: 0.18; }
   .bar-row.highlighted .bar, .bar-row:focus .bar { stroke: #172033; stroke-width: 2; }
   .bar-row.highlighted .value { font-weight: 700; }
-  .bar-row:focus { outline: none; }
-  .resource-line.highlighted { stroke-width: 3; opacity: 1; }
+  .bar-row:focus, .ram-line:focus, .ram-legend-entry:focus { outline: none; }
+  .resource-line.highlighted, .ram-line:focus { stroke-width: 3; opacity: 1; }
+  .ram-legend-entry.highlighted .legend-label, .ram-legend-entry:focus .legend-label { font-weight: 700; fill: #172033; }
+  .ram-legend-entry.highlighted .legend-hit-area, .ram-legend-entry:focus .legend-hit-area { stroke: #172033; stroke-width: 1.5; }
 </style>
 <rect width="100%" height="100%" fill="#ffffff"/>
 """

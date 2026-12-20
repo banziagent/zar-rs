@@ -94,8 +94,9 @@ the unaveraged peak. Short operations may not produce an RSS sample.
 Open the interactive chart directly from the report link, or through the embedded
 SVG object where supported. Hovering over or keyboard-focusing a bar highlights
 other results for the same tool and dims unrelated results; leaving or blurring
-the bar clears the highlight. A static Markdown image does not execute the SVG's
-JavaScript.
+the bar clears the highlight. RAM lines have wrapped, keyboard-focusable legends;
+hovering or focusing either a line or its legend entry highlights that series in
+both places. A static Markdown image does not execute the SVG's JavaScript.
 
 Before preparing the source tree or running any benchmark, it checks for
 `zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`. If any are missing, it prints
@@ -216,8 +217,10 @@ Report tables bold the smallest archive, the lowest timing minima and maxima
 All ties are highlighted; failed and unavailable measurements are excluded.
 The SVG charts are interactive when opened directly or embedded as an object:
 hovering over or keyboard-focusing a bar highlights other results for the same
-archiver across the bar and resource panels and dims unrelated results. Use the
-report's direct chart link if your Markdown viewer blocks SVG JavaScript.
+archiver across the bar and resource panels and dims unrelated results. RAM
+panels also have wrapped, keyboard-focusable legends; hovering or focusing a
+line or its legend entry highlights that series in both places. Use the report's
+direct chart link if your Markdown viewer blocks SVG JavaScript.
 
 Console progress includes the current benchmark run and total, compression,
 full and selected-file extraction, verification, and the completed percentage.
