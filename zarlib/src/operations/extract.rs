@@ -7144,7 +7144,7 @@ mod tests {
         let blocks: Vec<_> = sources
             .values()
             .map(|source| {
-                assert!(source.entry.offset_in_block.is_none());
+                assert!(source.entry.offset_in_block.is_some());
                 assert_eq!(source.blocks.len(), 1);
                 source.blocks[0].offset
             })

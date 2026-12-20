@@ -1172,7 +1172,7 @@ fn pipeline_groups_empty_tiny_small_and_big_files_properly() {
     let detailed_info =
         crate::operations::info_archive_with_blocks(archive_path.to_str().unwrap(), true).unwrap();
     let blocks = &detailed_info[0].blocks;
-    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks.len(), 4);
     for group in ["tiny files", "small files", "big files"] {
         assert!(
             blocks
@@ -1188,18 +1188,6 @@ fn pipeline_groups_empty_tiny_small_and_big_files_properly() {
 
     let toc =
         crate::operations::load_toc_through(archive_path.to_str().unwrap(), None, None).unwrap();
-    let tiny_block_index = match toc.get(&crate::ArchivePath::new("tiny1.bin").unwrap()) {
-        Some(crate::TocEntry::File(file)) => file.block_indices[0],
-        _ => panic!("missing tiny1 entry"),
-    };
-    assert_eq!(
-        blocks
-            .iter()
-            .find(|block| block.index == tiny_block_index)
-            .unwrap()
-            .file_count,
-        2
-    );
     let empty_entry = match toc.get(&crate::ArchivePath::new("empty.bin").unwrap()) {
         Some(crate::TocEntry::File(f)) => f.clone(),
         _ => panic!("missing empty entry"),
@@ -1219,7 +1207,9 @@ fn pipeline_groups_empty_tiny_small_and_big_files_properly() {
     assert_eq!(tiny1_entry.size, 4);
     assert_eq!(tiny1_entry.block_indices.len(), 1);
     assert_eq!(tiny1_entry.checksum, None);
+    assert!(tiny1_entry.offset_in_block.is_some());
     assert_eq!(tiny1_entry.block_indices, tiny2_entry.block_indices);
+    assert_eq!(tiny1_entry.offset_in_block, tiny2_entry.offset_in_block);
 
     let small_entry = match toc.get(&crate::ArchivePath::new("small.bin").unwrap()) {
         Some(crate::TocEntry::File(f)) => f.clone(),
@@ -1254,10 +1244,16 @@ fn pipeline_groups_empty_tiny_small_and_big_files_properly() {
             || small2_entry.block_indices == small3_entry.block_indices
     );
     for block_index in small_block_indices {
-        let expected_count = [&small_entry, &small2_entry, &small3_entry]
-            .into_iter()
-            .filter(|entry| entry.block_indices[0] == block_index)
-            .count() as u64;
+        let expected_count = [
+            &small_entry,
+            &small2_entry,
+            &small3_entry,
+            &tiny1_entry,
+            &tiny2_entry,
+        ]
+        .into_iter()
+        .filter(|entry| entry.block_indices[0] == block_index)
+        .count() as u64;
         let block = blocks
             .iter()
             .find(|block| block.index == block_index)
@@ -1282,6 +1278,8 @@ fn pipeline_groups_empty_tiny_small_and_big_files_properly() {
         0,
     )
     .unwrap();
+    assert_eq!(extracted.get("tiny1.bin").unwrap(), b"1234");
+    assert_eq!(extracted.get("tiny2.bin").unwrap(), b"1234");
     assert_eq!(extracted.get("small.bin").unwrap(), b"hello small world");
     assert_eq!(extracted.get("small2.bin").unwrap(), b"second 99");
     assert_eq!(extracted.get("small3.bin").unwrap(), b"another small one");

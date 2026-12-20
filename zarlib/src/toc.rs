@@ -83,15 +83,20 @@ pub struct FileEntry {
     pub source_commit: Option<[u8; 4]>,
 }
 
+pub(crate) fn block_indices_are_unique(block_indices: &[u32]) -> bool {
+    // Pipeline-generated indices are strictly increasing, so the common case
+    // needs neither an allocation nor a sort. Preserve support for unsorted
+    // unique indices from existing callers with a hash-based fallback.
+    if block_indices.windows(2).all(|pair| pair[0] < pair[1]) {
+        return true;
+    }
+    let mut seen = HashSet::with_capacity(block_indices.len());
+    block_indices.iter().all(|index| seen.insert(*index))
+}
+
 impl FileEntry {
     pub fn new(size: u64, block_indices: Vec<u32>) -> Result<Self, TocError> {
-        if (size == 0) != block_indices.is_empty() {
-            return Err(TocError::InvalidFileBlocks);
-        }
-        let mut unique = block_indices.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        if unique.len() != block_indices.len() {
+        if (size == 0) != block_indices.is_empty() || !block_indices_are_unique(&block_indices) {
             return Err(TocError::InvalidFileBlocks);
         }
         Ok(Self {
@@ -293,7 +298,17 @@ impl Toc {
         commit: [u8; 4],
         changes: &[TocChange],
     ) -> Result<(), TocError> {
-        self.apply_archive_commit_inner(commit, changes, false, true)
+        self.apply_archive_commit_inner(commit, changes, false, true, true)
+    }
+
+    /// Replays a commit into a locally owned TOC. The caller discards the TOC
+    /// on error, so cloning the complete map for atomicity is unnecessary.
+    pub(crate) fn apply_archive_commit_replay(
+        &mut self,
+        commit: [u8; 4],
+        changes: &[TocChange],
+    ) -> Result<(), TocError> {
+        self.apply_archive_commit_inner(commit, changes, false, true, false)
     }
 
     pub(crate) fn apply_overlay_commit(
@@ -301,7 +316,7 @@ impl Toc {
         commit: [u8; 4],
         changes: &[TocChange],
     ) -> Result<(), TocError> {
-        self.apply_archive_commit_inner(commit, changes, true, true)
+        self.apply_archive_commit_inner(commit, changes, true, true, true)
     }
 
     pub(crate) fn apply_selected_archive_commit(
@@ -310,7 +325,7 @@ impl Toc {
         changes: &[TocChange],
         selected: bool,
     ) -> Result<(), TocError> {
-        self.apply_archive_commit_inner(commit, changes, false, selected)
+        self.apply_archive_commit_inner(commit, changes, false, selected, true)
     }
 
     fn apply_archive_commit_inner(
@@ -319,6 +334,7 @@ impl Toc {
         changes: &[TocChange],
         allow_overlay_collision: bool,
         selected: bool,
+        atomic: bool,
     ) -> Result<(), TocError> {
         let collision = self.sources.contains_key(&commit);
         if collision && !allow_overlay_collision {
@@ -347,7 +363,11 @@ impl Toc {
             }
         }
         if selected {
-            self.apply_commit(changes)?;
+            if atomic {
+                self.apply_commit(changes)?;
+            } else {
+                self.apply_commit_in_place(changes)?;
+            }
             for change in changes {
                 match change {
                     TocChange::PutFile { path, entry } => {
@@ -432,6 +452,18 @@ impl Toc {
         self.next_hard_link_group = next_hard_link_group;
         Ok(())
     }
+
+    fn apply_commit_in_place(&mut self, changes: &[TocChange]) -> Result<(), TocError> {
+        for change in changes {
+            apply_change(
+                &mut self.entries,
+                &mut self.hard_link_groups,
+                &mut self.next_hard_link_group,
+                change,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn apply_change(
@@ -454,10 +486,7 @@ fn apply_change(
             }) {
                 return Err(TocError::InvalidFileBlocks);
             }
-            let mut unique = entry.block_indices.clone();
-            unique.sort_unstable();
-            unique.dedup();
-            if unique.len() != entry.block_indices.len() {
+            if !block_indices_are_unique(&entry.block_indices) {
                 return Err(TocError::InvalidFileBlocks);
             }
             ensure_no_non_directory_ancestor(entries, path)?;
@@ -739,6 +768,16 @@ mod tests {
         toc.apply_commit(&[TocChange::RemoveFile { path: path("node") }])
             .unwrap();
         assert!(toc.get(&path("node")).is_none());
+    }
+
+    #[test]
+    fn block_index_uniqueness_accepts_unsorted_unique_indices() {
+        assert!(block_indices_are_unique(&[]));
+        assert!(block_indices_are_unique(&[1, 2, 3]));
+        assert!(block_indices_are_unique(&[3, 1, 2]));
+        assert!(!block_indices_are_unique(&[1, 2, 1]));
+        assert!(FileEntry::new(3, vec![3, 1, 2]).is_ok());
+        assert!(FileEntry::new(3, vec![1, 2, 1]).is_err());
     }
 
     #[test]

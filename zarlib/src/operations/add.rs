@@ -6,9 +6,8 @@ use super::list::{load_overlay_toc, load_toc_through_with_passwords};
 use super::pipeline::*;
 use crate::{
     ArchivePath, BlockFrame, CommitHeader, CommitValidationLimits, ContentAead,
-    EncryptionDescriptor, EncryptionScope, FileEntry, HEADER_OFFSET_SIZE, HeaderFrame,
-    LogicalHeader, Toc, TocChange, UNENCRYPTED_DESCRIPTOR, generate_dek, generate_nonce,
-    wrap_dek_with_password,
+    EncryptionDescriptor, EncryptionScope, FileEntry, HEADER_OFFSET_SIZE, LogicalHeader, Toc,
+    TocChange, UNENCRYPTED_DESCRIPTOR, generate_dek, generate_nonce, wrap_dek_with_password,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -149,6 +148,7 @@ fn candidate_matches(
     }
     let mut input = File::open(input)?;
     let mut total = 0_u64;
+    let mut actual = Vec::new();
     for index in &candidate.entry.block_indices {
         progress.check_cancelled()?;
         archive.seek(SeekFrom::Start(
@@ -166,7 +166,10 @@ fn candidate_matches(
                 limits.max_uncompressed_block_size,
             )?
         } else {
-            frame.uncompressed_at_most(limits.max_uncompressed_block_size)?
+            frame.into_uncompressed_with_checksum_validation(
+                limits.max_uncompressed_block_size,
+                true,
+            )?
         };
         let bytes = if let Some(offset) = candidate.entry.offset_in_block {
             let start = usize::try_from(offset)?;
@@ -178,8 +181,8 @@ fn candidate_matches(
         } else {
             &decoded[..]
         };
-        let mut actual = vec![0; bytes.len()];
-        if input.read_exact(&mut actual).is_err() || actual != bytes {
+        actual.resize(bytes.len(), 0);
+        if input.read_exact(&mut actual).is_err() || actual.as_slice() != bytes {
             return Ok(false);
         }
         total = total
@@ -203,12 +206,13 @@ fn find_historical_duplicates(
         .map(|entry| entry.size)
         .collect();
     let candidates = historical_candidates(archives, &sizes, passwords, encryption, progress)?;
+    let candidate_sizes: HashSet<u64> = candidates.keys().map(|(size, _)| *size).collect();
     let mut duplicates = HashMap::new();
     for entry in entries
         .iter()
         .filter(|entry| matches!(entry.kind, TreeEntryKind::File) && entry.size > 0)
     {
-        if !candidates.keys().any(|(size, _)| *size == entry.size) {
+        if !candidate_sizes.contains(&entry.size) {
             continue;
         }
         let Ok(mut input) = File::open(&entry.source_path) else {
@@ -875,7 +879,7 @@ fn add_with_base_and_input_passwords(
         return Err("no supported files or directories were found to add".into());
     }
 
-    let logical_header = LogicalHeader::with_block_size(changes.clone(), options.block_size as u32)
+    let mut logical_header = LogicalHeader::with_block_size(changes, options.block_size as u32)
         .with_block_index(block_index)
         .with_entry_metadata(finalize_entry_metadata(
             entry_metadata,
@@ -893,7 +897,9 @@ fn add_with_base_and_input_passwords(
     };
     let descriptor_bytes =
         crate::commit_name::descriptor_with_name(&descriptor_bytes, &group_sizes)?;
-    let header_bytes = logical_header.with_metadata(group_sizes).encode()?;
+    logical_header.metadata = group_sizes;
+    let header_bytes = logical_header.encode()?;
+    let changes = logical_header.changes;
     let data_size = data.stream_position()?;
     data.flush()?;
     drop(data);
@@ -912,49 +918,14 @@ fn add_with_base_and_input_passwords(
     drop(existing);
     let _existing_size = File::open(archive_path)?.metadata()?.len();
 
-    let temp_ch = CommitHeader::new(0, new_commit_id, data_section_size, 0)?;
-    let staged_header = if matches!(
-        scope,
-        Some(EncryptionScope::Header | EncryptionScope::HeaderAndData)
-    ) {
-        HeaderFrame::from_uncompressed_encrypted(
-            temp_ch,
-            &header_bytes,
-            descriptor_bytes.clone(),
-            options.compression_level,
-            dek.as_deref()
-                .ok_or("encrypted header is missing its key")?,
-        )?
-    } else {
-        HeaderFrame::from_uncompressed(
-            temp_ch,
-            &header_bytes,
-            descriptor_bytes.clone(),
-            options.compression_level,
-        )?
-    };
-    let header_size = u32::try_from(staged_header.encoded_size()?)?;
-    let commit_header = CommitHeader::new(0, new_commit_id, data_section_size, header_size)?;
-    let header = if matches!(
-        scope,
-        Some(EncryptionScope::Header | EncryptionScope::HeaderAndData)
-    ) {
-        HeaderFrame::from_uncompressed_encrypted(
-            commit_header.clone(),
-            &header_bytes,
-            descriptor_bytes,
-            options.compression_level,
-            dek.as_deref()
-                .ok_or("encrypted header is missing its key")?,
-        )?
-    } else {
-        HeaderFrame::from_uncompressed(
-            commit_header.clone(),
-            &header_bytes,
-            descriptor_bytes,
-            options.compression_level,
-        )?
-    };
+    let (header, commit_header) = build_header_frame(
+        new_commit_id,
+        data_section_size,
+        &header_bytes,
+        descriptor_bytes,
+        options.compression_level,
+        dek.as_deref().zip(scope),
+    )?;
 
     let mut combined = OpenOptions::new()
         .write(true)

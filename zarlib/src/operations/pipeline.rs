@@ -6,7 +6,7 @@ use crate::{
 };
 #[cfg(not(target_os = "wasi"))]
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -525,8 +525,7 @@ fn write_indexed_block(
             .ok_or("block offset overflow")?,
         None => 0,
     };
-    let encoded_size = u64::try_from(frame.encoded_size()?)?;
-    frame.write_to(data)?;
+    let encoded_size = u64::try_from(frame.write_to_counted(data)?)?;
     block_index.push(crate::HeaderBlockIndexEntry {
         index: frame.block_index,
         offset,
@@ -664,6 +663,31 @@ fn archive_entry_metadata(
     }
 }
 
+trait EntryPathCollection {
+    fn insert_entry(&mut self, path: ArchivePath, entry: &FileEntry);
+    fn contains_path(&self, path: &ArchivePath) -> bool;
+}
+
+impl EntryPathCollection for HashMap<ArchivePath, FileEntry> {
+    fn insert_entry(&mut self, path: ArchivePath, entry: &FileEntry) {
+        self.insert(path, entry.clone());
+    }
+
+    fn contains_path(&self, path: &ArchivePath) -> bool {
+        self.contains_key(path)
+    }
+}
+
+impl EntryPathCollection for HashSet<ArchivePath> {
+    fn insert_entry(&mut self, path: ArchivePath, _entry: &FileEntry) {
+        self.insert(path);
+    }
+
+    fn contains_path(&self, path: &ArchivePath) -> bool {
+        self.contains(path)
+    }
+}
+
 pub fn process_tree_entries(
     entries: &[TreeEntry],
     context: &mut ScanContext<'_>,
@@ -671,7 +695,7 @@ pub fn process_tree_entries(
     let mut regular_files: Vec<&TreeEntry> = Vec::new();
     let mut pending_hard_links: Vec<PendingHardLink> = Vec::new();
     let mut seen_hard_links: HashMap<HardLinkId, ArchivePath> = HashMap::new();
-    let mut entry_by_path: HashMap<ArchivePath, FileEntry> = HashMap::new();
+    let mut entry_by_path: HashSet<ArchivePath> = HashSet::new();
 
     for entry in entries {
         context.progress.check_cancelled()?;
@@ -758,7 +782,7 @@ pub fn process_tree_entries(
 
                 if entry.size == 0 {
                     let file_entry = FileEntry::new(0, vec![])?;
-                    entry_by_path.insert(path.clone(), file_entry.clone());
+                    entry_by_path.insert_entry(path.clone(), &file_entry);
                     context.changes.push(TocChange::PutFile {
                         path: path.clone(),
                         entry: file_entry,
@@ -779,7 +803,7 @@ pub fn process_tree_entries(
                     .historical_duplicates
                     .and_then(|entries| entries.get(&entry.source_path))
                 {
-                    entry_by_path.insert(path.clone(), file_entry.clone());
+                    entry_by_path.insert_entry(path.clone(), file_entry);
                     context.changes.push(TocChange::PutFile {
                         path: path.clone(),
                         entry: file_entry.clone(),
@@ -803,11 +827,11 @@ pub fn process_tree_entries(
     }
 
     if !regular_files.is_empty() {
-        process_file_entries_parallel(&regular_files, context, &mut entry_by_path)?;
+        process_file_entries_parallel_impl(&regular_files, context, &mut entry_by_path)?;
     }
 
     for hard_link in pending_hard_links {
-        if !entry_by_path.contains_key(&hard_link.target_path) {
+        if !entry_by_path.contains_path(&hard_link.target_path) {
             return Err(format!("hard link target {} not found", hard_link.target_path).into());
         }
         context.changes.push(TocChange::PutHardLink {
@@ -1060,9 +1084,12 @@ pub struct BlockWorkItem {
 
 #[derive(Debug)]
 struct SmallFileCandidate {
-    checksum: u64,
+    // Tiny files retain their bytes so equal checksums cannot cause false
+    // deduplication. Larger packed files keep the existing checksum behavior.
+    tiny_contents: Option<Vec<u8>>,
     block_index: u32,
     offset_in_block: u32,
+    collision: Option<Box<SmallFileCandidate>>,
 }
 
 #[derive(Debug)]
@@ -1071,7 +1098,7 @@ pub(super) struct SmallFilePacker {
     data: Vec<u8>,
     block_index: Option<u32>,
     skip_compression: bool,
-    candidates_by_size: HashMap<u64, Vec<SmallFileCandidate>>,
+    candidates: HashMap<(u64, u64), SmallFileCandidate>,
 }
 
 impl SmallFilePacker {
@@ -1081,7 +1108,7 @@ impl SmallFilePacker {
             data: Vec::with_capacity(block_size),
             block_index: None,
             skip_compression: true,
-            candidates_by_size: HashMap::new(),
+            candidates: HashMap::new(),
         }
     }
 
@@ -1095,13 +1122,17 @@ impl SmallFilePacker {
         if contents.is_empty() || contents.len() >= self.block_size {
             return Err("invalid size for packed small file".to_owned());
         }
-        let size = contents.len() as u64;
-        if let Some(candidate) = self.candidates_by_size.get(&size).and_then(|candidates| {
-            candidates
-                .iter()
-                .find(|candidate| candidate.checksum == checksum)
-        }) {
-            return Ok((candidate.block_index, candidate.offset_in_block, None));
+        let key = (contents.len() as u64, checksum);
+        let mut existing = self.candidates.get(&key);
+        while let Some(candidate) = existing {
+            if candidate
+                .tiny_contents
+                .as_deref()
+                .is_none_or(|expected| expected == contents.as_slice())
+            {
+                return Ok((candidate.block_index, candidate.offset_in_block, None));
+            }
+            existing = candidate.collision.as_deref();
         }
 
         let mut completed = None;
@@ -1120,15 +1151,26 @@ impl SmallFilePacker {
         let block_index = self.block_index.ok_or("small-file block index missing")?;
         let offset_in_block =
             u32::try_from(self.data.len()).map_err(|_| "small-file block offset overflow")?;
+        let tiny_contents = (contents.len() <= 8).then(|| contents.clone());
         self.data.extend_from_slice(&contents);
-        self.candidates_by_size
-            .entry(size)
-            .or_default()
-            .push(SmallFileCandidate {
-                checksum,
-                block_index,
-                offset_in_block,
-            });
+        let candidate = SmallFileCandidate {
+            tiny_contents,
+            block_index,
+            offset_in_block,
+            collision: None,
+        };
+        if let Some(existing) = self.candidates.get_mut(&key) {
+            let mut tail = existing;
+            while tail.collision.is_some() {
+                tail = tail
+                    .collision
+                    .as_deref_mut()
+                    .expect("collision link exists");
+            }
+            tail.collision = Some(Box::new(candidate));
+        } else {
+            self.candidates.insert(key, candidate);
+        }
         Ok((block_index, offset_in_block, completed))
     }
 
@@ -1288,6 +1330,15 @@ pub fn process_file_entries_parallel(
     context: &mut ScanContext<'_>,
     entry_by_path: &mut HashMap<ArchivePath, FileEntry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    process_file_entries_parallel_impl(entries, context, entry_by_path)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn process_file_entries_parallel_impl<E: EntryPathCollection>(
+    entries: &[&TreeEntry],
+    context: &mut ScanContext<'_>,
+    entry_by_path: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
     let num_workers = context.compression_workers.max(1);
     let buffer_size = context.options.block_size;
     let compression_level = context.options.compression_level;
@@ -1298,12 +1349,10 @@ pub fn process_file_entries_parallel(
     let (writer_tx, writer_rx) =
         crossbeam_channel::bounded::<Result<BlockFrame, String>>(queue_capacity);
 
-    let work_items: Vec<(usize, &TreeEntry)> = entries.iter().copied().enumerate().rev().collect();
-    let work_queue = std::sync::Arc::new(std::sync::Mutex::new(work_items));
+    let next_work_item = AtomicUsize::new(0);
 
-    let dedup_map = std::sync::Arc::new(std::sync::Mutex::new(
-        HashMap::<u64, Vec<DedupCandidate>>::new(),
-    ));
+    let dedup_map =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::<(u64, u64), Vec<u32>>::new()));
     let small_packer =
         std::sync::Arc::new(std::sync::Mutex::new(SmallFilePacker::new(buffer_size)));
 
@@ -1376,7 +1425,7 @@ pub fn process_file_entries_parallel(
 
         let mut reader_handles = Vec::with_capacity(reader_count);
         for _ in 0..reader_count {
-            let wq = work_queue.clone();
+            let next_work_item = &next_work_item;
             let s_tx = small_tx.clone();
             let b_tx = big_tx.clone();
             let w_tx = writer_tx.clone();
@@ -1399,11 +1448,8 @@ pub fn process_file_entries_parallel(
                         let _ = w_tx.send(Err("operation cancelled".to_owned()));
                         break;
                     }
-                    let next = {
-                        let mut q = wq.lock().unwrap();
-                        q.pop()
-                    };
-                    let Some((orig_index, entry)) = next else {
+                    let orig_index = next_work_item.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = entries.get(orig_index).copied() else {
                         break;
                     };
 
@@ -1456,75 +1502,6 @@ pub fn process_file_entries_parallel(
 
                     let skip_compression = should_skip_compression(&entry.source_path);
                     let is_big = entry.size >= buffer_size as u64;
-                    let is_tiny = !is_big && entry.size <= 8;
-
-                    if is_tiny {
-                        let mut file = match File::open(&entry.source_path) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                if skip_permission_denied_file(entry, &e, strict, &warnings) {
-                                    continue;
-                                }
-                                let _ = w_tx.send(Err(format!(
-                                    "cannot read input file {}: {e}",
-                                    entry.source_path.display()
-                                )));
-                                break;
-                            }
-                        };
-                        let mut buf = vec![0u8; entry.size as usize];
-                        if let Err(e) = file.read_exact(&mut buf) {
-                            if skip_permission_denied_file(entry, &e, strict, &warnings) {
-                                continue;
-                            }
-                            let _ = w_tx.send(Err(format!(
-                                "cannot read input file {}: {e}",
-                                entry.source_path.display()
-                            )));
-                            break;
-                        }
-                        progress.inc(buf.len() as u64);
-
-                        let (is_dup, indices) = {
-                            let mut map = dm.lock().unwrap();
-                            if let Some(existing) = duplicate_blocks(&map, entry.size, None, &buf) {
-                                (true, existing)
-                            } else {
-                                let idx = nbi.fetch_add(1, Ordering::SeqCst);
-                                let indices = vec![idx];
-                                map.entry(entry.size).or_default().push(DedupCandidate {
-                                    checksum: None,
-                                    tiny_contents: buf.clone(),
-                                    block_indices: indices.clone(),
-                                });
-                                (false, indices)
-                            }
-                        };
-
-                        if !is_dup {
-                            let send_res = s_tx.send(BlockWorkItem {
-                                block_index: indices[0],
-                                data: buf,
-                                skip_compression,
-                            });
-                            if send_res.is_err() {
-                                break;
-                            }
-                        }
-
-                        let file_entry = match FileEntry::new(entry.size, indices) {
-                            Ok(fe) => fe,
-                            Err(e) => {
-                                let _ = w_tx.send(Err(e.to_string()));
-                                break;
-                            }
-                        };
-
-                        fr.lock()
-                            .unwrap()
-                            .push((orig_index, path, file_entry, metadata));
-                        continue;
-                    }
 
                     if !is_big {
                         let mut file = match File::open(&entry.source_path) {
@@ -1581,9 +1558,14 @@ pub fn process_file_entries_parallel(
                         }
 
                         let file_entry = match FileEntry::new(entry.size, vec![block_index]) {
-                            Ok(fe) => fe
-                                .with_block_offset(offset_in_block)
-                                .with_checksum(checksum),
+                            Ok(fe) => {
+                                let fe = fe.with_block_offset(offset_in_block);
+                                if entry.size <= 8 {
+                                    fe
+                                } else {
+                                    fe.with_checksum(checksum)
+                                }
+                            }
                             Err(e) => {
                                 let _ = w_tx.send(Err(e.to_string()));
                                 break;
@@ -1632,9 +1614,7 @@ pub fn process_file_entries_parallel(
 
                     let (is_dup, indices) = {
                         let mut map = dm.lock().unwrap();
-                        if let Some(existing) =
-                            duplicate_blocks(&map, total_read, Some(checksum), &[])
-                        {
+                        if let Some(existing) = map.get(&(total_read, checksum)).cloned() {
                             (true, existing)
                         } else {
                             let block_count = total_read.div_ceil(buffer_size as u64);
@@ -1656,11 +1636,7 @@ pub fn process_file_entries_parallel(
                             };
                             let end_idx = start_idx + num_blocks;
                             let indices: Vec<u32> = (start_idx..end_idx).collect();
-                            map.entry(total_read).or_default().push(DedupCandidate {
-                                checksum: Some(checksum),
-                                tiny_contents: Vec::new(),
-                                block_indices: indices.clone(),
-                            });
+                            map.insert((total_read, checksum), indices.clone());
                             (false, indices)
                         }
                     };
@@ -1826,7 +1802,7 @@ pub fn process_file_entries_parallel(
         let mut results = file_results.lock().unwrap();
         results.sort_by_key(|(orig_index, _, _, _)| *orig_index);
         for (_, path, file_entry, metadata) in results.drain(..) {
-            entry_by_path.insert(path.clone(), file_entry.clone());
+            entry_by_path.insert_entry(path.clone(), &file_entry);
             context.changes.push(TocChange::PutFile {
                 path,
                 entry: file_entry,
@@ -1846,10 +1822,19 @@ pub fn process_file_entries_parallel(
     context: &mut ScanContext<'_>,
     entry_by_path: &mut HashMap<ArchivePath, FileEntry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    process_file_entries_parallel_impl(entries, context, entry_by_path)
+}
+
+#[cfg(target_os = "wasi")]
+fn process_file_entries_parallel_impl<E: EntryPathCollection>(
+    entries: &[&TreeEntry],
+    context: &mut ScanContext<'_>,
+    entry_by_path: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
     let buffer_size = context.options.block_size;
     let compression_level = context.options.compression_level;
     let mut next_block_index = *context.next_block_index;
-    let mut candidates = HashMap::<u64, Vec<DedupCandidate>>::new();
+    let mut candidates = HashMap::<(u64, u64), Vec<u32>>::new();
     let mut small_packer = SmallFilePacker::new(buffer_size);
     let mut warnings = Vec::new();
 
@@ -1901,69 +1886,7 @@ pub fn process_file_entries_parallel(
         };
 
         let skip_compression = should_skip_compression(&entry.source_path);
-        let (file_entry, new_blocks) = if entry.size <= 8 {
-            let mut file = match File::open(&entry.source_path) {
-                Ok(file) => file,
-                Err(error)
-                    if error.kind() == io::ErrorKind::PermissionDenied
-                        && !context.policy.strict =>
-                {
-                    warnings.push(format!(
-                        "warning: cannot read input file {}: {error}",
-                        entry.source_path.display()
-                    ));
-                    continue;
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "cannot read input file {}: {error}",
-                        entry.source_path.display()
-                    )
-                    .into());
-                }
-            };
-            let mut contents = vec![0; entry.size as usize];
-            if let Err(error) = file.read_exact(&mut contents) {
-                if error.kind() == io::ErrorKind::PermissionDenied && !context.policy.strict {
-                    warnings.push(format!(
-                        "warning: cannot read input file {}: {error}",
-                        entry.source_path.display()
-                    ));
-                    continue;
-                }
-                return Err(format!(
-                    "cannot read input file {}: {error}",
-                    entry.source_path.display()
-                )
-                .into());
-            }
-            context.progress.inc(entry.size);
-
-            if let Some(indices) = duplicate_blocks(&candidates, entry.size, None, &contents) {
-                (FileEntry::new(entry.size, indices)?, Vec::new())
-            } else {
-                let index = next_block_index;
-                next_block_index = next_block_index
-                    .checked_add(1)
-                    .ok_or("archive has too many blocks")?;
-                candidates
-                    .entry(entry.size)
-                    .or_default()
-                    .push(DedupCandidate {
-                        checksum: None,
-                        tiny_contents: contents.clone(),
-                        block_indices: vec![index],
-                    });
-                (
-                    FileEntry::new(entry.size, vec![index])?,
-                    vec![BlockWorkItem {
-                        block_index: index,
-                        data: contents,
-                        skip_compression,
-                    }],
-                )
-            }
-        } else if entry.size < buffer_size as u64 {
+        let (file_entry, new_blocks) = if entry.size < buffer_size as u64 {
             let Some(mut file) = open_input_file(entry, context.policy.strict, &mut warnings)?
             else {
                 continue;
@@ -1998,12 +1921,16 @@ pub fn process_file_entries_parallel(
                     Ok(index)
                 })
                 .map_err(io::Error::other)?;
-            (
-                FileEntry::new(entry.size, vec![block_index])?
-                    .with_block_offset(offset_in_block)
-                    .with_checksum(checksum),
-                completed.into_iter().collect(),
-            )
+            {
+                let entry = FileEntry::new(entry.size, vec![block_index])?
+                    .with_block_offset(offset_in_block);
+                let entry = if entry.size <= 8 {
+                    entry
+                } else {
+                    entry.with_checksum(checksum)
+                };
+                (entry, completed.into_iter().collect())
+            }
         } else {
             let Some(mut file) = open_input_file(entry, context.policy.strict, &mut warnings)?
             else {
@@ -2037,7 +1964,7 @@ pub fn process_file_entries_parallel(
                 .into());
             }
 
-            if let Some(indices) = duplicate_blocks(&candidates, total_read, Some(checksum), &[]) {
+            if let Some(indices) = candidates.get(&(total_read, checksum)).cloned() {
                 (
                     FileEntry::new(total_read, indices)?.with_checksum(checksum),
                     Vec::new(),
@@ -2050,14 +1977,7 @@ pub fn process_file_entries_parallel(
                     .checked_add(block_count)
                     .ok_or("archive has too many blocks")?;
                 let indices: Vec<u32> = (start_index..next_block_index).collect();
-                candidates
-                    .entry(total_read)
-                    .or_default()
-                    .push(DedupCandidate {
-                        checksum: Some(checksum),
-                        tiny_contents: Vec::new(),
-                        block_indices: indices.clone(),
-                    });
+                candidates.insert((total_read, checksum), indices.clone());
 
                 let mut file = File::open(&entry.source_path)?;
                 let mut verification_hasher = Xxh3::new();
@@ -2121,7 +2041,7 @@ pub fn process_file_entries_parallel(
             }
         }
 
-        entry_by_path.insert(path.clone(), file_entry.clone());
+        entry_by_path.insert_entry(path.clone(), &file_entry);
         context.changes.push(TocChange::PutFile {
             path,
             entry: file_entry,
@@ -2183,7 +2103,7 @@ mod tests {
     };
     use crate::operations::{EncodingOptions, ProgressReporter};
     use crate::{ArchivePath, DeviceKind, EntryMetadata, TocChange};
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::HashMap;
     use std::io::Write;
     use std::path::Path;
     use std::sync::Mutex;
@@ -2378,7 +2298,7 @@ mod tests {
             let mut block_index = Vec::new();
             let mut next_block_index = 0;
             let mut block_sizes = HashMap::new();
-            let mut seen_paths = BTreeSet::new();
+            let mut seen_paths = std::collections::BTreeSet::new();
             let mut metadata = Vec::new();
             let mut policy = ScanPolicy {
                 strict: false,
@@ -2452,7 +2372,7 @@ mod tests {
             let mut block_index = Vec::new();
             let mut next_block_index = 0;
             let mut block_sizes = HashMap::new();
-            let mut seen_paths = BTreeSet::new();
+            let mut seen_paths = std::collections::BTreeSet::new();
             let mut metadata = Vec::new();
             let mut policy = ScanPolicy {
                 strict: false,
@@ -2505,7 +2425,7 @@ mod tests {
             let mut block_index = Vec::new();
             let mut next_block_index = 0;
             let mut block_sizes = HashMap::new();
-            let mut seen_paths = BTreeSet::new();
+            let mut seen_paths = std::collections::BTreeSet::new();
             let mut metadata = Vec::new();
             let mut policy = ScanPolicy {
                 strict: false,
@@ -2606,6 +2526,29 @@ mod tests {
             first_file_paired[usize::from(indices[0] == indices[1])] = true;
         }
         assert_eq!(first_file_paired, [true, true]);
+    }
+
+    #[test]
+    fn tiny_file_packing_compares_contents_on_checksum_collision() {
+        let mut packer = SmallFilePacker::new(32);
+        let mut next_index = 0;
+        let mut add = |contents: &[u8]| {
+            packer.add(contents.to_vec(), 42, false, || {
+                let index = next_index;
+                next_index += 1;
+                Ok(index)
+            })
+        };
+
+        let (first_block, first_offset, _) = add(b"abc").unwrap();
+        let (second_block, second_offset, _) = add(b"abd").unwrap();
+        let (duplicate_block, duplicate_offset, completed) = add(b"abc").unwrap();
+        assert_eq!(first_block, second_block);
+        assert_ne!(first_offset, second_offset);
+        assert_eq!(duplicate_block, first_block);
+        assert_eq!(duplicate_offset, first_offset);
+        assert!(completed.is_none());
+        assert_eq!(packer.take_block().unwrap().unwrap().data, b"abcabd");
     }
 
     #[test]

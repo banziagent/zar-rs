@@ -22,6 +22,10 @@ fn compress_block(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
     })
 }
 
+pub(crate) fn compress_header(bytes: &[u8], level: i32) -> Result<Vec<u8>, FramingError> {
+    compress_block(bytes, level).map_err(|error| FramingError::Io(error.to_string()))
+}
+
 use crate::{CommitHeader, FramingError, checksum::xxh3_64};
 
 pub const MAX_ENCRYPTION_DESCRIPTOR_SIZE: usize = 64 * 1024;
@@ -87,6 +91,19 @@ impl HeaderFrame {
         })
     }
 
+    pub(crate) fn with_commit_header_unencrypted(
+        mut self,
+        commit_header: CommitHeader,
+    ) -> Result<Self, FramingError> {
+        let (descriptor, _) = crate::EncryptionDescriptor::decode(&self.encryption_descriptor)
+            .map_err(|_| FramingError::UnsupportedEncryption)?;
+        if descriptor.header_encrypted() {
+            return Err(FramingError::UnsupportedEncryption);
+        }
+        self.commit_header = commit_header;
+        Ok(self)
+    }
+
     pub fn from_uncompressed_encrypted(
         commit_header: CommitHeader,
         bytes: &[u8],
@@ -94,9 +111,24 @@ impl HeaderFrame {
         compression_level: i32,
         key: &[u8; crate::DEK_SIZE],
     ) -> Result<Self, FramingError> {
+        let compressed = compress_header(bytes, compression_level)?;
+        Self::from_compressed_encrypted(
+            commit_header,
+            &compressed,
+            encryption_descriptor,
+            key,
+            bytes.len(),
+        )
+    }
+
+    pub(crate) fn from_compressed_encrypted(
+        commit_header: CommitHeader,
+        compressed: &[u8],
+        encryption_descriptor: Vec<u8>,
+        key: &[u8; crate::DEK_SIZE],
+        uncompressed_size: usize,
+    ) -> Result<Self, FramingError> {
         validate_descriptor_size(encryption_descriptor.len())?;
-        let compressed = compress_block(bytes, compression_level)
-            .map_err(|error| FramingError::Io(error.to_string()))?;
         let (descriptor, _) = crate::EncryptionDescriptor::decode(&encryption_descriptor)
             .map_err(|_| FramingError::UnsupportedEncryption)?;
         let nonce = match descriptor {
@@ -142,14 +174,14 @@ impl HeaderFrame {
         aad.extend_from_slice(&(encrypted_len as u32).to_le_bytes());
         aad.extend_from_slice(&(encryption_descriptor.len() as u32).to_le_bytes());
         aad.extend_from_slice(&encryption_descriptor);
-        let payload = crate::encrypt_content(nonce.0, key, &nonce.1, &aad, &compressed)?;
+        let payload = crate::encrypt_content(nonce.0, key, &nonce.1, &aad, compressed)?;
         let checksum = xxh3_64(&payload);
         Ok(Self {
             commit_header,
             encryption_descriptor,
             payload,
             checksum,
-            uncompressed_size: Some(bytes.len() as u64),
+            uncompressed_size: Some(uncompressed_size as u64),
         })
     }
 
@@ -603,7 +635,24 @@ impl BlockFrame {
     }
 
     pub fn write_to(&self, writer: &mut (impl Write + ?Sized)) -> Result<(), FramingError> {
+        self.write_to_counted(writer).map(|_| ())
+    }
+
+    /// Validates and writes the frame, returning its encoded size without a
+    /// second payload checksum pass for callers that need that size.
+    pub(crate) fn write_to_counted(
+        &self,
+        writer: &mut (impl Write + ?Sized),
+    ) -> Result<usize, FramingError> {
         self.validate()?;
+        let encoded_size = BLOCK_FIXED_SIZE
+            .checked_add(if self.nonce.is_some() {
+                BLOCK_NONCE_SIZE
+            } else {
+                0
+            })
+            .and_then(|size| size.checked_add(self.payload.len()))
+            .ok_or(FramingError::InvalidSize)?;
         writer.write_all(&(self.payload.len() as u32).to_le_bytes())?;
         writer.write_all(&self.flags.to_le_bytes())?;
         writer.write_all(&0_u16.to_le_bytes())?;
@@ -613,7 +662,7 @@ impl BlockFrame {
         }
         writer.write_all(&self.checksum.to_le_bytes())?;
         writer.write_all(&self.payload)?;
-        Ok(())
+        Ok(encoded_size)
     }
 
     pub fn read_from(
@@ -973,6 +1022,18 @@ fn read_u64(reader: &mut impl Read) -> Result<u64, FramingError> {
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn counted_block_write_matches_public_write_and_encoded_size() {
+        let frame = BlockFrame::from_stored(7, b"counted payload").unwrap();
+        let mut counted = Vec::new();
+        let counted_size = frame.write_to_counted(&mut counted).unwrap();
+        let mut public = Vec::new();
+        frame.write_to(&mut public).unwrap();
+        assert_eq!(counted, public);
+        assert_eq!(counted_size, counted.len());
+        assert_eq!(counted_size, frame.encoded_size().unwrap());
+    }
 
     #[test]
     fn header_frame_round_trips_and_checks_payload() {

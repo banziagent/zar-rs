@@ -1,7 +1,7 @@
 use crate::{
     ArchivePath, CommitHeader, CommitValidationLimits, ContainerHeader, ContentAead, DEK_SIZE,
-    EncryptionDescriptor, EntryMetadata, HEADER_OFFSET_SIZE, HeaderFrame, MetadataType,
-    ValidatedCommit, ValidatedHeader, unwrap_dek_with_password_zeroizing,
+    EncryptionDescriptor, EncryptionScope, EntryMetadata, HEADER_OFFSET_SIZE, HeaderFrame,
+    MetadataType, ValidatedCommit, ValidatedHeader, unwrap_dek_with_password_zeroizing,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -335,6 +335,62 @@ impl Default for EncodingOptions {
             compression_level: 3,
         }
     }
+}
+
+/// Builds a commit header while compressing its logical header only once.
+/// Encrypted headers still require a second AEAD pass because the final
+/// commit-header size is authenticated as AAD.
+pub(crate) fn build_header_frame(
+    commit_id: [u8; 4],
+    data_section_size: u64,
+    header_bytes: &[u8],
+    descriptor_bytes: Vec<u8>,
+    compression_level: i32,
+    encryption: Option<(&[u8; DEK_SIZE], EncryptionScope)>,
+) -> Result<(HeaderFrame, CommitHeader), Box<dyn std::error::Error>> {
+    let header_encrypted = encryption.is_some_and(|(_, scope)| {
+        matches!(
+            scope,
+            EncryptionScope::Header | EncryptionScope::HeaderAndData
+        )
+    });
+    let compressed = if header_encrypted {
+        Some(crate::frames::compress_header(
+            header_bytes,
+            compression_level,
+        )?)
+    } else {
+        None
+    };
+    let provisional = CommitHeader::new(0, commit_id, data_section_size, 0)?;
+    let staged = match (encryption, compressed.as_deref()) {
+        (Some((key, _)), Some(compressed)) => HeaderFrame::from_compressed_encrypted(
+            provisional,
+            compressed,
+            descriptor_bytes.clone(),
+            key,
+            header_bytes.len(),
+        )?,
+        _ => HeaderFrame::from_uncompressed(
+            provisional,
+            header_bytes,
+            descriptor_bytes.clone(),
+            compression_level,
+        )?,
+    };
+    let header_size = u32::try_from(staged.encoded_size()?)?;
+    let commit_header = CommitHeader::new(0, commit_id, data_section_size, header_size)?;
+    let header = match (encryption, compressed.as_deref()) {
+        (Some((key, _)), Some(compressed)) => HeaderFrame::from_compressed_encrypted(
+            commit_header.clone(),
+            compressed,
+            descriptor_bytes,
+            key,
+            header_bytes.len(),
+        )?,
+        _ => staged.with_commit_header_unencrypted(commit_header.clone())?,
+    };
+    Ok((header, commit_header))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1180,6 +1236,87 @@ pub fn encryption_algorithm(descriptor: &EncryptionDescriptor) -> Option<Content
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UNENCRYPTED_DESCRIPTOR;
+
+    #[test]
+    fn header_building_matches_direct_encoding() {
+        let bytes = b"logical header contents".as_slice();
+        let commit_id = [7; 4];
+        let data_section_size = 123;
+        let compression_level = 3;
+
+        let (header, commit_header) = build_header_frame(
+            commit_id,
+            data_section_size,
+            bytes,
+            UNENCRYPTED_DESCRIPTOR.to_vec(),
+            compression_level,
+            None,
+        )
+        .unwrap();
+        let expected = HeaderFrame::from_uncompressed(
+            commit_header.clone(),
+            bytes,
+            UNENCRYPTED_DESCRIPTOR.to_vec(),
+            compression_level,
+        )
+        .unwrap();
+        assert_eq!(header, expected);
+        assert_eq!(
+            usize::try_from(commit_header.header_frame_size).unwrap(),
+            header.encoded_size().unwrap()
+        );
+
+        let key = [11; DEK_SIZE];
+        for scope in [
+            EncryptionScope::Data,
+            EncryptionScope::Header,
+            EncryptionScope::HeaderAndData,
+        ] {
+            let descriptor = EncryptionDescriptor::Symmetric {
+                scope,
+                algorithm: ContentAead::Aes256Gcm,
+                nonce: [5; 12],
+            }
+            .encode()
+            .unwrap();
+            let (header, commit_header) = build_header_frame(
+                commit_id,
+                data_section_size,
+                bytes,
+                descriptor.clone(),
+                compression_level,
+                Some((&key, scope)),
+            )
+            .unwrap();
+            let expected = if matches!(
+                scope,
+                EncryptionScope::Header | EncryptionScope::HeaderAndData
+            ) {
+                HeaderFrame::from_uncompressed_encrypted(
+                    commit_header.clone(),
+                    bytes,
+                    descriptor,
+                    compression_level,
+                    &key,
+                )
+                .unwrap()
+            } else {
+                HeaderFrame::from_uncompressed(
+                    commit_header.clone(),
+                    bytes,
+                    descriptor,
+                    compression_level,
+                )
+                .unwrap()
+            };
+            assert_eq!(header, expected);
+            assert_eq!(
+                usize::try_from(commit_header.header_frame_size).unwrap(),
+                header.encoded_size().unwrap()
+            );
+        }
+    }
 
     #[test]
     fn empty_archives_have_no_reusable_tail_or_last_commit() {

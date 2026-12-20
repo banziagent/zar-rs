@@ -379,7 +379,7 @@ pub fn load_toc(file: &mut File) -> Result<Toc, Box<dyn std::error::Error>> {
         let validated = ValidatedCommit::read_body(file, commit_header, limits)?;
         if let Some(header) = validated.logical_header {
             Toc::check_available_blocks(&header.changes, &validated.block_indices)?;
-            toc.apply_archive_commit(validated.commit_header.commit_id, &header.changes)?;
+            toc.apply_archive_commit_replay(validated.commit_header.commit_id, &header.changes)?;
         } else {
             return Err("cannot build archive TOC from a header-encrypted commit".into());
         }
@@ -497,7 +497,7 @@ fn load_toc_with_initial_state(
             ));
         }
         if let Some(header) = validated.logical_header.as_ref() {
-            toc.apply_archive_commit(validated.commit_header.commit_id, &header.changes)?;
+            toc.apply_archive_commit_replay(validated.commit_header.commit_id, &header.changes)?;
         } else if require_headers && validated.encryption.is_header_encrypted() {
             return Err(format!(
                 "password required for commit {:08x}",

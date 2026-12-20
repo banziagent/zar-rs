@@ -618,8 +618,7 @@ pub fn create_archive_from_readers_with_entries(
                 false,
                 data_encryption.as_ref(),
             )?;
-            let encoded_size = u64::try_from(frame.encoded_size()?)?;
-            frame.write_to(archive)?;
+            let encoded_size = u64::try_from(frame.write_to_counted(archive)?)?;
             block_index.push(HeaderBlockIndexEntry {
                 index,
                 offset: data_size,

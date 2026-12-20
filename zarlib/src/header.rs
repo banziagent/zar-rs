@@ -976,10 +976,7 @@ fn validate_file_entry(
     {
         return Err(LogicalHeaderError::InvalidFileEntry);
     }
-    let mut unique = entry.block_indices.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    if unique.len() != entry.block_indices.len() {
+    if !crate::toc::block_indices_are_unique(&entry.block_indices) {
         return Err(LogicalHeaderError::InvalidFileEntry);
     }
     Ok(())

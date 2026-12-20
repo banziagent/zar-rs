@@ -4,8 +4,8 @@ use super::info::group_size_metadata;
 use super::pipeline::*;
 use crate::{
     CommitHeader, CommitValidationLimits, ContentAead, EncryptionDescriptor, EncryptionScope,
-    HEADER_OFFSET_SIZE, HeaderFrame, LogicalHeader, UNENCRYPTED_DESCRIPTOR, ValidatedHeader,
-    generate_dek, generate_nonce, wrap_dek_with_password,
+    HEADER_OFFSET_SIZE, LogicalHeader, UNENCRYPTED_DESCRIPTOR, ValidatedHeader, generate_dek,
+    generate_nonce, wrap_dek_with_password,
 };
 use std::fs::OpenOptions;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -381,67 +381,14 @@ pub fn create_archive_with_commit_details_and_input_passwords(
     )?;
     let header_bytes = logical_header.with_metadata(group_sizes).encode()?;
 
-    let (header, commit_header, dek) = if let (Some(dek), Some(scope)) = (dek, encryption_scope) {
-        let temp_ch = CommitHeader::new(0, cid, data_section_size, 0)?;
-        let temp_header = if matches!(
-            scope,
-            EncryptionScope::Header | EncryptionScope::HeaderAndData
-        ) {
-            HeaderFrame::from_uncompressed_encrypted(
-                temp_ch,
-                &header_bytes,
-                descriptor_bytes.clone(),
-                options.compression_level,
-                &dek,
-            )?
-        } else {
-            HeaderFrame::from_uncompressed(
-                temp_ch,
-                &header_bytes,
-                descriptor_bytes.clone(),
-                options.compression_level,
-            )?
-        };
-        let header_size = u32::try_from(temp_header.encoded_size()?)?;
-        let commit_header = CommitHeader::new(0, cid, data_section_size, header_size)?;
-        let header = if matches!(
-            scope,
-            EncryptionScope::Header | EncryptionScope::HeaderAndData
-        ) {
-            HeaderFrame::from_uncompressed_encrypted(
-                commit_header.clone(),
-                &header_bytes,
-                descriptor_bytes,
-                options.compression_level,
-                &dek,
-            )?
-        } else {
-            HeaderFrame::from_uncompressed(
-                commit_header.clone(),
-                &header_bytes,
-                descriptor_bytes,
-                options.compression_level,
-            )?
-        };
-        (header, commit_header, Some(dek))
-    } else {
-        let temp_ch = CommitHeader::new(0, cid, data_section_size, 0)?;
-        let staged_header = HeaderFrame::from_uncompressed(
-            temp_ch,
-            &header_bytes,
-            descriptor_bytes.clone(),
-            options.compression_level,
-        )?;
-        let header_size = u32::try_from(staged_header.encoded_size()?)?;
-        let commit_header = CommitHeader::new(0, cid, data_section_size, header_size)?;
-        let header = HeaderFrame::from_uncompressed(
-            commit_header.clone(),
-            &header_bytes,
-            descriptor_bytes,
-            options.compression_level,
-        )?;
-        (header, commit_header, None)
-    };
+    let (header, commit_header) = build_header_frame(
+        cid,
+        data_section_size,
+        &header_bytes,
+        descriptor_bytes,
+        options.compression_level,
+        dek.as_deref().zip(encryption_scope),
+    )?;
 
     let header_offset = archive.stream_position()?;
     header.write_to(&mut archive)?;
