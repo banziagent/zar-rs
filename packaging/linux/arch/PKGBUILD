@@ -20,7 +20,7 @@ install=zar-rs.install
 _commit=78a3c9062e85d9b0c71ae94a48fb71779492a2ac
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz")
 noextract=("$pkgname-$_commit.tar.gz")
-sha256sums=('197dc9b0cf54e20d1244fad7d8094d2f1605f4ab04ce064a695aeca1b24f7add')
+sha256sums=('0d3a02f54e95c1dd36e576f3dcc852ce01bd744493dc0181d4dcbbb2a830695d')
 
 prepare() {
   bsdtar -xf "$srcdir/$pkgname-$_commit.tar.gz" -C "$srcdir" \
