@@ -119,7 +119,7 @@ impl ZargApp {
         let can_export_archive = self.can_export_archive() && !self.busy;
         let viewport_id = egui::ViewportId::from_hash_of("export-dialog");
         let size_key = "export";
-        let size = self.dialog_size(size_key, [600.0, 450.0]);
+        let size = self.dialog_size(size_key, [600.0, 320.0]);
         let Some(dialog) = self.export_dialog.as_mut() else {
             return;
         };
