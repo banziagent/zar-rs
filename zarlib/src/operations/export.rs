@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "wasi"))]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "archive-export")]
+use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "wasi"))]
 /// Bounds each active TAR file reader to one queued and one in-flight chunk.
@@ -88,17 +90,20 @@ pub enum ExportFormat {
     Zip,
     /// 7-Zip archive (`.7z`).
     SevenZip,
+    /// RAR 5 archive (`.rar`).
+    Rar,
     /// TAR archive with a selected compression method.
     Tar,
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 3] = [Self::Zip, Self::SevenZip, Self::Tar];
+    pub const ALL: [Self; 4] = [Self::Zip, Self::SevenZip, Self::Rar, Self::Tar];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Zip => "ZIP",
             Self::SevenZip => "7-Zip",
+            Self::Rar => "RAR",
             Self::Tar => "TAR",
         }
     }
@@ -107,12 +112,13 @@ impl ExportFormat {
         match self {
             Self::Zip => "zip",
             Self::SevenZip => "7z",
+            Self::Rar => "rar",
             Self::Tar => "tar.gz",
         }
     }
 
     pub const fn supports_password(self) -> bool {
-        matches!(self, Self::Zip | Self::SevenZip)
+        matches!(self, Self::Zip | Self::SevenZip | Self::Rar)
     }
 
     /// Resolves an export format from a supported filename suffix.
@@ -126,6 +132,8 @@ impl ExportFormat {
             Ok(Self::Zip)
         } else if filename.ends_with(".7z") {
             Ok(Self::SevenZip)
+        } else if filename.ends_with(".rar") {
+            Ok(Self::Rar)
         } else if [
             ".tar",
             ".tar.gz",
@@ -143,7 +151,7 @@ impl ExportFormat {
         {
             Ok(Self::Tar)
         } else {
-            Err("export filename must end in .zip, .7z, or a supported TAR suffix".into())
+            Err("export filename must end in .zip, .7z, .rar, or a supported TAR suffix".into())
         }
     }
 }
@@ -160,6 +168,8 @@ pub enum ExportCompressionMethod {
     Ppmd,
     Lzma,
     Lzma2,
+    /// Native RAR compression.
+    Rar,
     Brotli,
     Lz4,
     Copy,
@@ -171,6 +181,7 @@ impl ExportCompressionMethod {
         match format {
             ExportFormat::Zip => Self::Deflate,
             ExportFormat::SevenZip => Self::Lzma2,
+            ExportFormat::Rar => Self::Rar,
             ExportFormat::Tar => Self::Gzip,
         }
     }
@@ -185,6 +196,7 @@ impl ExportCompressionMethod {
             Self::Ppmd => "PPMd",
             Self::Lzma => "LZMA",
             Self::Lzma2 => "LZMA2",
+            Self::Rar => "RAR",
             Self::Brotli => "Brotli",
             Self::Lz4 => "LZ4",
             Self::Copy => "Copy",
@@ -213,6 +225,7 @@ impl ExportCompressionMethod {
                 Self::Lz4,
                 Self::Zstandard,
             ],
+            ExportFormat::Rar => &[Self::Rar, Self::Copy],
             ExportFormat::Tar => &[
                 Self::Gzip,
                 Self::Bzip2,
@@ -240,6 +253,7 @@ impl ExportCompressionMethod {
         match format {
             ExportFormat::Zip => ".zip",
             ExportFormat::SevenZip => ".7z",
+            ExportFormat::Rar => ".rar",
             ExportFormat::Tar => match self {
                 Self::Copy => ".tar",
                 Self::Bzip2 => ".tar.bz2",
@@ -589,7 +603,7 @@ pub struct ExportOptions<'a> {
     pub compression_method: Option<ExportCompressionMethod>,
     /// Optional 7z precompression filter.
     pub seven_zip_filter: Option<SevenZipFilter>,
-    /// Optional destination password; supported by ZIP and 7-Zip only.
+    /// Optional destination password; supported by ZIP, 7-Zip, and RAR.
     pub password: Option<&'a str>,
     /// Replace an existing destination file.
     pub overwrite: bool,
@@ -617,7 +631,7 @@ pub struct ExternalCreateOptions<'a> {
     pub compression_method: Option<ExportCompressionMethod>,
     /// Optional 7z preprocessing filter.
     pub seven_zip_filter: Option<SevenZipFilter>,
-    /// Optional destination password; supported by ZIP and 7z only.
+    /// Optional destination password; supported by ZIP, 7z, and RAR.
     pub password: Option<&'a str>,
     /// Replace an existing destination file.
     pub overwrite: bool,
@@ -793,7 +807,7 @@ pub fn create_external_archive(
     )
 }
 
-/// Creates a ZIP, 7z, or TAR-family archive directly from source paths.
+/// Creates a ZIP, 7z, RAR, or TAR-family archive directly from source paths.
 ///
 /// Unlike exporting a ZAR archive, this scans source files and writes them into
 /// the selected external container without staging an intermediate ZAR archive.
@@ -856,9 +870,10 @@ pub fn create_external_archive_with_progress(
         match format {
             ExportFormat::Zip => "Writing ZIP archive",
             ExportFormat::SevenZip => "Writing 7-Zip archive",
+            ExportFormat::Rar => "Writing RAR archive",
             ExportFormat::Tar => "Writing TAR archive",
         },
-        if format == ExportFormat::SevenZip {
+        if matches!(format, ExportFormat::SevenZip | ExportFormat::Rar) {
             0
         } else {
             output_size
@@ -882,6 +897,14 @@ pub fn create_external_archive_with_progress(
             options.password,
             progress.0,
         )?,
+        ExportFormat::Rar => write_rar(
+            &temporary_output,
+            &entries,
+            options.compression_level,
+            compression_method,
+            options.password,
+            progress.0,
+        )?,
         ExportFormat::Tar => write_tar(
             &temporary_output,
             &entries,
@@ -902,7 +925,7 @@ pub fn create_external_archive_with_progress(
 /// Validates options shared by direct create and ZAR export.
 ///
 /// Compression levels range from 0 (fastest) to 9 (best compression). Password
-/// encryption is available only for ZIP and 7z.
+/// encryption is available for ZIP, 7z, and RAR.
 /// The destination is only installed after the complete external archive is written.
 fn validate_export_options(
     format: ExportFormat,
@@ -936,7 +959,7 @@ fn validate_export_options(
         return Err("export password must not be empty".into());
     }
     if options.password.is_some() && !format.supports_password() {
-        return Err("password encryption is supported only for ZIP and 7-Zip exports".into());
+        return Err("password encryption is supported only for ZIP, 7-Zip, and RAR exports".into());
     }
     if options.password.is_some() && compression_method == ExportCompressionMethod::Deflate64 {
         return Err("Deflate64 ZIP export does not support password encryption".into());
@@ -1222,9 +1245,10 @@ pub fn export_archive_with_progress(
         match format {
             ExportFormat::Zip => "Writing ZIP archive",
             ExportFormat::SevenZip => "Writing 7-Zip archive",
+            ExportFormat::Rar => "Writing RAR archive",
             ExportFormat::Tar => "Writing TAR archive",
         },
-        if format == ExportFormat::SevenZip {
+        if matches!(format, ExportFormat::SevenZip | ExportFormat::Rar) {
             0
         } else {
             output_size
@@ -1245,6 +1269,14 @@ pub fn export_archive_with_progress(
             options.compression_level,
             compression_method,
             options.seven_zip_filter,
+            options.password,
+            progress.0,
+        )?,
+        ExportFormat::Rar => write_rar(
+            &temporary_output,
+            &entries,
+            options.compression_level,
+            compression_method,
             options.password,
             progress.0,
         )?,
@@ -1840,6 +1872,147 @@ fn write_zip_entry_spool(
         io::copy(&mut reader, &mut writer)?;
     }
     writer.finish().map_err(io::Error::other)?;
+    Ok(())
+}
+
+#[cfg(feature = "archive-export")]
+fn rar_compression_level(level: u8) -> u8 {
+    // RAR accepts levels 0 through 5. Round the shared 0-through-9 setting
+    // onto that scale; the default level 6 therefore matches native `rar -m3`.
+    u8::try_from((u16::from(level) * 5 + 4) / 9).unwrap_or(5)
+}
+
+#[cfg(feature = "archive-export")]
+fn rar_timestamp(time: Option<SystemTime>) -> Option<rars::Timestamp> {
+    time.and_then(|time| rars::Timestamp::try_from(time).ok())
+}
+
+#[cfg(feature = "archive-export")]
+fn set_rar_times(
+    builder: &mut rars::Builder,
+    name: &[u8],
+    entry: &ExportEntry,
+) -> rars::Result<()> {
+    builder.set_times(
+        name,
+        rars::FileTimes {
+            modified: rar_timestamp(entry.modified),
+            created: rar_timestamp(entry.created),
+            accessed: rar_timestamp(entry.accessed),
+        },
+    )
+}
+
+#[cfg(feature = "archive-export")]
+struct RarWriteProgress<'a> {
+    progress: Option<&'a dyn Progress>,
+}
+
+#[cfg(feature = "archive-export")]
+impl rars::WriteProgress for RarWriteProgress<'_> {
+    fn report(&self, event: rars::WriteProgressEvent<'_>) {
+        let Some(progress) = self.progress else {
+            return;
+        };
+        match event {
+            rars::WriteProgressEvent::EntryStarted { name, .. } => {
+                progress.message(&format!(
+                    "Writing RAR entry {}",
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            rars::WriteProgressEvent::EntryFinished { input_bytes, .. } => {
+                progress.advance(input_bytes);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.progress.is_some_and(Progress::is_cancelled)
+    }
+}
+
+#[cfg(feature = "archive-export")]
+fn write_rar(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !matches!(
+        method,
+        ExportCompressionMethod::Rar | ExportCompressionMethod::Copy
+    ) {
+        return Err(format!("{} is not a RAR compression method", method.label()).into());
+    }
+    if entries
+        .iter()
+        .any(|entry| matches!(entry.kind, ExportEntryKind::WindowsReparsePoint { .. }))
+    {
+        return Err("RAR export does not support Windows reparse points".into());
+    }
+
+    let password = password.map(|value| Zeroizing::new(value.as_bytes().to_vec()));
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50)
+        .compression_level(Some(rar_compression_level(compression_level)))
+        .store(method == ExportCompressionMethod::Copy || compression_level == 0)
+        .password(password.as_ref().map(|value| value.to_vec()))
+        .header_encryption(password.is_some());
+    let progress = RarWriteProgress { progress };
+    for entry in entries {
+        if progress.progress.is_some_and(Progress::is_cancelled) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
+        }
+        let name = entry.archive_path.as_bytes().to_vec();
+        let modified = rar_timestamp(entry.modified);
+        match &entry.kind {
+            ExportEntryKind::Directory => {
+                builder.add_directory(name.clone(), modified, Some(entry.unix_mode()))?;
+            }
+            ExportEntryKind::Symlink(target) => {
+                builder.add_unix_symlink(
+                    name.clone(),
+                    target.as_bytes().to_vec(),
+                    false,
+                    modified,
+                    Some(entry.unix_mode()),
+                )?;
+            }
+            ExportEntryKind::File => {
+                if let Some(payload) = &entry.payload {
+                    builder.add_bytes(
+                        name.clone(),
+                        payload.clone(),
+                        modified,
+                        Some(entry.unix_mode()),
+                    )?;
+                } else {
+                    builder.add_source(
+                        name.clone(),
+                        rars::EntrySource::from_path(&entry.source),
+                        modified,
+                        Some(entry.unix_mode()),
+                    )?;
+                }
+            }
+            ExportEntryKind::NamedPipe
+            | ExportEntryKind::UnixSocket
+            | ExportEntryKind::Device { .. } => {
+                // RAR records the Unix file type but not device numbers.
+                builder.add_bytes(name.clone(), Vec::new(), modified, Some(entry.unix_mode()))?;
+            }
+            ExportEntryKind::WindowsReparsePoint { .. } => {
+                return Err("RAR export does not support Windows reparse points".into());
+            }
+        }
+        set_rar_times(&mut builder, &name, entry)?;
+    }
+    builder
+        .write_to_path(output, Some(&progress))
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -2519,6 +2692,7 @@ mod tests {
         for (extension, method) in [
             ("zip", ExportCompressionMethod::Deflate),
             ("7z", ExportCompressionMethod::Lzma2),
+            ("rar", ExportCompressionMethod::Rar),
             ("tar", ExportCompressionMethod::Copy),
             ("tar.gz", ExportCompressionMethod::Gzip),
             ("tar.xz", ExportCompressionMethod::Xz),
@@ -3324,12 +3498,230 @@ mod tests {
     }
 
     #[test]
+    fn rar_writer_preserves_contents_times_and_unix_special_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("file.txt");
+        fs::write(&source, b"file bytes").unwrap();
+        let entry = |source: PathBuf, archive_path: &str, kind, size| {
+            let is_directory = matches!(&kind, ExportEntryKind::Directory);
+            ExportEntry {
+                source,
+                archive_path: archive_path.to_owned(),
+                kind,
+                payload: None,
+                is_directory,
+                size,
+                #[cfg(unix)]
+                mode: 0o644,
+                permissions: Some(0o644),
+                modified: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)),
+                created: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_001)),
+                accessed: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_002)),
+            }
+        };
+        let entries = vec![
+            entry(source, "file.txt", ExportEntryKind::File, 10),
+            entry(PathBuf::new(), "empty", ExportEntryKind::Directory, 0),
+            entry(
+                PathBuf::new(),
+                "link",
+                ExportEntryKind::Symlink("file.txt".to_owned()),
+                0,
+            ),
+            entry(PathBuf::new(), "pipe", ExportEntryKind::NamedPipe, 0),
+            entry(PathBuf::new(), "socket", ExportEntryKind::UnixSocket, 0),
+            entry(
+                PathBuf::new(),
+                "character",
+                ExportEntryKind::Device {
+                    kind: DeviceKind::Character,
+                    major: 1,
+                    minor: 2,
+                },
+                0,
+            ),
+            entry(
+                PathBuf::new(),
+                "block",
+                ExportEntryKind::Device {
+                    kind: DeviceKind::Block,
+                    major: 3,
+                    minor: 4,
+                },
+                0,
+            ),
+        ];
+        let output = directory.path().join("special.rar");
+        write_rar(
+            &output,
+            &entries,
+            6,
+            ExportCompressionMethod::Rar,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let parsed = rars::ArchiveReader::read_owned(fs::read(&output).unwrap()).unwrap();
+        let member = parsed
+            .members()
+            .find(|member| member.meta.name == b"file.txt")
+            .unwrap();
+        let times = member.times().unwrap();
+        assert_eq!(
+            times.modified.map(|time| time.unix_seconds()),
+            Some(1_600_000_000)
+        );
+        assert_eq!(
+            times.created.map(|time| time.unix_seconds()),
+            Some(1_600_000_001)
+        );
+        assert_eq!(
+            times.accessed.map(|time| time.unix_seconds()),
+            Some(1_600_000_002)
+        );
+
+        let imported = directory.path().join("imported.zar");
+        super::super::create::create_archive(
+            imported.to_str().unwrap(),
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        let contents = super::super::extract::extract_archive_to_memory(
+            imported.to_str().unwrap(),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(contents.get("file.txt"), Some(&b"file bytes".to_vec()));
+        let toc = super::super::list::list_archive(imported.to_str().unwrap(), None, None).unwrap();
+        let path = |name: &str| crate::ArchivePath::new(name).unwrap();
+        assert_eq!(
+            toc.get(&path("link")),
+            Some(&TocEntry::Symlink {
+                target: "file.txt".to_owned()
+            })
+        );
+        assert_eq!(toc.get(&path("pipe")), Some(&TocEntry::NamedPipe));
+        assert_eq!(toc.get(&path("socket")), Some(&TocEntry::UnixSocket));
+        assert_eq!(
+            toc.get(&path("character")),
+            Some(&TocEntry::Device {
+                kind: DeviceKind::Character,
+                major: 0,
+                minor: 0,
+            })
+        );
+        assert_eq!(
+            toc.get(&path("block")),
+            Some(&TocEntry::Device {
+                kind: DeviceKind::Block,
+                major: 0,
+                minor: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rar_writer_encrypts_headers_and_rejects_reparse_points() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("file.txt");
+        fs::write(&source, b"secret contents").unwrap();
+        let entry = ExportEntry {
+            source,
+            archive_path: "file.txt".to_owned(),
+            kind: ExportEntryKind::File,
+            payload: None,
+            is_directory: false,
+            size: 15,
+            #[cfg(unix)]
+            mode: 0o644,
+            permissions: Some(0o644),
+            modified: None,
+            created: None,
+            accessed: None,
+        };
+        let output = directory.path().join("encrypted.rar");
+        write_rar(
+            &output,
+            std::slice::from_ref(&entry),
+            6,
+            ExportCompressionMethod::Rar,
+            Some("secret"),
+            None,
+        )
+        .unwrap();
+        let bytes = fs::read(&output).unwrap();
+        assert!(rars::ArchiveReader::read_owned(bytes.clone()).is_err());
+        assert!(
+            rars::ArchiveReader::read_owned_with_options(
+                bytes.clone(),
+                rars::ArchiveReadOptions::with_password(b"wrong"),
+            )
+            .is_err()
+        );
+        let archive = rars::ArchiveReader::read_owned_with_options(
+            bytes,
+            rars::ArchiveReadOptions::with_password(b"secret"),
+        )
+        .unwrap();
+        assert_eq!(archive.members().next().unwrap().meta.name, b"file.txt");
+
+        let reparse = ExportEntry {
+            kind: ExportEntryKind::WindowsReparsePoint {
+                tag: 1,
+                data: vec![0xab],
+                is_directory: false,
+            },
+            ..entry
+        };
+        let rejected = directory.path().join("rejected.rar");
+        let error = write_rar(
+            &rejected,
+            std::slice::from_ref(&reparse),
+            6,
+            ExportCompressionMethod::Rar,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support Windows reparse points")
+        );
+        assert!(!rejected.exists());
+    }
+
+    #[test]
+    fn rar_compression_levels_map_to_the_native_scale() {
+        let expected = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5];
+        for (level, expected) in expected.into_iter().enumerate() {
+            assert_eq!(rar_compression_level(level as u8), expected);
+        }
+        assert_eq!(
+            ExportCompressionMethod::default_for(ExportFormat::Rar),
+            ExportCompressionMethod::Rar
+        );
+        assert_eq!(
+            ExportCompressionMethod::Rar.output_suffix(ExportFormat::Rar),
+            ".rar"
+        );
+        assert!(ExportFormat::Rar.supports_password());
+    }
+
+    #[test]
     fn output_format_is_selected_from_compound_suffix_case_insensitively() {
         assert_eq!(
             ExportFormat::from_path(Path::new("backup.TAR.XZ")).unwrap(),
             ExportFormat::Tar
         );
-        assert!(ExportFormat::from_path(Path::new("backup.rar")).is_err());
+        assert_eq!(
+            ExportFormat::from_path(Path::new("backup.rar")).unwrap(),
+            ExportFormat::Rar
+        );
     }
 
     #[test]
@@ -3417,6 +3809,7 @@ mod tests {
         for (extension, method) in [
             ("zip", ExportCompressionMethod::Deflate),
             ("7z", ExportCompressionMethod::Lzma2),
+            ("rar", ExportCompressionMethod::Rar),
             ("tar.gz", ExportCompressionMethod::Gzip),
             ("tar.xz", ExportCompressionMethod::Xz),
         ] {
@@ -3462,7 +3855,34 @@ mod tests {
     }
 
     #[test]
-    fn output_password_protects_zip_and_7z_and_is_rejected_for_tar() {
+    fn rar_copy_method_stores_members() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("copy.rar");
+        fs::write(&source, b"stored without compression").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        export_archive_with_progress(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions {
+                compression_method: Some(ExportCompressionMethod::Copy),
+                ..Default::default()
+            },
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+        let parsed = rars::ArchiveReader::read_owned(fs::read(output).unwrap()).unwrap();
+        assert!(parsed.members().next().unwrap().meta.is_stored);
+    }
+
+    #[test]
+    fn output_password_protects_zip_7z_and_rar_and_is_rejected_for_tar() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.txt");
         let second = directory.path().join("second.txt");
@@ -3473,7 +3893,7 @@ mod tests {
         super::super::create::create_archive(archive.to_str().unwrap(), &sources).unwrap();
         let password = "export-secret";
 
-        for extension in ["zip", "7z"] {
+        for extension in ["zip", "7z", "rar"] {
             let output = directory.path().join(format!("protected.{extension}"));
             export_archive_with_progress(
                 archive.to_str().unwrap(),
@@ -3482,8 +3902,10 @@ mod tests {
                     compression_level: 9,
                     compression_method: Some(if extension == "zip" {
                         ExportCompressionMethod::Deflate
-                    } else {
+                    } else if extension == "7z" {
                         ExportCompressionMethod::Lzma2
+                    } else {
+                        ExportCompressionMethod::Rar
                     }),
                     password: Some(password),
                     ..Default::default()
@@ -3508,7 +3930,7 @@ mod tests {
                     io::copy(&mut entry, &mut contents).unwrap();
                     assert_eq!(contents, expected);
                 }
-            } else {
+            } else if extension == "7z" {
                 sevenz_turbo::decompress_file_with_password(
                     &output,
                     &extracted,
@@ -3523,6 +3945,33 @@ mod tests {
                     fs::read(extracted.join("second.txt")).unwrap(),
                     b"parallel password-protected output"
                 );
+            } else {
+                let bytes = fs::read(&output).unwrap();
+                assert!(rars::ArchiveReader::read(&bytes).is_err());
+                let archive = rars::ArchiveReader::read_with_options(
+                    &bytes,
+                    rars::ArchiveReadOptions::with_password(password.as_bytes()),
+                )
+                .unwrap();
+                archive.test(Some(password.as_bytes())).unwrap();
+                assert!(archive.test(Some(b"wrong")).is_err());
+                for (name, expected) in [
+                    ("source.txt", b"password-protected output".as_slice()),
+                    (
+                        "second.txt",
+                        b"parallel password-protected output".as_slice(),
+                    ),
+                ] {
+                    let index = archive
+                        .members()
+                        .position(|member| member.meta.name == name.as_bytes())
+                        .unwrap();
+                    let contents = archive
+                        .read_member_at(index, Some(password.as_bytes()))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(contents, expected);
+                }
             }
         }
 
@@ -3543,7 +3992,7 @@ mod tests {
                 None,
             )
             .unwrap_err();
-            assert!(error.to_string().contains("only for ZIP and 7-Zip"));
+            assert!(error.to_string().contains("only for ZIP, 7-Zip, and RAR"));
             assert!(!output.exists());
         }
     }
@@ -3778,7 +4227,7 @@ mod tests {
             .to_string()
         };
 
-        assert!(options(Path::new("bad.rar"), ExportOptions::default()).contains("filename"));
+        assert!(options(Path::new("bad.unknown"), ExportOptions::default()).contains("filename"));
         let bad_zip = directory.path().join("bad.zip");
         let wrong_zip = directory.path().join("wrong.zip");
         let wrong_tar = directory.path().join("wrong.tar.gz");
@@ -3969,7 +4418,7 @@ mod tests {
     }
 
     #[test]
-    fn zip_and_tar_writers_honor_cancellation_and_tar_finishes_formats() {
+    fn zip_tar_and_rar_writers_honor_cancellation_and_tar_finishes_formats() {
         struct Cancelled;
         impl Progress for Cancelled {
             fn message(&self, _: &str) {}
@@ -4020,6 +4469,21 @@ mod tests {
             )
             .is_err()
         );
+        let cancelled_rar = directory.path().join("cancelled.rar");
+        assert!(
+            write_rar(
+                &cancelled_rar,
+                std::slice::from_ref(&entry),
+                6,
+                ExportCompressionMethod::Rar,
+                None,
+                Some(&Cancelled),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled")
+        );
+        assert!(!cancelled_rar.exists());
 
         for method in [
             ExportCompressionMethod::Gzip,

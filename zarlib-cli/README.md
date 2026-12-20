@@ -203,6 +203,7 @@ zarc move backup.zar new.txt docs/new.txt
 zarc create backup.zar docs/ src/ report.txt
 zarc create backup.zip docs/ src/
 zarc create backup.7z --compression-method lzma2 docs/
+zarc create backup.rar docs/
 zarc create backup.tar docs/ src/
 zarc create backup.tar.gz docs/
 zarc create backup.tar.xz docs/
@@ -220,9 +221,9 @@ zarc create --user backup.zar docs/
 
 `create` makes a new archive and refuses to replace an existing output file by
 default. Pass `--overwrite` to atomically replace an existing archive after the
-new archive has been created and validated. Output suffixes `.zip`, `.7z`, `.tar`,
-`.tar.gz`/`.tgz`, and `.tar.xz`/`.txz` create those formats directly from source
-files without an intermediate ZAR archive. `.zar` keeps the native ZAR creation
+new archive has been created and validated. Output suffixes `.zip`, `.7z`, `.rar`,
+`.tar`, `.tar.gz`/`.tgz`, and `.tar.xz`/`.txz` create those formats directly from
+source files without an intermediate ZAR archive. `.zar` keeps the native ZAR creation
 path and its ZAR-specific options.
 Directories are scanned recursively. Paths inside the current working
 directory are stored relative to it; an absolute input outside it is stored
@@ -241,10 +242,10 @@ Options:
 
 - `--block-size SIZE`: `64K` through `32M`, or `auto`. The default is 8 MiB;
   `auto` selects a size based on available memory.
-- `--compression-level LEVEL`: ZAR Zstandard levels `-7` through `22` (default `3`); direct ZIP/7z/TAR creation accepts `0` through `9` (default `6`).
-- `--compression-method METHOD`: select the direct archive compression method (for example, `lzma2` for 7z or `xz` for `.tar.xz`).
+- `--compression-level LEVEL`: ZAR Zstandard levels `-7` through `22` (default `3`); direct ZIP/7z/RAR/TAR creation accepts `0` through `9` (default `6`). RAR maps this range onto its native levels 0 through 5, so level 6 matches `rar -m3`.
+- `--compression-method METHOD`: select the direct archive compression method (for example, `lzma2` for 7z, `rar` or `copy` for RAR, or `xz` for `.tar.xz`).
 - `--filter FILTER`: optional 7z preprocessing filter for direct `.7z` creation.
-- `--password`: prompt without echo; encrypt ZAR headers/data or direct ZIP/7z entries.
+- `--password`: prompt without echo; encrypt ZAR headers/data, direct ZIP/7z entries, or RAR data and headers.
 - `--password-stdin`: encrypt using the first line from redirected standard input.
 - `--overwrite`: replace the target archive if it already exists.
 - `--metadata`: record supported platform-specific owner, group, and
@@ -325,19 +326,23 @@ conversion fails or no supported archives match. `--block-size` and
 ```sh
 zarc export backup.zar backup.zip --compression-method deflate
 zarc export backup.zar backup.7z --compression-method lzma2 --filter bcj-x86
+zarc export backup.zar backup.rar --compression-method rar
 zarc export backup.zar backup.tar.bz2 --compression-method bzip2 --compression-level 9
 ```
 
 Export writes the selected archive state (latest by default, or `--to COMMIT_ID`).
-The output suffix selects the container (`.zip`, `.7z`, or TAR suffix), while
-`--compression-method` selects its codec. Defaults are Deflate for ZIP, LZMA2
-for 7-Zip, and Gzip for TAR. ZIP supports Deflate, Deflate64, BZip2, Zstandard,
-XZ, and PPMd export; ZIP LZMA is import-only. ZIP AES encryption cannot be
-combined with Deflate64. 7-Zip supports Copy, LZMA/LZMA2, PPMd, BZip2, Deflate,
-Brotli, LZ4, and Zstandard; `--filter` selects an optional 7-Zip filter.
-TAR supports Copy, Gzip, BZip2, XZ, LZMA (`.tar.lzma`), and Zstandard.
-Compression level defaults to 6; use `--output-password` to encrypt supported
-ZIP/7-Zip output.
+The output suffix selects the container (`.zip`, `.7z`, `.rar`, or TAR suffix),
+while `--compression-method` selects its codec. Defaults are Deflate for ZIP,
+LZMA2 for 7-Zip, native RAR for RAR5, and Gzip for TAR. ZIP supports Deflate,
+Deflate64, BZip2, Zstandard, XZ, and PPMd export; ZIP LZMA is import-only. ZIP AES
+encryption cannot be combined with Deflate64. 7-Zip supports Copy, LZMA/LZMA2,
+PPMd, BZip2, Deflate, Brotli, LZ4, and Zstandard; `--filter` selects an optional
+7-Zip filter. RAR supports native RAR compression and Copy. TAR supports Copy,
+Gzip, BZip2, XZ, LZMA (`.tar.lzma`), and Zstandard.
+Compression level defaults to 6; use `--output-password` to encrypt ZIP/7-Zip
+output or RAR member data and headers. RAR preserves symlinks and Unix special
+entry types, but not Windows reparse points or device numbers (imported devices
+use `0:0`).
 
 ### Append, remove, and compact commits
 

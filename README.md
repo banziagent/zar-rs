@@ -25,8 +25,8 @@ CLI, desktop manager, virtual filesystem, network tools, and language bindings.
   authenticated encryption with AES-256-GCM or ChaCha20-Poly1305.
 - **One shared engine:** CLI, GUI, bindings, and streaming tools use the same
   Rust archive implementation.
-- **Flexible workflows:** import common archive formats, search without
-  extracting, mount read-only, and transfer files over a network.
+- **Flexible workflows:** import and export common archive formats, search
+  without extracting, mount read-only, and transfer files over a network.
 
 ## See it in action
 
@@ -44,14 +44,18 @@ The desktop manager can browse the same archive:
 
 Install `zarc` with `cargo install --path zarlib-cli`, or use an
 [installer or package](./doc/installing.md). Then create, inspect, verify, and
-restore an archive:
+restore and export an archive:
 
 ```sh
 zarc create backup.zar documents/ src/
 zarc info backup.zar
 zarc check backup.zar
 zarc extract backup.zar --output ./restored/
+zarc export backup.zar backup.rar
 ```
+
+External export supports ZIP, 7z, RAR5, and TAR variants. RAR export uses native
+RAR compression and can encrypt both member data and headers.
 
 For updates, history, encryption, metadata, import formats, and backup
 guidance, see the [user guide](./doc/user-guide.md). The full command

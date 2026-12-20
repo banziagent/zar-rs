@@ -707,6 +707,7 @@ fn parse_export_compression_method(value: &str) -> PyResult<operations::ExportCo
         "ppmd" => Ok(Method::Ppmd),
         "lzma" => Ok(Method::Lzma),
         "lzma2" => Ok(Method::Lzma2),
+        "rar" => Ok(Method::Rar),
         "brotli" => Ok(Method::Brotli),
         "lz4" => Ok(Method::Lz4),
         "copy" => Ok(Method::Copy),

@@ -299,13 +299,13 @@ The operation fails if a commit outside the range refers to data stored by a com
 
 #### `export(to:options:)`
 
-Exports a selected archive state to ZIP, 7z, or TAR based on the output filename.
+Exports a selected archive state to ZIP, 7z, RAR5, or TAR based on the output filename.
 
 ```swift
 func export(to output: String, options: ExportOptions = .init()) throws
 ```
 
-Set `options.password` for ZIP/7z output encryption. The `compressionMethod`
+Set `options.password` for ZIP/7z output encryption or RAR data and header encryption. The `compressionMethod`
 and `sevenZipFilter` options select external-container codecs; see the C binding
 guide for supported combinations and suffix requirements.
 

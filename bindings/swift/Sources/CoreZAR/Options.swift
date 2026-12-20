@@ -132,7 +132,7 @@ public struct ExportOptions: Sendable, Hashable {
 
 /// Compression methods supported by the external archive exporter.
 public enum ExportCompressionMethod: String, Sendable, Hashable, CaseIterable {
-    case deflate, deflate64, bzip2, zstandard, xz, ppmd, lzma, lzma2, brotli, lz4, copy, gzip
+    case deflate, deflate64, bzip2, zstandard, xz, ppmd, lzma, lzma2, rar, brotli, lz4, copy, gzip
 }
 
 /// Optional 7z precompression filter.

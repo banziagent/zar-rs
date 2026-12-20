@@ -20,6 +20,8 @@ archive-export = [
     "dep:gzp",
     "sevenz-turbo/deflate",
     "gzp/deflate",
+    "rars/write",
+    "rars/parallel",
 ]
 
 [dependencies]

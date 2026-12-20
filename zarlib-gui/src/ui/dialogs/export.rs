@@ -48,7 +48,7 @@ impl ExportDialog {
         {
             Some("Preprocessing filters are available only for 7-Zip archives.")
         } else if !self.password.is_empty() && !self.format.supports_password() {
-            Some("Password encryption is available only for ZIP and 7-Zip archives.")
+            Some("Password encryption is available only for ZIP, 7-Zip, and RAR archives.")
         } else {
             None
         }
@@ -78,6 +78,7 @@ fn path_with_format(
         ".tar",
         ".zip",
         ".7z",
+        ".rar",
     ];
     let stem = suffixes
         .iter()
@@ -416,6 +417,14 @@ mod tests {
                 operations::ExportCompressionMethod::Lzma,
             ),
             PathBuf::from("backup.tar.lzma")
+        );
+        assert_eq!(
+            path_with_format(
+                Path::new("backup.rar"),
+                operations::ExportFormat::Zip,
+                operations::ExportCompressionMethod::Deflate,
+            ),
+            PathBuf::from("backup.zip")
         );
     }
 

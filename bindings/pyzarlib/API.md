@@ -88,12 +88,13 @@ export_archive(
 ) -> None
 ```
 
-Exports the state through `to` (latest by default) to ZIP, 7z, or TAR as
-selected by the output suffix. `output_password` encrypts ZIP/7z output;
-`password` is not an argument here because archive history credentials are
-provided via `passwords`. ZIP and 7z support output passwords; TAR does not.
-`compression_method` accepts `deflate`, `deflate64`, `bzip2`, `zstandard`,
-`xz`, `ppmd`, `lzma`, `lzma2`, `brotli`, `lz4`, `copy`, or `gzip`. Method and
+Exports the state through `to` (latest by default) to ZIP, 7z, RAR5, or TAR as
+selected by the output suffix. `output_password` encrypts ZIP/7z output or RAR
+data and headers; `password` is not an argument here because archive history
+credentials are provided via `passwords`. ZIP, 7z, and RAR support output
+passwords; TAR does not. `compression_method` accepts `deflate`, `deflate64`,
+`bzip2`, `zstandard`, `xz`, `ppmd`, `lzma`, `lzma2`, `rar`, `brotli`, `lz4`,
+`copy`, or `gzip`. Method and
 format combinations and output suffixes are validated. 7z-only
 `seven_zip_filter` accepts `bcj-x86`, `bcj-ppc`, `bcj-ia64`, `bcj-arm`,
 `bcj-arm64`, `bcj-arm-thumb`, `bcj-sparc`, `bcj-risc-v`, `bcj2`, or `delta`.

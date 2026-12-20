@@ -68,15 +68,14 @@ python scripts/benchmark_extract_create.py
 
 The script uses `testdata/linux-6.18.67-built.zar` by default and writes
 `doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. It measures
-creation of ZIP, 7z, TAR, TAR.GZ, TAR.XZ, and ZAR with their native
+creation of ZIP, 7z, RAR, TAR, TAR.GZ, TAR.XZ, and ZAR with their native
 command-line tools. It also benchmarks `zarc create` directly for each supported
-external output suffix: ZIP, 7z, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ. Its
+external output suffix: ZIP, 7z, RAR, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ. Its
 compression levels match the native-tool cases where comparable: ZIP 6, 7z 5,
-and gzip/xz TAR variants 6; TAR is uncompressed. Extraction tests use native
-command-line tools plus `zarc`'s import/extract path. If `rar` is
-installed, it also prepares a RAR archive and measures extraction with
-`unrar`/`rar` and `zarc`. RAR creation is deliberately outside the timed
-creation comparison. Create report rows identify native tools versus `zarc` so
+RAR `-m3` (`zarc` level 6), and gzip/xz TAR variants 6; TAR is uncompressed.
+Extraction tests use native command-line tools plus `zarc`'s import/extract path.
+An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
+`zarc`. Create report rows identify native tools versus `zarc` so
 both producer outputs are also independently extracted and validated. The script
 validates regular-file paths and sizes after
 each extraction, supports `--iterations`, `--archive`, `--zarc`, and `--report`,

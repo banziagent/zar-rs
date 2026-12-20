@@ -20,6 +20,7 @@ pub(crate) enum ExportCompressionMethodArg {
     Ppmd,
     Lzma,
     Lzma2,
+    Rar,
     Brotli,
     Lz4,
     Copy,
@@ -38,6 +39,7 @@ impl From<ExportCompressionMethodArg> for zarlib::operations::ExportCompressionM
             ExportCompressionMethodArg::Ppmd => Method::Ppmd,
             ExportCompressionMethodArg::Lzma => Method::Lzma,
             ExportCompressionMethodArg::Lzma2 => Method::Lzma2,
+            ExportCompressionMethodArg::Rar => Method::Rar,
             ExportCompressionMethodArg::Brotli => Method::Brotli,
             ExportCompressionMethodArg::Lz4 => Method::Lz4,
             ExportCompressionMethodArg::Copy => Method::Copy,
@@ -158,7 +160,7 @@ pub(crate) enum Command {
     #[command(
         alias = "c",
         about = "Create an archive from files and directories",
-        long_about = "Create a new single-commit ZAR archive from specified files and directories. When ARCHIVE ends in .zip, .7z, .tar, .tar.gz/.tgz, or .tar.xz/.txz, create that format directly without an intermediate ZAR archive.\n\n\
+        long_about = "Create a new single-commit ZAR archive from specified files and directories. When ARCHIVE ends in .zip, .7z, .rar, .tar, .tar.gz/.tgz, or .tar.xz/.txz, create that format directly without an intermediate ZAR archive.\n\n\
             The pipeline scans all input paths, groups files into empty, tiny (1-8 bytes), small, \
             and big files, detects hard links by filesystem inode/identity to reuse block indices, \
             deduplicates identical contents using xxhash3 and content comparison, compresses data \
@@ -170,6 +172,7 @@ pub(crate) enum Command {
               zarc create archive.zar docs/ src/ file.txt\n  \
               zarc create backup.zip docs/ src/\n  \
               zarc create backup.7z --compression-method lzma2 docs/\n  \
+              zarc create backup.rar docs/\n  \
               zarc create backup.tar.gz docs/\n  \
               zarc create backup.tar.xz docs/\n  \
               zarc create converted.zar downloaded.zip\n  \
@@ -194,7 +197,7 @@ pub(crate) enum Command {
     Create {
         #[arg(
             value_name = "ARCHIVE",
-            help = "Target archive file path (.zar, .zip, .7z, .tar, .tar.gz, .tgz, .tar.xz, or .txz)"
+            help = "Target archive file path (.zar, .zip, .7z, .rar, .tar, .tar.gz, .tgz, .tar.xz, or .txz)"
         )]
         archive: String,
         #[arg(
@@ -1175,12 +1178,13 @@ pub(crate) enum Command {
         filelist: Vec<PathBuf>,
     },
     #[command(
-        about = "Export a ZAR archive to ZIP, 7z, or TAR",
-        long_about = "Export the archive state through the latest commit, or through --to when specified. The container is selected from its suffix: .zip, .7z, or .tar.*. Symbolic links, Windows reparse points, and Unix special entries are preserved in the exported archive.
+        about = "Export a ZAR archive to ZIP, 7z, RAR, or TAR",
+        long_about = "Export the archive state through the latest commit, or through --to when specified. The container is selected from its suffix: .zip, .7z, .rar, or .tar.*. ZIP, 7z, and TAR preserve symbolic links, supported Windows reparse points, and Unix special entries. RAR preserves symbolic links and Unix special entry types, but not Windows reparse points or device numbers.
 
 USAGE EXAMPLES:
   zarc export archive.zar archive.zip
   zarc export archive.zar archive.7z --to 00000002
+  zarc export archive.zar archive.rar --compression-method rar
   zarc export archive.zar archive.tar.gz --compression-method gzip
   zarc export archive.zar archive.7z --compression-method lzma2 --filter bcj-x86
   zarc export archive.zar encrypted.zip --compression-level 9 --output-password"
@@ -1190,7 +1194,7 @@ USAGE EXAMPLES:
         archive: String,
         #[arg(
             value_name = "OUTPUT",
-            help = "Output file (.zip, .7z, or .tar, optionally compressed)"
+            help = "Output file (.zip, .7z, .rar, or .tar, optionally compressed)"
         )]
         output: PathBuf,
         #[arg(
@@ -1227,7 +1231,7 @@ USAGE EXAMPLES:
         #[arg(
             long,
             conflicts_with = "output_password_stdin",
-            help = "Prompt for a password to protect the exported ZIP or 7z archive"
+            help = "Prompt for a password to protect the exported ZIP, 7z, or RAR archive"
         )]
         output_password: bool,
         #[arg(long = "output-password-stdin", conflicts_with_all = ["password", "password_stdin", "password_for", "output_password"], help = "Read the exported archive password from standard input")]

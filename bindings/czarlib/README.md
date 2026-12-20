@@ -93,10 +93,10 @@ The `export_archive` operation is available in builds with the `archive-export`
 feature (enabled by default for `czarlib`). It accepts `archive` and `output`,
 plus optional `to`, `compression_level` (0–9), `compression_method`,
 `seven_zip_filter`, `output_password`, `password`, `passwords`, and `overwrite`.
-`output_password` protects the exported ZIP/7z; `password` and `passwords`
-unlock encrypted source ZAR commits. Export format is selected by output suffix:
-ZIP (`.zip`), 7z (`.7z`), or supported TAR suffixes.
-Password encryption is available for ZIP and 7z only. For example:
+`output_password` protects exported ZIP/7z output or RAR data and headers;
+`password` and `passwords` unlock encrypted source ZAR commits. Export format is
+selected by output suffix: ZIP (`.zip`), 7z (`.7z`), RAR5 (`.rar`), or supported
+TAR suffixes. Password encryption is available for ZIP, 7z, and RAR. For example:
 
 ```json
 {"archive":"backup.zar","output":"backup.zip","output_password":"secure-output-password",
@@ -104,7 +104,7 @@ Password encryption is available for ZIP and 7z only. For example:
 ```
 
 `compression_method` accepts `deflate`, `deflate64`, `bzip2`, `zstandard`, `xz`,
-`ppmd`, `lzma`, `lzma2`, `brotli`, `lz4`, `copy`, or `gzip`; invalid format/method
+`ppmd`, `lzma`, `lzma2`, `rar`, `brotli`, `lz4`, `copy`, or `gzip`; invalid format/method
 combinations are rejected. 7z filters accept `bcj-x86`, `bcj-ppc`, `bcj-ia64`,
 `bcj-arm`, `bcj-arm64`, `bcj-arm-thumb`, `bcj-sparc`, `bcj-risc-v`, `bcj2`, and
 `delta`. A failure leaves the old destination untouched.

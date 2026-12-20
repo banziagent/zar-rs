@@ -1358,6 +1358,8 @@ fn direct_create_format(path: &str) -> Option<ExportFormat> {
         Some(ExportFormat::Zip)
     } else if filename.ends_with(".7z") {
         Some(ExportFormat::SevenZip)
+    } else if filename.ends_with(".rar") {
+        Some(ExportFormat::Rar)
     } else if [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz"]
         .iter()
         .any(|suffix| filename.ends_with(suffix))
@@ -1450,7 +1452,7 @@ fn execute(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     || encrypt && direct_format == Some(ExportFormat::Tar))
             {
                 return Err(
-                    "ZAR-only create options cannot be used when creating ZIP, 7z, or TAR directly"
+                    "ZAR-only create options cannot be used when creating ZIP, 7z, RAR, or TAR directly"
                         .into(),
                 );
             }

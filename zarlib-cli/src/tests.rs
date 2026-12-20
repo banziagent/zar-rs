@@ -181,6 +181,11 @@ fn create_command_accepts_direct_external_format_options() {
             crate::args::ExportCompressionMethodArg::Lzma2,
         ),
         (
+            "backup.rar",
+            "rar",
+            crate::args::ExportCompressionMethodArg::Rar,
+        ),
+        (
             "backup.tar.gz",
             "gzip",
             crate::args::ExportCompressionMethodArg::Gzip,
@@ -220,7 +225,7 @@ fn create_command_writes_external_archives_directly() {
     std::fs::create_dir_all(source.join("nested")).unwrap();
     let file = source.join("nested/hello.txt");
     std::fs::write(&file, b"direct zarc create").unwrap();
-    for extension in ["zip", "7z", "tar", "tar.gz", "tar.xz"] {
+    for extension in ["zip", "7z", "rar", "tar", "tar.gz", "tar.xz"] {
         let output = directory.path().join(format!("created.{extension}"));
         let parsed = Cli::try_parse_from([
             "zarc",
@@ -254,29 +259,32 @@ fn export_command_writes_the_selected_format() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("hello.txt");
     let archive = directory.path().join("source.zar");
-    let output = directory.path().join("export.tar.gz");
-    let imported = directory.path().join("imported.zar");
     std::fs::write(&input, b"export command contents").unwrap();
     operations::create_archive(archive.to_str().unwrap(), std::slice::from_ref(&input)).unwrap();
-
-    let cli = Cli::try_parse_from([
-        "zarc",
-        "export",
-        archive.to_str().unwrap(),
-        output.to_str().unwrap(),
-        "--no-progress",
-    ])
-    .unwrap();
-    assert_eq!(execute(cli).unwrap(), 0);
-
-    operations::create_archive(imported.to_str().unwrap(), std::slice::from_ref(&output)).unwrap();
     let original =
         operations::extract_archive_to_memory(archive.to_str().unwrap(), None, None, None, 0)
             .unwrap();
-    let actual =
-        operations::extract_archive_to_memory(imported.to_str().unwrap(), None, None, None, 0)
+
+    for extension in ["tar.gz", "rar"] {
+        let output = directory.path().join(format!("export.{extension}"));
+        let imported = directory.path().join(format!("imported-{extension}.zar"));
+        let cli = Cli::try_parse_from([
+            "zarc",
+            "export",
+            archive.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--no-progress",
+        ])
+        .unwrap();
+        assert_eq!(execute(cli).unwrap(), 0);
+
+        operations::create_archive(imported.to_str().unwrap(), std::slice::from_ref(&output))
             .unwrap();
-    assert_eq!(actual, original);
+        let actual =
+            operations::extract_archive_to_memory(imported.to_str().unwrap(), None, None, None, 0)
+                .unwrap();
+        assert_eq!(actual, original, "round trip failed for .{extension}");
+    }
 }
 
 #[test]

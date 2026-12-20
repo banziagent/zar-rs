@@ -5,12 +5,6 @@ until a version is released.
 
 ## Unreleased
 
-### Fixed
-
-- Fixed compression-method inference for compound TAR suffixes: `.tar.xz` and
-  `.txz` now select XZ automatically instead of defaulting to Gzip. Updated the
-  CLI help accordingly.
-
 ## 0.22.0 - 2026-12-20
 
 ### Added
@@ -38,7 +32,12 @@ until a version is released.
   prompting and redaction, package discovery, symlink limitations, and tests.
 - Added `scripts/update_commit_hash.py` to update PKGBUILD and Flatpak source
   revisions from HEAD or a specified tag.
-
+- Added native RAR5 export and direct `zarc create backup.rar` support, with
+  native RAR/Copy compression, mapped compression levels, optional data and
+  header encryption, timestamps, symlinks, and Unix special entry types. RAR
+  rejects Windows reparse points and does not preserve device numbers.
+- Added native `rar` and `zarc` RAR creation cases to
+  `scripts/benchmark_extract_create.py`.
 
 ### Changed
 
@@ -47,6 +46,8 @@ until a version is released.
   Linux 6.18.67 creation and extraction benchmark results.
 - Moved the Flatpak manifest to `packaging/linux/io.github.brmmm3.Zarg.yml`
   with a root-level symlink and refreshed package source revisions.
+- Updated the root, CLI, and GUI READMEs, binding API documentation,
+  compatibility matrix, and benchmark documentation for RAR export.
 
 ### Optimized
 
@@ -71,6 +72,12 @@ until a version is released.
 - Fixed zarg crashes when a dialog is opened on MacOS.
 - Fixed static Linux (musl) binary linking by using the `renameat2` system call
   directly when publishing newly created archives.
+- Fixed compression-method inference for compound TAR suffixes: `.tar.xz` and
+  `.txz` now select XZ automatically instead of defaulting to Gzip. Updated the
+  CLI help accordingly.
+- Fixed benchmark executable path resolution when creation commands use a
+  different working directory, and completed TGZ/TXZ creation and extraction
+  alias handling.
 
 ## 0.21.0 - 2026-12-12
 

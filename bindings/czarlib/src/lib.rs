@@ -477,6 +477,7 @@ fn parse_export_compression_method(
         "ppmd" => Ok(Method::Ppmd),
         "lzma" => Ok(Method::Lzma),
         "lzma2" => Ok(Method::Lzma2),
+        "rar" => Ok(Method::Rar),
         "brotli" => Ok(Method::Brotli),
         "lz4" => Ok(Method::Lz4),
         "copy" => Ok(Method::Copy),
@@ -4471,6 +4472,15 @@ mod tests {
         .unwrap();
         let contents: serde_json::Value = serde_json::from_str(&contents).unwrap();
         assert_eq!(contents["inside/file.txt"], serde_json::json!(b"from JSON"));
+    }
+
+    #[cfg(feature = "archive-export")]
+    #[test]
+    fn export_compression_method_parser_accepts_rar() {
+        assert_eq!(
+            crate::parse_export_compression_method("rar").unwrap(),
+            zarlib::operations::ExportCompressionMethod::Rar
+        );
     }
 
     #[test]
