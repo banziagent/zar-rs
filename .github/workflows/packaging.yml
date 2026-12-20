@@ -3,6 +3,10 @@ name: Packaging Linux Windows
 on:
   workflow_call:
     inputs:
+      tag:
+        description: Stable source tag (x.y.z) with existing x86-64 assets
+        required: false
+        type: string
       ci_run_id:
         description: Run containing same-commit CI binaries
         required: false
@@ -69,6 +73,33 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+      - name: Synchronize Flatpak source tag
+        if: matrix.format == 'flatpak'
+        env:
+          SOURCE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Flatpak packaging requires a stable x.y.z source tag, got: $SOURCE_TAG" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "+refs/tags/${SOURCE_TAG}:refs/tags/${SOURCE_TAG}"
+          commit="$(git rev-parse --verify "${SOURCE_TAG}^{commit}")"
+          manifest=packaging/linux/io.github.brmmm3.Zarg.yml
+          sed -i -E \
+            -e "s/^(        tag: ).*/\\1${SOURCE_TAG}/" \
+            -e "s/^(        commit: ).*/\\1${commit}/" \
+            "$manifest"
+          [[ $(grep -c '^        tag: ' "$manifest") -eq 1 ]]
+          [[ $(grep -c '^        commit: ' "$manifest") -eq 1 ]]
+          manifest_tag="$(sed -n 's/^        tag: //p' "$manifest")"
+          manifest_commit="$(sed -n 's/^        commit: //p' "$manifest")"
+          if [[ "$manifest_tag" != "$SOURCE_TAG" || "$manifest_commit" != "$commit" ]]; then
+            echo "Flatpak source mismatch: $manifest_tag $manifest_commit != $SOURCE_TAG $commit" >&2
+            exit 1
+          fi
+          echo "Flatpak source $manifest_tag resolves to $manifest_commit"
       - name: Set source epoch
         shell: bash
         run: |
