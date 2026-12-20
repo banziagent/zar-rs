@@ -1793,6 +1793,10 @@ def svg_chart(
             if show_cache and multiple_caches:
                 label += f" - {item['cache']}"
             parts.append(
+                f'<g class="bar-row" data-tool="{html.escape(method)}" tabindex="0">'
+            )
+            parts.append(f"<title>{html.escape(label)}</title>")
+            parts.append(
                 f'<text x="{label_width - 12}" y="{row_y + 17}" '
                 f'text-anchor="end" class="label">{html.escape(label)}</text>'
             )
@@ -1800,6 +1804,7 @@ def svg_chart(
                 parts.append(
                     f'<text x="{plot_x + 8}" y="{row_y + 17}" class="value">FAILED</text>'
                 )
+                parts.append("</g>")
                 continue
             minimum = float(item[minimum_key]) / divisor if minimum_key else 0.0
             value = float(item[maximum_key or key]) / divisor
@@ -1815,7 +1820,7 @@ def svg_chart(
             parts.extend(
                 [
                     (
-                        f'<rect x="{bar_x}" y="{row_y + 3}" width="{bar_width}" '
+                        f'<rect class="bar" x="{bar_x}" y="{row_y + 3}" width="{bar_width}" '
                         f'height="18" rx="4" fill="{color}" opacity="{opacity}"/>'
                     ),
                     (
@@ -1824,6 +1829,7 @@ def svg_chart(
                     ),
                 ]
             )
+            parts.append("</g>")
         return "\n".join(parts)
 
     def _resource_panel(
@@ -1909,7 +1915,7 @@ def svg_chart(
                 for sample in samples
             )
             parts.append(
-                f'<polyline points="{points}" fill="none" stroke="{color}" '
+                f'<polyline class="resource-line" data-tool="{html.escape(method)}" points="{points}" fill="none" stroke="{color}" '
                 f'stroke-width="1.5" stroke-dasharray="{dash}"/>'
             )
 
@@ -2004,6 +2010,25 @@ def svg_chart(
         f"{html.escape(summary)}</text>"
         for index, summary in enumerate(storage_summaries)
     )
+    interactive_script = """<script><![CDATA[
+(() => {
+  const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line'));
+  const clear = () => rows.forEach(row => row.classList.remove('highlighted', 'dimmed'));
+  const highlight = tool => rows.forEach(row => {
+    const match = row.getAttribute('data-tool') === tool;
+    row.classList.toggle('highlighted', match);
+    row.classList.toggle('dimmed', !match);
+  });
+  document.querySelectorAll('.bar-row').forEach(row => {
+    const tool = row.getAttribute('data-tool');
+    row.addEventListener('mouseenter', () => highlight(tool));
+    row.addEventListener('mouseleave', clear);
+    row.addEventListener('focus', () => highlight(tool));
+    row.addEventListener('blur', clear);
+  });
+})();
+]]></script>
+"""
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description">\n'
@@ -2022,6 +2047,12 @@ def svg_chart(
   .axis { font-size: 11px; fill: #64748b; }
   .value { font-size: 12px; font-weight: 600; }
   .grid { stroke: #dbe3ee; stroke-width: 1; }
+  .bar-row, .resource-line { transition: opacity 120ms ease; }
+  .bar-row.dimmed, .resource-line.dimmed { opacity: 0.18; }
+  .bar-row.highlighted .bar, .bar-row:focus .bar { stroke: #172033; stroke-width: 2; }
+  .bar-row.highlighted .value { font-weight: 700; }
+  .bar-row:focus { outline: none; }
+  .resource-line.highlighted { stroke-width: 3; opacity: 1; }
 </style>
 <rect width="100%" height="100%" fill="#ffffff"/>
 """
@@ -2036,7 +2067,9 @@ def svg_chart(
         + partial_extraction_panel
         + "\n"
         + "\n".join(resource_panels)
-        + "\n</svg>\n"
+        + "\n"
+        + interactive_script
+        + "</svg>\n"
     )
 
 
@@ -2112,16 +2145,64 @@ def write_report(
         for storage in hardware.storage
     )
 
-    def _format_resource(key: str, item: dict[str, object]) -> str:
+    def _winner_indices(
+        selector: Callable[[dict[str, object]], float | int | None],
+    ) -> set[int]:
+        values: list[tuple[int, float | int]] = []
+        for index, item in enumerate(results):
+            if item.get("failures"):
+                continue
+            value = selector(item)
+            if value is not None:
+                values.append((index, value))
+        if not values:
+            return set()
+        best = min(value for _, value in values)
+        return {index for index, value in values if value == best}
+
+    def _average_ram(item: dict[str, object], key: str) -> float | None:
+        samples = item.get(key, [])
+        if not samples:
+            return None
+        return sum(float(sample[2]) for sample in samples) / len(samples)
+
+    size_winners = _winner_indices(lambda item: item.get("archive_bytes"))
+    compression_min_winners = _winner_indices(
+        lambda item: item.get("compression_min_seconds")
+    )
+    compression_max_winners = _winner_indices(
+        lambda item: item.get("compression_max_seconds")
+    )
+    extraction_min_winners = _winner_indices(
+        lambda item: item.get("extraction_min_seconds")
+    )
+    extraction_max_winners = _winner_indices(
+        lambda item: item.get("extraction_max_seconds")
+    )
+    partial_min_winners = _winner_indices(
+        lambda item: item.get("partial_extraction_min_seconds")
+    )
+    partial_max_winners = _winner_indices(
+        lambda item: item.get("partial_extraction_max_seconds")
+    )
+    compression_ram_winners = _winner_indices(
+        lambda item: _average_ram(item, "compression_resources")
+    )
+    extraction_ram_winners = _winner_indices(
+        lambda item: _average_ram(item, "extraction_resources")
+    )
+
+    def _marked(value: str, winner: bool) -> str:
+        return f"**{value}**" if winner else value
+
+    def _format_resource(key: str, item: dict[str, object], ram_winner: bool) -> str:
         samples = item.get(key, [])
         if not samples:
             return "N/A"
         cpu_vals = [s[1] for s in samples]
         ram_vals = [s[2] for s in samples]
-        return (
-            f"{sum(cpu_vals) / len(cpu_vals):.0f} % / "
-            f"{sum(ram_vals) / len(ram_vals):.2f} GiB"
-        )
+        ram = _marked(f"{sum(ram_vals) / len(ram_vals):.2f} GiB", ram_winner)
+        return f"{sum(cpu_vals) / len(cpu_vals):.0f} % / {ram}"
 
     def _fmt_bytes(n: int) -> str:
         if n < 1024:
@@ -2132,7 +2213,7 @@ def write_report(
 
     table_rows = []
     failure_details = []
-    for item in results:
+    for index, item in enumerate(results):
         encryption = "Yes" if item["encrypted"] else "No"
         failures = item.get("failures", [])
         if failures:
@@ -2159,30 +2240,48 @@ def write_report(
         compression_speed_max = source_bytes / 1024 / 1024 / compression_min
         extraction_speed_min = source_bytes / 1024 / 1024 / extraction_max
         extraction_speed_max = source_bytes / 1024 / 1024 / extraction_min
-        compression_resources = _format_resource("compression_resources", item)
-        extraction_resources = _format_resource("extraction_resources", item)
+        compression_resources = _format_resource(
+            "compression_resources", item, index in compression_ram_winners
+        )
+        extraction_resources = _format_resource(
+            "extraction_resources", item, index in extraction_ram_winners
+        )
         table_rows.append(
-            "| {method} | {encrypted} | {cache} | {size:.1f} MiB | "
-            "{compress_min:.2f}-{compress_max:.2f} s "
+            "| {method} | {encrypted} | {cache} | {size} MiB | "
+            "{compress_min}-{compress_max} s "
             "({compress_speed_min:.1f}-{compress_speed_max:.1f} MiB/s) | "
-            "{extract_min:.2f}-{extract_max:.2f} s "
+            "{extract_min}-{extract_max} s "
             "({extract_speed_min:.1f}-{extract_speed_max:.1f} MiB/s) | "
-            "{partial_min:.3f}-{partial_max:.3f} s | {partial_temp} | "
+            "{partial_min}-{partial_max} s | {partial_temp} | "
             "{compression_resources} | {extraction_resources} |".format(
                 method=item["method"],
                 cache=item["cache"],
                 encrypted=encryption,
-                size=size_mib,
-                compress_min=compression_min,
-                compress_max=compression_max,
+                size=_marked(f"{size_mib:.1f}", index in size_winners),
+                compress_min=_marked(
+                    f"{compression_min:.2f}", index in compression_min_winners
+                ),
+                compress_max=_marked(
+                    f"{compression_max:.2f}", index in compression_max_winners
+                ),
                 compress_speed_min=compression_speed_min,
                 compress_speed_max=compression_speed_max,
-                extract_min=extraction_min,
-                extract_max=extraction_max,
+                extract_min=_marked(
+                    f"{extraction_min:.2f}", index in extraction_min_winners
+                ),
+                extract_max=_marked(
+                    f"{extraction_max:.2f}", index in extraction_max_winners
+                ),
                 extract_speed_min=extraction_speed_min,
                 extract_speed_max=extraction_speed_max,
-                partial_min=float(item["partial_extraction_min_seconds"]),
-                partial_max=float(item["partial_extraction_max_seconds"]),
+                partial_min=_marked(
+                    f"{float(item['partial_extraction_min_seconds']):.3f}",
+                    index in partial_min_winners,
+                ),
+                partial_max=_marked(
+                    f"{float(item['partial_extraction_max_seconds']):.3f}",
+                    index in partial_max_winners,
+                ),
                 partial_temp=_fmt_bytes(int(item["partial_temp_bytes"])),
                 compression_resources=compression_resources,
                 extraction_resources=extraction_resources,
@@ -2221,7 +2320,11 @@ Run date: {timestamp}
 - CPU: {hardware.cpu_model} ({platform.machine()}, {logical_cores} logical cores)
 {storage_lines}
 
+<object data="./{chart_path.name}" type="image/svg+xml" aria-label="Interactive archive benchmark charts">
 ![Host OS, CPU and storage information, archive size, compression time, full and three-file extraction times, and separate CPU and RAM charts](./{chart_path.name})
+</object>
+
+[Open the interactive chart directly](./{chart_path.name}). Hover over or focus a bar to highlight other results for the same tool across all panels.
 
 ## Results
 
@@ -2234,6 +2337,8 @@ Symbolic links excluded from path/size verification: {symlink_count}
 | Format | Encryption | Cache | Archive size | Compression (min-max) | Extraction (min-max) | Extract 3 files (min-max) | Temp space (3 files) | CPU / RAM (compress) | CPU / RAM (extract) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 {chr(10).join(table_rows)}
+
+**Bold values mark winners:** smallest archive, lowest timing minima and maxima (evaluated independently), and lowest average RAM in each phase. Ties are all highlighted; FAILED and N/A values are excluded.
 
 {chr(10).join(failure_details)}
 

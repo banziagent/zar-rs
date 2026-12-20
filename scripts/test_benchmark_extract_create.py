@@ -46,6 +46,21 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 benchmark.run(["tool"], task="testing progress")
         self.assertEqual(run.call_args.kwargs["stdout"], subprocess.PIPE)
 
+    def test_run_returns_monitored_peak_rss(self) -> None:
+        class FakeMonitor:
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> int:
+                return 123456
+
+        completed = subprocess.CompletedProcess(["tool"], 0, "")
+        with (
+            patch.object(benchmark, "PeakRSSMonitor", return_value=FakeMonitor()),
+            patch.object(benchmark.subprocess, "run", return_value=completed),
+        ):
+            self.assertEqual(benchmark.run(["tool"]), 123456)
+
     def test_manifest_and_single_archive_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -214,6 +229,73 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(benchmark.main(["--check-tools"]), 1)
         run_benchmark.assert_not_called()
 
+    def test_markdown_highlights_size_time_memory_winners_and_ties(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "input.zar"
+            archive.write_bytes(b"archive")
+            source = Path(temporary) / "source"
+            source.mkdir()
+            (source / "file").write_bytes(b"data")
+            created = [
+                benchmark.Result(
+                    "create", "zip", "native: zip", status="ok",
+                    seconds=[3.0, 5.0], archive_bytes=2 * benchmark.MIB,
+                    peak_rss_bytes=300 * benchmark.MIB,
+                ),
+                benchmark.Result(
+                    "create", "rar", "native: rar", status="ok",
+                    seconds=[1.0, 4.0], archive_bytes=benchmark.MIB,
+                    peak_rss_bytes=200 * benchmark.MIB,
+                ),
+                benchmark.Result(
+                    "create", "tar", "native: tar", status="ok",
+                    seconds=[2.0, 2.0], archive_bytes=benchmark.MIB,
+                    peak_rss_bytes=200 * benchmark.MIB,
+                ),
+                benchmark.Result(
+                    "create", "7z", "zarc", status="failed", seconds=[0.1],
+                    archive_bytes=1, peak_rss_bytes=1,
+                ),
+            ]
+            extracted = [
+                benchmark.Result(
+                    "extract", "zip", "unzip", status="ok", seconds=[4.0, 6.0],
+                    peak_rss_bytes=300 * benchmark.MIB,
+                ),
+                benchmark.Result(
+                    "extract", "rar (zarc)", "zarc", status="ok", seconds=[2.0, 3.0],
+                    peak_rss_bytes=200 * benchmark.MIB,
+                ),
+            ]
+            report = benchmark.markdown_report(
+                archive, source, benchmark.manifest(source), created, extracted, {}, 2
+            )
+
+            def row(prefix: str) -> str:
+                return next(line for line in report.splitlines() if line.startswith(prefix))
+
+            self.assertEqual(
+                row("| zip | native: zip"),
+                "| zip | native: zip | 2.0 MiB | 300.00 MiB | 3.000 s | 4.000 s | 5.000 s | ok |",
+            )
+            self.assertEqual(
+                row("| rar | native: rar"),
+                "| rar | native: rar | **1.0 MiB** | **200.00 MiB** | **1.000 s** | 2.500 s | 4.000 s | ok |",
+            )
+            self.assertEqual(
+                row("| tar | native: tar"),
+                "| tar | native: tar | **1.0 MiB** | **200.00 MiB** | 2.000 s | **2.000 s** | **2.000 s** | ok |",
+            )
+            self.assertNotIn("**", row("| 7z | zarc"))
+            self.assertEqual(
+                row("| zip | unzip"),
+                "| zip | unzip | 300.00 MiB | 4.000 s | 5.000 s | 6.000 s | yes | ok |",
+            )
+            self.assertEqual(
+                row("| rar (zarc) | zarc"),
+                "| rar (zarc) | zarc | **200.00 MiB** | **2.000 s** | **2.500 s** | **3.000 s** | yes | ok |",
+            )
+
     def test_svg_chart_has_size_creation_and_extraction_panels(self) -> None:
         created = benchmark.Result(
             "create",
@@ -246,6 +328,22 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertIn('rx="4"', chart)
         self.assertTrue(chart.endswith("</svg>\n"))
         self.assertIn("Archive size", benchmark.svg_chart([], [], 0))
+        self.assertIn('class="bar-row" data-tool="native &lt;zip&gt;"', chart)
+        self.assertIn('data-tool="zarc"', chart)
+        self.assertIn('data-tool="unrar"', chart)
+        self.assertIn('class="bar"', chart)
+        self.assertIn("<script><![CDATA[", chart)
+        self.assertIn("mouseenter", chart)
+        self.assertIn("focus", chart)
+        self.assertIn("highlighted", chart)
+        self.assertIn("dimmed", chart)
+        self.assertEqual(
+            benchmark.Result("create", "tar", "native: tar").tool_id, "tar"
+        )
+        self.assertEqual(
+            benchmark.Result("extract", "rar", "rar (extract fallback)").tool_id,
+            "rar",
+        )
 
     def test_markdown_reports_measurements_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -270,14 +368,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 2,
                 chart_path=Path(temporary) / "charts.svg",
             )
-            self.assertIn("| zip | zip | 0.0 MiB | 1.000 s | 2.000 s | 3.000 s | ok |", report)
-            self.assertIn("| rar | unrar | — | — | — | — | skipped: missing utility |", report)
+            plain_report = report.replace("**", "")
+            self.assertIn("| zip | zip | 0.0 MiB | — | 1.000 s | 2.000 s | 3.000 s | ok |", plain_report)
+            self.assertIn("| rar | unrar | — | — | — | — | — | skipped: missing utility |", plain_report)
             self.assertIn("Repetitions per case: 2", report)
             self.assertIn("Every supported direct output format is also created with `zarc create`", report)
             self.assertIn(
                 "![Archive size, creation time, and extraction time charts](./charts.svg)",
                 report,
             )
+            self.assertIn("[Open the interactive chart directly](./charts.svg)", report)
 
 
 

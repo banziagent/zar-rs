@@ -26,9 +26,12 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
+
+import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARCHIVE = ROOT / "testdata" / "linux-6.18.67-built.zar"
@@ -53,6 +56,7 @@ ZARC_COMPRESSION_LEVELS = {
     "tar.xz": 6,
 }
 HEARTBEAT_INTERVAL_SECONDS = 15
+MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
 
 
 @dataclass
@@ -64,10 +68,25 @@ class Result:
     seconds: list[float] = field(default_factory=list)
     archive_bytes: int | None = None
     detail: str = ""
+    peak_rss_bytes: int | None = None
 
     @property
     def median(self) -> float | None:
         return statistics.median(self.seconds) if self.seconds else None
+
+    @property
+    def tool_id(self) -> str:
+        """Return the executable identity used for interactive chart highlighting."""
+        if self.tool.startswith("native: "):
+            return self.tool.removeprefix("native: ")
+        if self.tool == "rar (extract fallback)":
+            return "rar"
+        return self.tool
+
+
+def _record_peak(result: Result, peak_rss_bytes: int | None) -> None:
+    if peak_rss_bytes is not None:
+        result.peak_rss_bytes = max(result.peak_rss_bytes or 0, peak_rss_bytes)
 
 
 def report_progress(phase: str, current: int, total: int, message: str) -> None:
@@ -105,13 +124,74 @@ def _stop_heartbeat(heartbeat: tuple[threading.Event, threading.Thread | None]) 
         thread.join()
 
 
-def run(
+class PeakRSSMonitor:
+    """Sample the RSS of new child process trees and retain the peak byte count."""
+
+    def __init__(self) -> None:
+        self._parent = psutil.Process()
+        self._existing_children: set[psutil.Process] = set()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._peak_rss_bytes = 0
+        self._error: Exception | None = None
+
+    def start(self) -> None:
+        self._existing_children = set(self._parent.children())
+        self._stop_event.clear()
+        self._error = None
+        self._peak_rss_bytes = 0
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> int | None:
+        if self._thread is not None:
+            self._stop_event.set()
+            self._thread.join()
+            self._thread = None
+        self._sample()
+        if self._error is not None:
+            raise RuntimeError(f"Memory monitoring failed: {self._error}") from self._error
+        return self._peak_rss_bytes or None
+
+    def _run(self) -> None:
+        try:
+            while not self._stop_event.wait(MEMORY_SAMPLE_INTERVAL_SECONDS):
+                self._sample()
+        except Exception as error:
+            self._error = error
+
+    def _sample(self) -> None:
+        try:
+            rss = 0
+            sampled = False
+            for child in self._parent.children():
+                if child in self._existing_children:
+                    continue
+                try:
+                    processes = [child, *child.children(recursive=True)]
+                except psutil.NoSuchProcess:
+                    continue
+                for process in processes:
+                    try:
+                        rss += process.memory_info().rss
+                        sampled = True
+                    except psutil.NoSuchProcess:
+                        continue
+            if sampled:
+                self._peak_rss_bytes = max(self._peak_rss_bytes, rss)
+        except Exception as error:
+            self._error = error
+
+
+def _execute(
     command: Sequence[str],
     *,
     cwd: Path | None = None,
     timeout: float = 7200,
     task: str | None = None,
-) -> None:
+) -> tuple[subprocess.CompletedProcess[str], int | None]:
+    monitor = PeakRSSMonitor()
+    monitor.start()
     heartbeat = _start_heartbeat(task)
     try:
         completed = subprocess.run(
@@ -126,11 +206,26 @@ def run(
         )
     finally:
         _stop_heartbeat(heartbeat)
+        peak_rss_bytes = monitor.stop()
+    return completed, peak_rss_bytes
+
+
+def run(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 7200,
+    task: str | None = None,
+) -> int | None:
+    completed, peak_rss_bytes = _execute(
+        command, cwd=cwd, timeout=timeout, task=task
+    )
     if completed.returncode:
         output = completed.stdout[-4000:]
         raise RuntimeError(
             f"exit {completed.returncode}: {' '.join(map(str, command))}\n{output}"
         )
+    return peak_rss_bytes
 
 
 def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
@@ -337,22 +432,10 @@ def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
 
 def run_7z_extract(
     command: list[str], *, expected_link_warnings: int, task: str | None = None
-) -> None:
-    heartbeat = _start_heartbeat(task)
-    try:
-        completed = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            check=False,
-            timeout=7200,
-        )
-    finally:
-        _stop_heartbeat(heartbeat)
+) -> int | None:
+    completed, peak_rss_bytes = _execute(command, task=task)
     if completed.returncode == 0:
-        return
+        return peak_rss_bytes
     warnings = [
         line
         for line in completed.stdout.splitlines()
@@ -368,7 +451,7 @@ def run_7z_extract(
         and len(errors) == len(warnings)
         and f"Sub items Errors: {len(warnings)}" in completed.stdout
     ):
-        return
+        return peak_rss_bytes
     raise RuntimeError(
         f"7z extraction exited {completed.returncode}: {' '.join(command)}\n"
         f"{completed.stdout[-4000:]}"
@@ -488,6 +571,10 @@ def svg_chart(
             row_y = grid_top + index * row_height
             label = f"{item.archive_format} / {item.tool}"
             parts.append(
+                f'<g class="bar-row" data-tool="{html.escape(item.tool_id)}" tabindex="0">'
+            )
+            parts.append(f"<title>{html.escape(label)}</title>")
+            parts.append(
                 f'<text x="{label_width - 12}" y="{row_y + 17}" '
                 f'text-anchor="end" class="label">{html.escape(label)}</text>'
             )
@@ -497,6 +584,7 @@ def svg_chart(
                 parts.append(
                     f'<text x="{plot_x + 8}" y="{row_y + 17}" class="value">{status}</text>'
                 )
+                parts.append("</g>")
                 continue
             minimum, value = measurement
             bar_x = plot_x + int(plot_width * minimum / scale_max)
@@ -510,7 +598,7 @@ def svg_chart(
             parts.extend(
                 [
                     (
-                        f'<rect x="{bar_x}" y="{row_y + 3}" width="{bar_width}" '
+                        f'<rect class="bar" x="{bar_x}" y="{row_y + 3}" width="{bar_width}" '
                         f'height="18" rx="4" fill="{color}"/>'
                     ),
                     (
@@ -519,6 +607,7 @@ def svg_chart(
                     ),
                 ]
             )
+            parts.append("</g>")
         return "\n".join(parts)
 
     create_panel_height = 80 + row_height * len(create_results)
@@ -552,6 +641,25 @@ def svg_chart(
             f"{source_bytes / MIB:.1f} MiB</text>"
         ),
     ]
+    interactive_script = """<script><![CDATA[
+(() => {
+  const rows = Array.from(document.querySelectorAll('.bar-row'));
+  const clear = () => rows.forEach(row => row.classList.remove('highlighted', 'dimmed'));
+  const highlight = tool => rows.forEach(row => {
+    const match = row.getAttribute('data-tool') === tool;
+    row.classList.toggle('highlighted', match);
+    row.classList.toggle('dimmed', !match);
+  });
+  rows.forEach(row => {
+    const tool = row.getAttribute('data-tool');
+    row.addEventListener('mouseenter', () => highlight(tool));
+    row.addEventListener('mouseleave', clear);
+    row.addEventListener('focus', () => highlight(tool));
+    row.addEventListener('blur', clear);
+  });
+})();
+]]></script>
+"""
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description">\n'
@@ -568,6 +676,11 @@ def svg_chart(
   .axis { font-size: 11px; fill: #64748b; }
   .value { font-size: 12px; font-weight: 600; }
   .grid { stroke: #dbe3ee; stroke-width: 1; }
+  .bar-row { transition: opacity 120ms ease; }
+  .bar-row.dimmed { opacity: 0.18; }
+  .bar-row.highlighted .bar, .bar-row:focus .bar { stroke: #172033; stroke-width: 2; }
+  .bar-row.highlighted .value { font-weight: 700; }
+  .bar-row:focus { outline: none; }
 </style>
 <rect width="100%" height="100%" fill="#ffffff"/>
 """
@@ -578,8 +691,44 @@ def svg_chart(
         + creation_panel
         + "\n"
         + extraction_panel
-        + "\n</svg>\n"
+        + "\n"
+        + interactive_script
+        + "</svg>\n"
     )
+
+
+def _winner_highlights(
+    results: list[Result],
+    selectors: dict[str, Callable[[Result], float | int | None]],
+) -> list[set[str]]:
+    highlights = [set() for _ in results]
+    for kind, selector in selectors.items():
+        values: list[tuple[int, float | int]] = []
+        for index, result in enumerate(results):
+            if result.status != "ok":
+                continue
+            value = selector(result)
+            if value is not None:
+                values.append((index, value))
+        if not values:
+            continue
+        best = min(value for _, value in values)
+        for index, value in values:
+            if value == best:
+                highlights[index].add(kind)
+    return highlights
+
+
+def _format_rss(peak_rss_bytes: int | None) -> str:
+    if peak_rss_bytes is None:
+        return "—"
+    if peak_rss_bytes < 1024:
+        return f"{peak_rss_bytes} B"
+    if peak_rss_bytes < MIB:
+        return f"{peak_rss_bytes / 1024:.1f} KiB"
+    if peak_rss_bytes < 1024 * MIB:
+        return f"{peak_rss_bytes / MIB:.2f} MiB"
+    return f"{peak_rss_bytes / (1024 * MIB):.2f} GiB"
 
 
 def markdown_report(
@@ -610,7 +759,11 @@ def markdown_report(
         lines.extend(
             [
                 "",
+                f'<object data="./{chart_path.name}" type="image/svg+xml" aria-label="Interactive archive benchmark charts">',
                 f"![Archive size, creation time, and extraction time charts](./{chart_path.name})",
+                "</object>",
+                "",
+                f"[Open the interactive chart directly](./{chart_path.name}). Hover over or focus a bar to highlight other results for the same tool.",
             ]
         )
     lines.extend(["", "## Tool versions", ""])
@@ -628,26 +781,53 @@ def markdown_report(
             lines.append(
                 f"- `{name}`: {tool_version(tools[name], version_specs[name])}"
             )
+    create_highlights = _winner_highlights(
+        create_results,
+        {
+            "size": lambda result: result.archive_bytes,
+            "memory": lambda result: result.peak_rss_bytes,
+            "min": lambda result: min(result.seconds) if result.seconds else None,
+            "median": lambda result: result.median,
+            "max": lambda result: max(result.seconds) if result.seconds else None,
+        },
+    )
+    extract_highlights = _winner_highlights(
+        extract_results,
+        {
+            "memory": lambda result: result.peak_rss_bytes,
+            "min": lambda result: min(result.seconds) if result.seconds else None,
+            "median": lambda result: result.median,
+            "max": lambda result: max(result.seconds) if result.seconds else None,
+        },
+    )
     lines.extend(
         [
             "",
+            "- **Bold** values mark winners: smallest archive, lowest value in each timing column, and lowest peak RSS. Ties are all highlighted; failed/skipped rows and missing measurements are excluded.",
+            "",
             "## Creation",
             "",
-            "| Format | Tool | Archive size | Min | Median | Max | Status |",
-            "|---|---|---:|---:|---:|---:|---|",
+            "| Format | Tool | Archive size | Peak RSS | Min | Median | Max | Status |",
+            "|---|---|---:|---:|---:|---:|---:|---|",
         ]
     )
-    lines.extend(_result_row(result) for result in create_results)
+    lines.extend(
+        _result_row(result, create_highlights[index])
+        for index, result in enumerate(create_results)
+    )
     lines.extend(
         [
             "",
             "## Extraction",
             "",
-            "| Input format | Tool | Min | Median | Max | Verified | Status |",
-            "|---|---|---:|---:|---:|---|---|",
+            "| Input format | Tool | Peak RSS | Min | Median | Max | Verified | Status |",
+            "|---|---|---:|---:|---:|---:|---|---|",
         ]
     )
-    lines.extend(_result_row(result) for result in extract_results)
+    lines.extend(
+        _result_row(result, extract_highlights[index])
+        for index, result in enumerate(extract_results)
+    )
     lines.extend(
         [
             "",
@@ -657,6 +837,7 @@ def markdown_report(
             "- Every supported direct output format is also created with `zarc create`; those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
             "- Extraction rows compare each format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
+            "- Peak RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. Short operations may have no samples and show —.",
             "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
             "",
         ]
@@ -664,23 +845,32 @@ def markdown_report(
     return "\n".join(lines)
 
 
-def _result_row(result: Result) -> str:
+def _result_row(result: Result, highlights: set[str] | None = None) -> str:
+    highlights = highlights or set()
+
+    def marked(kind: str, value: str) -> str:
+        return f"**{value}**" if kind in highlights else value
+
     detail = result.detail.replace("|", "\\|").replace("\n", " ")
     if result.status == "ok" and result.seconds:
-        low = f"{min(result.seconds):.3f} s"
-        median = f"{statistics.median(result.seconds):.3f} s"
-        high = f"{max(result.seconds):.3f} s"
+        low = marked("min", f"{min(result.seconds):.3f} s")
+        median = marked("median", f"{statistics.median(result.seconds):.3f} s")
+        high = marked("max", f"{max(result.seconds):.3f} s")
     else:
         low = median = high = "—"
-    size = (
-        f"{result.archive_bytes / MIB:.1f} MiB"
-        if result.archive_bytes is not None
-        else "—"
+    size = marked(
+        "size",
+        (
+            f"{result.archive_bytes / MIB:.1f} MiB"
+            if result.archive_bytes is not None
+            else "—"
+        ),
     )
+    memory = marked("memory", _format_rss(result.peak_rss_bytes))
     if result.operation == "create":
-        return f"| {result.archive_format} | {result.tool} | {size} | {low} | {median} | {high} | {result.status}{(': ' + detail) if detail else ''} |"
+        return f"| {result.archive_format} | {result.tool} | {size} | {memory} | {low} | {median} | {high} | {result.status}{(': ' + detail) if detail else ''} |"
     verified = "yes" if result.status == "ok" else "—"
-    return f"| {result.archive_format} | {result.tool} | {low} | {median} | {high} | {verified} | {result.status}{(': ' + detail) if detail else ''} |"
+    return f"| {result.archive_format} | {result.tool} | {memory} | {low} | {median} | {high} | {verified} | {result.status}{(': ' + detail) if detail else ''} |"
 
 
 def benchmark(
@@ -813,13 +1003,14 @@ def benchmark(
                     )
                     print("Run command:", " ".join(command))
                     start = time.perf_counter()
-                    run(
+                    peak_rss_bytes = run(
                         command,
                         cwd=cwd,
                         task=f"creating {fmt} with {tool_name} ({iteration + 1}/{repetitions})",
                     )
                     elapsed = time.perf_counter() - start
                     result.seconds.append(elapsed)
+                    _record_peak(result, peak_rss_bytes)
                     report_progress(
                         "create",
                         create_index,
@@ -922,15 +1113,16 @@ def benchmark(
                         start = time.perf_counter()
                         task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
                         if fmt == "7z" and label == "7z":
-                            run_7z_extract(
+                            peak_rss_bytes = run_7z_extract(
                                 command,
                                 expected_link_warnings=expected_link_warnings,
                                 task=task,
                             )
                         else:
-                            run(command, cwd=cwd, task=task)
+                            peak_rss_bytes = run(command, cwd=cwd, task=task)
                         elapsed = time.perf_counter() - start
                         result.seconds.append(elapsed)
+                        _record_peak(result, peak_rss_bytes)
                         report_progress(
                             "extract",
                             extraction_index,

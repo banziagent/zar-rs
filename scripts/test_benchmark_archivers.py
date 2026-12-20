@@ -668,7 +668,7 @@ def test_benchmarks_resume_after_interruption(benchmark_runner, monkeypatch, cap
     assert first_result["extraction_min_seconds"] == 2.0
     assert first_result["partial_extraction_min_seconds"] == 0.25
     assert first_result["compression_resources"] == [(0.0, 10.0, 1.0)]
-    report = next(benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")).read_text(encoding="utf-8")
+    report = next(benchmark_archivers.BENCHMARKS_DIR.glob("*report*.md")).read_text(encoding="utf-8").replace("**", "")
     assert "1.00-5.00 s" in report
     assert "0.250-5.000 s" in report
     assert next(benchmark_archivers.BENCHMARKS_DIR.glob("*chart*.svg")).is_file()
@@ -1487,6 +1487,7 @@ def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -
 
     report = next(tmp_path.glob("*report*linux-4.0.1.md")).read_text(encoding="utf-8")
     chart = next(tmp_path.glob("*charts*linux-4.0.1.svg")).read_text(encoding="utf-8")
+    report = report.replace("**", "")
     assert "`zarlib`: `0.8.0`" in report
     assert "`zarc`: `zarc 0.8.0`" in report
     assert "2.00-3.00 s" in report
@@ -1503,6 +1504,74 @@ def test_write_report_shows_runtime_minimum_and_maximum(tmp_path, monkeypatch) -
     assert "CPU during extraction" in chart
     assert "RAM during extraction" in chart
     assert "CPU &amp; RAM" not in chart
+    assert 'class="bar-row" data-tool="tar"' in chart
+    assert 'class="resource-line" data-tool="tar"' in chart
+    assert "mouseenter" in chart
+    assert "focus" in chart
+    assert "highlighted" in chart
+    assert "dimmed" in chart
+    assert "[Open the interactive chart directly]" in report
+
+
+def test_write_report_highlights_category_winners_and_ties(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        benchmark_archivers,
+        "collect_benchmark_hardware",
+        lambda: benchmark_archivers.BenchmarkHardware("Linux", "CPU", ()),
+    )
+
+    def make_result(method, size, cmin, cmax, emin, emax, pmin, pmax, cran, eram):
+        return {
+            "method": method,
+            "cache": "hot",
+            "encrypted": False,
+            "archive_bytes": size,
+            "compression_min_seconds": cmin,
+            "compression_max_seconds": cmax,
+            "extraction_min_seconds": emin,
+            "extraction_max_seconds": emax,
+            "partial_extraction_min_seconds": pmin,
+            "partial_extraction_max_seconds": pmax,
+            "partial_temp_bytes": 0,
+            "compression_resources": [(1.0, 10.0, cran)],
+            "extraction_resources": [(1.0, 20.0, eram)],
+        }
+
+    mib = 1024 * 1024
+    results = [
+        make_result("tar", 2 * mib, 1, 5, 4, 6, 0.5, 0.8, 0.2, 0.3),
+        make_result("zip", mib, 2, 3, 2, 7, 0.4, 0.9, 0.1, 0.4),
+        make_result("rar", mib, 9, 10, 9, 10, 9, 10, 9, 9),
+        {
+            "method": "7z",
+            "cache": "hot",
+            "encrypted": False,
+            "failures": [{"run": 1, "phase": "compress", "error": "boom"}],
+        },
+    ]
+    report_path, _ = benchmark_archivers.write_report(
+        results, 2 * mib, 1, 0, {}, [], output_dir=tmp_path
+    )
+    report = report_path.read_text(encoding="utf-8")
+
+    def row(prefix: str) -> str:
+        return next(line for line in report.splitlines() if line.startswith(prefix))
+
+    tar = row("| tar |")
+    assert "| tar | No | hot | 2.0 MiB | **1.00**-5.00 s" in tar
+    assert "4.00-**6.00** s" in tar
+    assert "0.500-**0.800** s" in tar
+    assert "| 10 % / 0.20 GiB | 20 % / **0.30 GiB** |" in tar
+
+    zip_row = row("| zip |")
+    assert "| zip | No | hot | **1.0** MiB | 2.00-**3.00** s" in zip_row
+    assert "**2.00**-7.00 s" in zip_row
+    assert "**0.400**-0.900 s" in zip_row
+    assert "| 10 % / **0.10 GiB** | 20 % / 0.40 GiB |" in zip_row
+
+    assert "| rar | No | hot | **1.0** MiB |" in row("| rar |")
+    assert "**" not in row("| 7z |")
+    assert "Ties are all highlighted" in report
 
 
 def test_compress_rar_uses_encrypted_headers_and_password_prompt(tmp_path):

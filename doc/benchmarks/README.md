@@ -83,6 +83,17 @@ each extraction, supports `--iterations`, `--archive`, `--zarc`, and `--report`,
 and marks unavailable format/tool combinations as skipped in the report. It also
 writes an SVG beside the report with archive-size, creation-time, and
 extraction-time panels in the same format as the main archiver comparison.
+This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
+process-tree peak RSS. Tables show that memory metric and bold the smallest
+archives, lowest values in each timing column, and lowest peak RSS; all ties are
+highlighted, while failed, skipped, and missing measurements are excluded.
+Short operations may not produce an RSS sample.
+
+Open the interactive chart directly from the report link, or through the embedded
+SVG object where supported. Hovering over or keyboard-focusing a bar highlights
+other results for the same tool and dims unrelated results; leaving or blurring
+the bar clears the highlight. A static Markdown image does not execute the SVG's
+JavaScript.
 
 Before preparing the source tree or running any benchmark, it checks for
 `zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`. If any are missing, it prints
@@ -197,6 +208,14 @@ Use `--output DIR` to write the Markdown reports and SVG charts to a different
 directory, which is created if needed. The default is `doc/benchmarks/`.
 This does not relocate datasets, temporary archives, or the benchmark cache;
 the output directory cannot be inside those scratch directories.
+
+Report tables bold the smallest archive, the lowest timing minima and maxima
+(evaluated independently), and the lowest displayed average RAM in each phase.
+All ties are highlighted; failed and unavailable measurements are excluded.
+The SVG charts are interactive when opened directly or embedded as an object:
+hovering over or keyboard-focusing a bar highlights other results for the same
+archiver across the bar and resource panels and dims unrelated results. Use the
+report's direct chart link if your Markdown viewer blocks SVG JavaScript.
 
 Console progress includes the current benchmark run and total, compression,
 full and selected-file extraction, verification, and the completed percentage.
