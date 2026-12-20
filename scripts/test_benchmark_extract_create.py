@@ -93,6 +93,18 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             (extracted / "loose.txt").write_bytes(b"loose")
             self.assertEqual(benchmark.source_root(extracted), extracted)
 
+    def test_benchmark_temporary_directory_uses_working_directory_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cwd = Path(temporary) / "working"
+            cwd.mkdir()
+            with patch.object(benchmark.Path, "cwd", return_value=cwd):
+                with benchmark.benchmark_temporary_directory() as directory:
+                    path = Path(directory)
+                    self.assertEqual(path.parent, cwd / "tmp")
+                    self.assertTrue(path.is_dir())
+            self.assertFalse(path.exists())
+            self.assertTrue((cwd / "tmp").is_dir())
+
     def test_safe_path_components_and_disk_space_preflight(self) -> None:
         self.assertEqual(benchmark.safe_path_component("native: rar"), "native-rar")
         self.assertEqual(

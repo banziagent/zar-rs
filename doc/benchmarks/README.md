@@ -106,8 +106,9 @@ Archiver commands receive closed stdin and the configured timeout; RAR extractio
 also uses `-y -o+` to prevent interactive prompts. Before each extraction, the
 script checks that the destination has enough free space for the expected tree
 plus a 64 MiB margin. Failed extraction directories are removed, and each
-generated archive is deleted after its extraction cases finish. Allow enough
-temporary disk space for the source tree, generated archives, and one extraction.
+generated archive is deleted after its extraction cases finish. Temporary files
+use a `tmp` directory below the current working directory, created automatically.
+Allow enough space there for the source tree, generated archives, and one extraction.
 
 For example, use `python scripts/benchmark_extract_create.py --iterations 3`
 to collect three wall-clock samples per case.

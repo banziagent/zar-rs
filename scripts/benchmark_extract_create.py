@@ -1119,6 +1119,13 @@ def _result_row(result: Result, highlights: set[str] | None = None) -> str:
     return f"| {result.archive_format} | {result.tool} | {memory} | {low} | {median} | {high} | {verified} | {result.status}{(': ' + detail) if detail else ''} |"
 
 
+def benchmark_temporary_directory() -> tempfile.TemporaryDirectory[str]:
+    """Create a benchmark-specific directory below the working directory's tmp."""
+    root = Path.cwd() / "tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="zar-archive-benchmark-", dir=root)
+
+
 def benchmark(
     archive: Path,
     zarc: str | None,
@@ -1144,7 +1151,7 @@ def benchmark(
 
     create_results: list[Result] = []
     extract_results: list[Result] = []
-    with tempfile.TemporaryDirectory(prefix="zar-archive-benchmark-") as temporary:
+    with benchmark_temporary_directory() as temporary:
         work = Path(temporary)
         source_extract = work / "source"
         source_extract.mkdir()
