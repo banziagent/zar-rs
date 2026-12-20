@@ -1210,7 +1210,7 @@ USAGE EXAMPLES:
         #[arg(
             long,
             value_enum,
-            help = "Compression method; defaults to Deflate for ZIP, LZMA2 for 7z, Gzip for TAR"
+            help = "Compression method; inferred from the output suffix by default"
         )]
         compression_method: Option<ExportCompressionMethodArg>,
         #[arg(long, value_enum, help = "Optional 7z preprocessing filter")]

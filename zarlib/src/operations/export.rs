@@ -45,7 +45,9 @@ const EXPORT_READ_CHUNK_SIZE: usize = 256 * 1024;
 const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
 
 #[cfg(feature = "archive-export")]
-const TAR_XZ_BLOCK_SIZE: u64 = 32 * 1024 * 1024;
+// Smaller independent blocks improved worker utilization and reduced tail latency.
+// The encoder raises this to the preset dictionary size when necessary.
+const TAR_XZ_BLOCK_SIZE: u64 = 8 * 1024 * 1024;
 #[cfg(feature = "archive-export")]
 const TAR_XZ_MAX_WORKERS: usize = 64;
 #[cfg(feature = "archive-export")]
@@ -60,13 +62,17 @@ const SEVEN_Z_LZMA2_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_SOLID_FOLDER_FILES: usize = 65_536;
 #[cfg(feature = "archive-export")]
-const SEVEN_Z_MAX_LZMA2_THREADS: usize = 64;
+// Additional block/finder threads beyond this point increased memory without
+// improving wall time on large solid folders.
+const SEVEN_Z_MAX_LZMA2_THREADS: usize = 16;
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_MAX_LZMA2_MEMORY: usize = 8 * 1024 * 1024 * 1024;
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_MIN_LZMA2_DICTIONARY: usize = 64 * 1024;
 #[cfg(feature = "archive-export")]
-const SEVEN_Z_MAX_LZMA2_DICTIONARY: usize = 32 * 1024 * 1024;
+// Independent 16 MiB chunks scaled better than larger dictionaries while
+// retaining most of the compression ratio on large, mixed-content archives.
+const SEVEN_Z_MAX_LZMA2_DICTIONARY: usize = 16 * 1024 * 1024;
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_BATCH_FILES: usize = 64;
 #[cfg(feature = "archive-export")]
@@ -352,8 +358,9 @@ fn seven_zip_thread_budget_for(
     // Reserve half of available memory for the rest of the process and system.
     // At levels 5+, the binary-tree match finder runs a helper thread for each
     // block encoder. Request up to two threads per available CPU worker so that
-    // the match finder and range coder can keep the logical CPUs busy; the
-    // memory budget below remains the hard cap against oversubscription.
+    // the match finder and range coder can keep the logical CPUs busy, capped
+    // where additional threads no longer improve wall time. The memory budget
+    // below remains the hard cap against oversubscription.
     let memory_budget = (available_memory / 2).min(SEVEN_Z_MAX_LZMA2_MEMORY);
     let dictionary_bytes = seven_zip_dictionary_size(level)
         .min(SEVEN_Z_MAX_LZMA2_DICTIONARY)
@@ -1096,7 +1103,7 @@ pub fn export_archive_with_progress(
     let format = ExportFormat::from_path(output)?;
     let compression_method = options
         .compression_method
-        .unwrap_or_else(|| ExportCompressionMethod::default_for(format));
+        .unwrap_or_else(|| default_compression_for_path(format, output));
     validate_export_options(
         format,
         output,
@@ -2619,13 +2626,13 @@ mod tests {
         let (threads, chunk_size, dictionary_size) =
             seven_zip_thread_budget_for(6, 16, 8 * 1024 * 1024 * 1024);
         assert_eq!(
-            threads, 32,
-            "level 6 should allow block and finder threads for 16 cores"
+            threads, 16,
+            "level 6 should cap block and finder threads for 16 cores"
         );
         assert_eq!(
             seven_zip_thread_budget_for(5, 16, 8 * 1024 * 1024 * 1024).0,
-            32,
-            "level 5 should allow block and finder threads for 16 cores"
+            16,
+            "level 5 should use the same bounded thread budget"
         );
         assert_eq!(
             seven_zip_folder_threads(16 * 1024 * 1024, 5, chunk_size, threads),
@@ -2633,7 +2640,7 @@ mod tests {
         );
         assert_eq!(
             seven_zip_folder_threads(512 * 1024 * 1024, 5, chunk_size, threads),
-            32
+            16
         );
         assert!(seven_zip_folder_threads(0, 5, chunk_size, threads) >= 1);
         assert!(threads <= SEVEN_Z_MAX_LZMA2_THREADS as u32);
@@ -3347,6 +3354,52 @@ mod tests {
             !ExportCompressionMethod::Xz
                 .matches_output_path(ExportFormat::Tar, Path::new("backup.tar.gz"))
         );
+        assert_eq!(
+            default_compression_for_path(ExportFormat::Tar, Path::new("backup.tar.xz")),
+            ExportCompressionMethod::Xz
+        );
+        assert_eq!(
+            default_compression_for_path(ExportFormat::Tar, Path::new("backup.txz")),
+            ExportCompressionMethod::Xz
+        );
+        assert_eq!(
+            default_compression_for_path(ExportFormat::Tar, Path::new("backup.tar")),
+            ExportCompressionMethod::Copy
+        );
+    }
+
+    #[test]
+    fn export_tar_xz_defaults_to_xz_and_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        let archive = directory.path().join("source.zar");
+        let output = directory.path().join("output.tar.xz");
+        fs::write(&source, b"default xz export").unwrap();
+        super::super::create::create_archive(
+            archive.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+
+        export_archive_with_progress(
+            archive.to_str().unwrap(),
+            &output,
+            ExportOptions::default(),
+            &PasswordSet::default(),
+            None,
+        )
+        .unwrap();
+
+        let mut decoded = Vec::new();
+        lzma_rust2::XzReader::new(File::open(&output).unwrap(), true)
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let mut tar = tar::Archive::new(decoded.as_slice());
+        let mut entries = tar.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"default xz export");
     }
 
     #[test]
