@@ -105,6 +105,49 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertTrue((cwd / "tmp").is_dir())
 
+    def test_result_cache_round_trip_filename_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = benchmark.ResultCache(Path(temporary) / "run")
+            result = benchmark.Result(
+                "create",
+                "zip",
+                "native: zip",
+                status="ok",
+                seconds=[1.25, 2.5],
+                archive_bytes=12345,
+                detail="cached detail",
+                peak_rss_bytes=6789,
+                memory_samples=[
+                    benchmark.MemorySample(0, 0.1, 1000),
+                    benchmark.MemorySample(1, 0.2, 2000),
+                ],
+            )
+            cache.store(result)
+            path = cache.path(result)
+            self.assertEqual(path.name, "create-zip-native-zip.json")
+            self.assertTrue(path.is_file())
+            self.assertTrue(cache.archive("source.zip").parent.is_dir())
+
+            loaded = cache.load(benchmark.Result("create", "zip", "native: zip"))
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.seconds, result.seconds)
+            self.assertEqual(loaded.archive_bytes, result.archive_bytes)
+            self.assertEqual(loaded.detail, result.detail)
+            self.assertEqual(loaded.peak_rss_bytes, result.peak_rss_bytes)
+            self.assertEqual(loaded.memory_samples, result.memory_samples)
+            self.assertIsNone(
+                cache.load(benchmark.Result("extract", "zip", "native: zip"))
+            )
+
+            path.write_text("not json", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(
+                    cache.load(benchmark.Result("create", "zip", "native: zip"))
+                )
+            cache.cleanup()
+            self.assertFalse(cache.root.exists())
+
     def test_safe_path_components_and_disk_space_preflight(self) -> None:
         self.assertEqual(benchmark.safe_path_component("native: rar"), "native-rar")
         self.assertEqual(

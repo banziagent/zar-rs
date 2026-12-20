@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import html
+import json
 import os
 import platform
 import re
@@ -59,6 +61,8 @@ HEARTBEAT_INTERVAL_SECONDS = 15
 MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
 DEFAULT_TIMEOUT_SECONDS = 7200.0
 DISK_SPACE_MARGIN_BYTES = 64 * MIB
+RESULT_CACHE_SCHEMA = 1
+RESULT_CACHE_DIRECTORY = ".benchmark_extract_create"
 
 
 @dataclass
@@ -278,6 +282,166 @@ def require_disk_space(root: Path, required_bytes: int, task: str) -> None:
 def safe_path_component(value: str) -> str:
     """Return a portable path component without spaces, colons, or slashes."""
     return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-") or "case"
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(MIB), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def tool_cache_metadata(tools: dict[str, str]) -> dict[str, object]:
+    version_args = {
+        "zip": ["-v"],
+        "unzip": ["-v"],
+        "7z": ["--help"],
+    }
+    metadata: dict[str, object] = {}
+    for name, executable in sorted(tools.items()):
+        path = Path(executable)
+        stat = path.stat()
+        metadata[name] = {
+            "path": str(path),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "version": tool_version(executable, version_args.get(name, ["--version"])),
+        }
+    return metadata
+
+
+class ResultCache:
+    """Resumable per-case results and archives for one benchmark configuration."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.results = root / "results"
+        self.archives = root / "archives"
+        self.results.mkdir(parents=True, exist_ok=True)
+        self.archives.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def create(
+        cls,
+        archive: Path,
+        repetitions: int,
+        timeout: float,
+        tools: dict[str, str],
+    ) -> ResultCache:
+        archive = archive.resolve()
+        metadata = {
+            "schema": RESULT_CACHE_SCHEMA,
+            "script_sha256": file_sha256(Path(__file__).resolve()),
+            "archive_sha256": file_sha256(archive),
+            "archive_size": archive.stat().st_size,
+            "repetitions": repetitions,
+            "timeout": timeout,
+            "formats": SUPPORTED_FORMATS,
+            "compression_levels": ZARC_COMPRESSION_LEVELS,
+            "platform": platform.platform(),
+            "cpu": platform.processor() or platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "tools": tool_cache_metadata(tools),
+        }
+        encoded = json.dumps(
+            metadata, sort_keys=True, separators=(",", ":")
+        ).encode()
+        fingerprint = hashlib.sha256(encoded).hexdigest()[:16]
+        name = f"{safe_path_component(archive.stem)}-{fingerprint}"
+        root = Path.cwd() / RESULT_CACHE_DIRECTORY / name
+        cache = cls(root)
+        print(f"Result cache: {root}", file=sys.stderr, flush=True)
+        return cache
+
+    @staticmethod
+    def identity(result: Result) -> str:
+        return f"{result.operation}/{result.archive_format}/{result.tool}"
+
+    def path(self, result: Result) -> Path:
+        return self.results / f"{safe_path_component(self.identity(result))}.json"
+
+    def archive(self, filename: str) -> Path:
+        return self.archives / filename
+
+    def load(self, result: Result) -> Result | None:
+        path = self.path(result)
+        if not path.is_file():
+            return None
+        identity = self.identity(result)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                payload.get("schema") != RESULT_CACHE_SCHEMA
+                or payload.get("identity") != identity
+            ):
+                return None
+            data = payload["result"]
+            archive_bytes = data["archive_bytes"]
+            peak_rss_bytes = data["peak_rss_bytes"]
+            cached = Result(
+                operation=data["operation"],
+                archive_format=data["archive_format"],
+                tool=data["tool"],
+                status=data["status"],
+                seconds=[float(value) for value in data["seconds"]],
+                archive_bytes=(
+                    int(archive_bytes) if archive_bytes is not None else None
+                ),
+                detail=data["detail"],
+                peak_rss_bytes=(
+                    int(peak_rss_bytes) if peak_rss_bytes is not None else None
+                ),
+                memory_samples=[
+                    MemorySample(int(run), float(elapsed), int(rss_bytes))
+                    for run, elapsed, rss_bytes in data["memory_samples"]
+                ],
+            )
+            if self.identity(cached) != identity:
+                return None
+            return cached
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            print(
+                f"Ignoring invalid result cache {path}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
+    def store(self, result: Result) -> None:
+        path = self.path(result)
+        payload = {
+            "schema": RESULT_CACHE_SCHEMA,
+            "identity": self.identity(result),
+            "result": {
+                "operation": result.operation,
+                "archive_format": result.archive_format,
+                "tool": result.tool,
+                "status": result.status,
+                "seconds": result.seconds,
+                "archive_bytes": result.archive_bytes,
+                "detail": result.detail,
+                "peak_rss_bytes": result.peak_rss_bytes,
+                "memory_samples": [
+                    [sample.run, sample.elapsed, sample.rss_bytes]
+                    for sample in result.memory_samples
+                ],
+            },
+        }
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.root)
+        try:
+            self.root.parent.rmdir()
+        except OSError:
+            # Other configurations may still have resumable state here.
+            pass
 
 
 def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
@@ -1149,6 +1313,22 @@ def benchmark(
     if not archive.is_file():
         raise FileNotFoundError(f"source ZAR does not exist: {archive}")
 
+    cache = ResultCache.create(archive, repetitions, timeout, tools)
+
+    def record(results: list[Result], result: Result) -> None:
+        cache.store(result)
+        results.append(result)
+
+    def load_cached(result: Result) -> Result | None:
+        cached = cache.load(result)
+        if cached is not None:
+            print(
+                f"  cache hit: {cache.identity(result)} ({cached.status}); skipping test",
+                file=sys.stderr,
+                flush=True,
+            )
+        return cached
+
     create_results: list[Result] = []
     extract_results: list[Result] = []
     with benchmark_temporary_directory() as temporary:
@@ -1178,8 +1358,7 @@ def benchmark(
             flush=True,
         )
 
-        archive_root = work / "generated"
-        archive_root.mkdir()
+        archive_root = cache.archives
         rar_path = archive_root / "source.rar"
         rar_ready = False
         if "rar" in tools:
@@ -1200,7 +1379,7 @@ def benchmark(
                     status="failed",
                     detail=f"RAR fixture: {error}",
                 )
-                extract_results.append(result)
+                record(extract_results, result)
                 print(
                     f"  result: RAR fixture FAILED: {error}",
                     file=sys.stderr,
@@ -1219,7 +1398,7 @@ def benchmark(
             if missing:
                 result.status = "skipped"
                 result.detail = "missing: " + ", ".join(missing)
-                create_results.append(result)
+                record(create_results, result)
                 report_progress(
                     "create",
                     create_index,
@@ -1227,15 +1406,42 @@ def benchmark(
                     f"{fmt}/{tool_name}: SKIPPED ({result.detail})",
                 )
                 continue
+            creator_filename = "native" if tool_name.startswith("native:") else "zarc"
+            output = archive_root / f"source-{creator_filename}.{fmt}"
+            zarc_export = tool_name == "zarc" and fmt != "zar"
+            cached = load_cached(result)
+            if cached is not None:
+                archive_valid = False
+                if cached.status == "ok" and cached.archive_bytes is not None:
+                    try:
+                        archive_valid = (
+                            output.is_file()
+                            and output.stat().st_size == cached.archive_bytes
+                        )
+                    except OSError:
+                        pass
+                if cached.status != "ok" or archive_valid:
+                    if archive_valid:
+                        created_archives[f"{fmt}/{tool_name}"] = output
+                    create_results.append(cached)
+                    report_progress(
+                        "create",
+                        create_index,
+                        len(create_specs),
+                        f"{fmt}/{tool_name}: CACHED ({cached.status})",
+                    )
+                    continue
+                print(
+                    f"  cached archive for {fmt}/{tool_name} is missing or has the wrong size; rerunning",
+                    file=sys.stderr,
+                    flush=True,
+                )
             report_progress(
                 "create",
                 create_index,
                 len(create_specs),
                 f"{fmt} with {tool_name} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
             )
-            creator_filename = "native" if tool_name.startswith("native:") else "zarc"
-            output = archive_root / f"source-{creator_filename}.{fmt}"
-            zarc_export = tool_name == "zarc" and fmt != "zar"
             try:
                 for iteration in range(repetitions):
                     report_progress(
@@ -1282,7 +1488,7 @@ def benchmark(
                 output.unlink(missing_ok=True)
                 result.status = "failed"
                 result.detail = str(error)
-            create_results.append(result)
+            record(create_results, result)
             summary = f"{result.status.upper()}"
             if result.median is not None:
                 summary += f", median {result.median:.3f} s, archive {result.archive_bytes / MIB:.1f} MiB"
@@ -1324,6 +1530,16 @@ def benchmark(
                     label,
                     archive_bytes=input_archive.stat().st_size,
                 )
+                cached = load_cached(result)
+                if cached is not None:
+                    extract_results.append(cached)
+                    report_progress(
+                        "extract",
+                        extraction_index,
+                        total_extractors,
+                        f"{fmt}/{label}: CACHED ({cached.status})",
+                    )
+                    continue
                 report_progress(
                     "extract",
                     extraction_index,
@@ -1424,7 +1640,7 @@ def benchmark(
                         shutil.rmtree(destination, ignore_errors=True)
                     result.status = "failed"
                     result.detail = str(error)
-                extract_results.append(result)
+                record(extract_results, result)
                 summary = f"{result.status.upper()}"
                 if result.median is not None:
                     summary += f", median {result.median:.3f} s"
@@ -1436,22 +1652,18 @@ def benchmark(
                     total_extractors,
                     f"{fmt}/{label} result: {summary}",
                 )
-            # All extractors for this input have finished; do not retain large
-            # generated archives while later formats are benchmarked.
-            if input_archive.parent == archive_root:
-                input_archive.unlink(missing_ok=True)
-
         if not rar_ready and not any(
             item.archive_format == "rar" for item in extract_results
         ):
-            extract_results.append(
+            record(
+                extract_results,
                 Result(
                     "extract",
                     "rar",
                     "rar/unrar + zarc",
                     status="skipped",
                     detail="RAR utility unavailable",
-                )
+                ),
             )
             report_progress(
                 "extract",
@@ -1480,6 +1692,16 @@ def benchmark(
             ),
             encoding="utf-8",
         )
+        try:
+            cache.cleanup()
+        except OSError as error:
+            print(
+                f"Warning: could not remove result cache {cache.root}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(f"Result cache removed: {cache.root}", file=sys.stderr, flush=True)
         print(f"Chart written to {chart_path}", flush=True)
     failures = sum(
         result.status == "failed" for result in create_results + extract_results
