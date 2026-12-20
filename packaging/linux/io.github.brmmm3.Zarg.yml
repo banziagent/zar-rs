@@ -52,4 +52,4 @@ modules:
       - type: git
         url: https://github.com/brmmm3/zar-rs.git
         tag: 0.22.0
-        commit: 656da6b2b1cdcfbb0089b37c6676be97cacf878d
+        commit: 78a3c9062e85d9b0c71ae94a48fb71779492a2ac
