@@ -79,8 +79,6 @@ const SEVEN_Z_MAX_LZMA2_DICTIONARY: usize = 16 * 1024 * 1024;
 const SEVEN_Z_BATCH_FILES: usize = 64;
 #[cfg(feature = "archive-export")]
 const SEVEN_Z_SOLID_GROUP_MIN_FILES: usize = 4;
-#[cfg(feature = "archive-export")]
-const SEVEN_Z_MIN_PARALLEL_SOLID_SIZE: u64 = 256 * 1024 * 1024;
 
 /// Supported external archive formats, selected from the output filename.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2182,25 +2180,23 @@ fn write_7z(
                     lzma2_chunk_size,
                     lzma2_threads,
                 );
-                if batch_bytes < SEVEN_Z_MIN_PARALLEL_SOLID_SIZE || batch_threads <= 1 {
-                    archive.set_content_methods(seven_zip_methods(
-                        method,
-                        compression_level,
-                        filter,
-                        password,
-                        1,
-                    )?);
-                }
+                // Match the coder to this folder's actual block count. Forcing
+                // smaller folders to one thread leaves a long single-core tail.
+                archive.set_content_methods(seven_zip_methods(
+                    method,
+                    compression_level,
+                    filter,
+                    password,
+                    batch_threads,
+                )?);
                 archive.push_archive_entries_send(archive_entries, readers)?;
-                if batch_bytes < SEVEN_Z_MIN_PARALLEL_SOLID_SIZE || batch_threads <= 1 {
-                    archive.set_content_methods(seven_zip_methods(
-                        method,
-                        compression_level,
-                        filter,
-                        password,
-                        lzma2_threads,
-                    )?);
-                }
+                archive.set_content_methods(seven_zip_methods(
+                    method,
+                    compression_level,
+                    filter,
+                    password,
+                    lzma2_threads,
+                )?);
                 index = end;
                 continue;
             }
