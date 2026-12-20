@@ -2044,6 +2044,12 @@ def benchmark_result_postfix(cpu_model: str, github_actions: bool | None = None)
     normalized_cpu = re.sub(r"[^a-z0-9]+", " ", cpu_model.casefold())
     if re.search(r"\bryzen(?:\s+tm)?\s+5\b", normalized_cpu):
         cpu_postfix = "-ryzen5"
+    elif re.search(r"\bryzen(?:\s+tm)?\s+7\b", normalized_cpu):
+        cpu_postfix = "-ryzen7"
+    elif re.search(r"\bcore(?:\s+tm)?\s+i3\b", normalized_cpu):
+        cpu_postfix = "-core-i3"
+    elif re.search(r"\bcore(?:\s+tm)?\s+i5\b", normalized_cpu):
+        cpu_postfix = "-core-i5"
     elif re.search(r"\bcore(?:\s+tm)?\s+i7\b", normalized_cpu):
         cpu_postfix = "-core-i7"
     elif re.search(r"\bcore(?:\s+tm)?\s+(?:u7|ultra\s+7)\b", normalized_cpu):
@@ -2641,8 +2647,12 @@ def run_benchmarks(
                             f"{name}-{method}-{'encrypted' if encrypted else 'plain'}-"
                             f"{cache}-run-"
                         )
-                        if test_name.startswith(prefix) or test_name.startswith(f".{prefix}"):
-                            cached_prefix = prefix if test_name.startswith(prefix) else f".{prefix}"
+                        if test_name.startswith(prefix) or test_name.startswith(
+                            f".{prefix}"
+                        ):
+                            cached_prefix = (
+                                prefix if test_name.startswith(prefix) else f".{prefix}"
+                            )
                             run = test_name[len(cached_prefix) : -len(".json")]
                             limit = (
                                 iterations
@@ -2711,7 +2721,11 @@ def _run_benchmark_dataset(
         raise RuntimeError("The selected 7z archiver requires 7-Zip")
     if archivers is not None and requested & {"tar", "tar.gz"} and "tar" not in tools:
         raise RuntimeError("The selected tar archiver requires tar")
-    if archivers is not None and "rar" in requested and not {"rar", "unrar"} <= tools.keys():
+    if (
+        archivers is not None
+        and "rar" in requested
+        and not {"rar", "unrar"} <= tools.keys()
+    ):
         raise RuntimeError("The selected rar archiver requires rar and unrar")
     methods = tuple(
         method
