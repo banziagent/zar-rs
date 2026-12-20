@@ -5,7 +5,13 @@ until a version is released.
 
 ## Unreleased
 
-## 0.22.0 - 2026-12-19
+### Fixed
+
+- Fixed compression-method inference for compound TAR suffixes: `.tar.xz` and
+  `.txz` now select XZ automatically instead of defaulting to Gzip. Updated the
+  CLI help accordingly.
+
+## 0.22.0 - 2026-12-20
 
 ### Added
 
@@ -28,16 +34,37 @@ until a version is released.
 - Added direct creation of ZIP, 7z, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ archives from source paths with `zarc create`, without an intermediate ZAR archive.
 - Extended the extraction/creation benchmark to compare native tools with `zarc create` for every supported direct archive output type.
 - Added password-protected single-volume RAR reading across the Rust importer, `zarc` direct extraction and create/add/convert workflows, and zarg source archive forms; supports encrypted members and headers.
+- Added optional RAR/unrar benchmarking, including encrypted archives, password
+  prompting and redaction, package discovery, symlink limitations, and tests.
+- Added `scripts/update_commit_hash.py` to update PKGBUILD and Flatpak source
+  revisions from HEAD or a specified tag.
 
 
 ### Changed
 
 - Improved installer for MacOS.
+- Expanded benchmark CPU detection for Ryzen 7 and Core i3/i5 and refreshed the
+  Linux 6.18.67 creation and extraction benchmark results.
+- Moved the Flatpak manifest to `packaging/linux/io.github.brmmm3.Zarg.yml`
+  with a root-level symlink and refreshed package source revisions.
 
 ### Optimized
 
 - Accelerated direct 7z creation with LZMA2 parallelism up to the available CPU budget, memory-capped worker counts, batched independent files, and bounded solid folders.
 - Parallelized TAR.XZ output with bounded XZ block workers on native targets.
+- Accelerated extraction with grouped parallel workers, bounded
+  validation/decoded-block caches, authenticated block reuse, persistent
+  reader/directory caches, and buffered progress reporting. Cache reuse is
+  guarded by archive identity checks.
+- Reduced create/add overhead with packed tiny files, hash-based
+  deduplication, atomic work indexing, single-checksum block writes, one
+  compression pass per logical header, and in-place local TOC replay.
+- Accelerated 7z export using 16 MiB LZMA2 dictionaries/chunks and a 16-thread
+  cap. On `testdata/linux-6.18.67-built.zar`, wall time fell from 4m45s to
+  4m02s and peak memory from 6.67 GB to 2.26 GB, with 1.15% larger output.
+- Accelerated tar.xz export with 8 MiB blocks. On the same archive, wall time
+  fell from 1m43s to 1m30s and peak memory from 3.42 GB to 2.90 GB, with 2.22%
+  larger output.
 
 ### Fixed
 
