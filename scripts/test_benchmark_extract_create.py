@@ -48,6 +48,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
     def test_run_returns_monitored_peak_rss(self) -> None:
         class FakeMonitor:
+            samples = [(0.05, 123456)]
+
             def start(self) -> None:
                 pass
 
@@ -55,11 +57,15 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 return 123456
 
         completed = subprocess.CompletedProcess(["tool"], 0, "")
+        samples = []
         with (
             patch.object(benchmark, "PeakRSSMonitor", return_value=FakeMonitor()),
             patch.object(benchmark.subprocess, "run", return_value=completed),
         ):
-            self.assertEqual(benchmark.run(["tool"]), 123456)
+            self.assertEqual(
+                benchmark.run(["tool"], memory_samples=samples), 123456
+            )
+        self.assertEqual(samples, [(0.05, 123456)])
 
     def test_manifest_and_single_archive_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -296,6 +302,30 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 "| rar (zarc) | zarc | **200.00 MiB** | **2.000 s** | **2.500 s** | **3.000 s** | yes | ok |",
             )
 
+    def test_memory_series_averages_elapsed_buckets_across_runs(self) -> None:
+        gib = 1024**3
+        result = benchmark.Result(
+            "create",
+            "zip",
+            "zarc",
+            memory_samples=[
+                benchmark.MemorySample(0, 0.1, gib),
+                benchmark.MemorySample(0, 0.2, 3 * gib),
+                benchmark.MemorySample(1, 0.1, 3 * gib),
+                benchmark.MemorySample(1, 1.1, 5 * gib),
+            ],
+        )
+
+        series = benchmark._memory_series(result)
+
+        self.assertEqual(len(series), 3)
+        self.assertAlmostEqual(series[0][0], 0.1)
+        self.assertAlmostEqual(series[0][1], 2.0)
+        self.assertAlmostEqual(series[1][0], 0.2)
+        self.assertAlmostEqual(series[1][1], 3.0)
+        self.assertAlmostEqual(series[2][0], 1.1)
+        self.assertAlmostEqual(series[2][1], 5.0)
+
     def test_svg_chart_has_size_creation_and_extraction_panels(self) -> None:
         created = benchmark.Result(
             "create",
@@ -310,12 +340,27 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             "extract", "zip (zarc)", "zarc", status="ok", seconds=[2.0, 4.0]
         )
         skipped = benchmark.Result("extract", "rar", "unrar", status="skipped")
+        created.memory_samples.extend(
+            [
+                benchmark.MemorySample(0, 0.1, 1024**3),
+                benchmark.MemorySample(0, 1.1, 2 * 1024**3),
+            ]
+        )
+        extracted.memory_samples.append(
+            benchmark.MemorySample(0, 0.2, 512 * benchmark.MIB)
+        )
 
         chart = benchmark.svg_chart(
             [created, failed], [extracted, skipped], 4 * benchmark.MIB
         )
 
-        for heading in ("Archive size", "Creation time", "Extraction time"):
+        for heading in (
+            "Archive size",
+            "Creation time",
+            "Extraction time",
+            "RAM during creation",
+            "RAM during extraction",
+        ):
             self.assertIn(f'class="heading">{heading}</text>', chart)
         self.assertIn("2.00 MiB", chart)
         self.assertIn("1.00-3.00 s", chart)
@@ -337,6 +382,14 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertIn("focus", chart)
         self.assertIn("highlighted", chart)
         self.assertIn("dimmed", chart)
+        self.assertIn("RAM (GiB)", chart)
+        self.assertIn('class="resource-line" data-tool=', chart)
+        self.assertIn("points=", chart)
+        self.assertIn('<circle class="resource-line"', chart)
+        self.assertIn("querySelectorAll('.bar-row, .resource-line')", chart)
+        self.assertIn(
+            "No RAM samples recorded", benchmark.svg_chart([], [], 0)
+        )
         self.assertEqual(
             benchmark.Result("create", "tar", "native: tar").tool_id, "tar"
         )
@@ -372,9 +425,11 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("| zip | zip | 0.0 MiB | — | 1.000 s | 2.000 s | 3.000 s | ok |", plain_report)
             self.assertIn("| rar | unrar | — | — | — | — | — | skipped: missing utility |", plain_report)
             self.assertIn("Repetitions per case: 2", report)
+            self.assertIn("Max RSS", report)
+            self.assertNotIn("Peak RSS", report)
             self.assertIn("Every supported direct output format is also created with `zarc create`", report)
             self.assertIn(
-                "![Archive size, creation time, and extraction time charts](./charts.svg)",
+                "![Archive size, creation time, extraction time, and RAM charts](./charts.svg)",
                 report,
             )
             self.assertIn("[Open the interactive chart directly](./charts.svg)", report)

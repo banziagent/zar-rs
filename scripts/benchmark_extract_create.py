@@ -60,6 +60,13 @@ MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
 
 
 @dataclass
+class MemorySample:
+    run: int
+    elapsed: float
+    rss_bytes: int
+
+
+@dataclass
 class Result:
     operation: str
     archive_format: str
@@ -69,6 +76,7 @@ class Result:
     archive_bytes: int | None = None
     detail: str = ""
     peak_rss_bytes: int | None = None
+    memory_samples: list[MemorySample] = field(default_factory=list)
 
     @property
     def median(self) -> float | None:
@@ -87,6 +95,18 @@ class Result:
 def _record_peak(result: Result, peak_rss_bytes: int | None) -> None:
     if peak_rss_bytes is not None:
         result.peak_rss_bytes = max(result.peak_rss_bytes or 0, peak_rss_bytes)
+
+
+def _record_memory(
+    result: Result,
+    run_index: int,
+    peak_rss_bytes: int | None,
+    samples: list[tuple[float, int]],
+) -> None:
+    _record_peak(result, peak_rss_bytes)
+    result.memory_samples.extend(
+        MemorySample(run_index, elapsed, rss_bytes) for elapsed, rss_bytes in samples
+    )
 
 
 def report_progress(phase: str, current: int, total: int, message: str) -> None:
@@ -133,6 +153,8 @@ class PeakRSSMonitor:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._peak_rss_bytes = 0
+        self._samples: list[tuple[float, int]] = []
+        self._start_time = 0.0
         self._error: Exception | None = None
 
     def start(self) -> None:
@@ -140,6 +162,8 @@ class PeakRSSMonitor:
         self._stop_event.clear()
         self._error = None
         self._peak_rss_bytes = 0
+        self._samples.clear()
+        self._start_time = time.monotonic()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -152,6 +176,10 @@ class PeakRSSMonitor:
         if self._error is not None:
             raise RuntimeError(f"Memory monitoring failed: {self._error}") from self._error
         return self._peak_rss_bytes or None
+
+    @property
+    def samples(self) -> list[tuple[float, int]]:
+        return list(self._samples)
 
     def _run(self) -> None:
         try:
@@ -178,6 +206,7 @@ class PeakRSSMonitor:
                     except psutil.NoSuchProcess:
                         continue
             if sampled:
+                self._samples.append((time.monotonic() - self._start_time, rss))
                 self._peak_rss_bytes = max(self._peak_rss_bytes, rss)
         except Exception as error:
             self._error = error
@@ -189,7 +218,7 @@ def _execute(
     cwd: Path | None = None,
     timeout: float = 7200,
     task: str | None = None,
-) -> tuple[subprocess.CompletedProcess[str], int | None]:
+) -> tuple[subprocess.CompletedProcess[str], int | None, list[tuple[float, int]]]:
     monitor = PeakRSSMonitor()
     monitor.start()
     heartbeat = _start_heartbeat(task)
@@ -207,7 +236,7 @@ def _execute(
     finally:
         _stop_heartbeat(heartbeat)
         peak_rss_bytes = monitor.stop()
-    return completed, peak_rss_bytes
+    return completed, peak_rss_bytes, monitor.samples
 
 
 def run(
@@ -216,10 +245,13 @@ def run(
     cwd: Path | None = None,
     timeout: float = 7200,
     task: str | None = None,
+    memory_samples: list[tuple[float, int]] | None = None,
 ) -> int | None:
-    completed, peak_rss_bytes = _execute(
+    completed, peak_rss_bytes, samples = _execute(
         command, cwd=cwd, timeout=timeout, task=task
     )
+    if memory_samples is not None:
+        memory_samples.extend(samples)
     if completed.returncode:
         output = completed.stdout[-4000:]
         raise RuntimeError(
@@ -431,9 +463,15 @@ def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
 
 
 def run_7z_extract(
-    command: list[str], *, expected_link_warnings: int, task: str | None = None
+    command: list[str],
+    *,
+    expected_link_warnings: int,
+    task: str | None = None,
+    memory_samples: list[tuple[float, int]] | None = None,
 ) -> int | None:
-    completed, peak_rss_bytes = _execute(command, task=task)
+    completed, peak_rss_bytes, samples = _execute(command, task=task)
+    if memory_samples is not None:
+        memory_samples.extend(samples)
     if completed.returncode == 0:
         return peak_rss_bytes
     warnings = [
@@ -510,12 +548,27 @@ def create_rar_fixture(source: Path, output: Path, tools: dict[str, str]) -> Non
     )
 
 
+def _memory_series(result: Result) -> list[tuple[float, float]]:
+    """Average RSS samples into 100 ms buckets and return GiB values."""
+    buckets: dict[int, list[int]] = {}
+    for sample in result.memory_samples:
+        bucket = round(sample.elapsed / MEMORY_SAMPLE_INTERVAL_SECONDS)
+        buckets.setdefault(bucket, []).append(sample.rss_bytes)
+    return [
+        (
+            bucket * MEMORY_SAMPLE_INTERVAL_SECONDS,
+            sum(values) / len(values) / (1024**3),
+        )
+        for bucket, values in sorted(buckets.items())
+    ]
+
+
 def svg_chart(
     create_results: list[Result],
     extract_results: list[Result],
     source_bytes: int,
 ) -> str:
-    """Return an SVG with size, creation-time, and extraction-time panels."""
+    """Return an SVG with size, timing, and RAM time-series panels."""
     width = 1120
     label_width = 250
     plot_width = 700
@@ -610,9 +663,89 @@ def svg_chart(
             parts.append("</g>")
         return "\n".join(parts)
 
+    def memory_panel(title: str, y: int, items: list[Result]) -> str:
+        series = [
+            (item, _memory_series(item)) for item in items if item.status == "ok"
+        ]
+        all_values = [
+            value for _, samples in series for _, value in samples
+        ]
+        parts = [f'<text x="24" y="{y}" class="heading">{html.escape(title)}</text>']
+        plot_x = label_width
+        chart_top = y + 34
+        chart_height = 160
+        chart_bottom = chart_top + chart_height
+        if not all_values:
+            parts.append(
+                f'<text x="{plot_x}" y="{chart_top + chart_height // 2}" '
+                'class="axis">No RAM samples recorded</text>'
+            )
+            return "\n".join(parts)
+
+        max_time = max(
+            elapsed for _, samples in series for elapsed, _ in samples
+        )
+        max_time = max(max_time, 1.0)
+        value_max = max(max(all_values), 0.1)
+        for tick in range(5):
+            y_pos = chart_bottom - int(chart_height * tick / 4)
+            parts.append(
+                f'<line x1="{plot_x}" y1="{y_pos}" x2="{plot_x + plot_width}" '
+                f'y2="{y_pos}" class="grid"/>'
+            )
+            parts.append(
+                f'<text x="{plot_x - 8}" y="{y_pos + 4}" text-anchor="end" '
+                f'class="axis">{value_max * tick / 4:.2f}</text>'
+            )
+        parts.append(
+            f'<text x="{plot_x - 8}" y="{chart_top - 14}" text-anchor="end" '
+            'class="axis">RAM (GiB)</text>'
+        )
+        for tick in range(5):
+            x = plot_x + int(plot_width * tick / 4)
+            parts.append(
+                f'<text x="{x}" y="{chart_bottom + 16}" text-anchor="middle" '
+                f'class="axis">{max_time * tick / 4:.1f}s</text>'
+            )
+
+        for item, samples in series:
+            if not samples:
+                continue
+
+            def _to_px(elapsed: float, value: float) -> tuple[int, int]:
+                x = plot_x + int(plot_width * elapsed / max_time)
+                y = chart_bottom - int(chart_height * value / value_max)
+                return x, y
+
+            points = " ".join(
+                f"{_to_px(elapsed, value)[0]},{_to_px(elapsed, value)[1]}"
+                for elapsed, value in samples
+            )
+            color = colors.get(item.archive_format.split(" ", 1)[0], "#64748b")
+            dash = "6,3" if item.tool_id == "zarc" else ""
+            if len(samples) == 1:
+                x, y = _to_px(*samples[0])
+                parts.append(
+                    f'<circle class="resource-line" data-tool="{html.escape(item.tool_id)}" '
+                    f'cx="{x}" cy="{y}" r="4" fill="{color}" stroke="{color}"/>'
+                )
+            else:
+                parts.append(
+                    f'<polyline class="resource-line" data-tool="{html.escape(item.tool_id)}" '
+                    f'points="{points}" fill="none" stroke="{color}" '
+                    f'stroke-width="1.5" stroke-dasharray="{dash}"/>'
+                )
+        parts.append(
+            f'<text x="{plot_x}" y="{chart_bottom + 36}" class="axis" font-weight="600">'
+            "Line colour = archive format; dashed = zarc, solid = native tools</text>"
+        )
+        return "\n".join(parts)
+
     create_panel_height = 80 + row_height * len(create_results)
     extract_panel_height = 80 + row_height * len(extract_results)
-    height = top + create_panel_height * 2 + extract_panel_height + 40
+    resource_y = top + create_panel_height * 2 + extract_panel_height + 10
+    memory_panel_height = 250
+    height = resource_y + memory_panel_height * 2 + 40
     size_panel = chart_panel("Archive size", "MiB", top, create_results, "size")
     creation_panel = chart_panel(
         "Creation time", "s", top + create_panel_height, create_results, "time"
@@ -623,6 +756,10 @@ def svg_chart(
         top + create_panel_height * 2,
         extract_results,
         "time",
+    )
+    creation_ram_panel = memory_panel("RAM during creation", resource_y, create_results)
+    extraction_ram_panel = memory_panel(
+        "RAM during extraction", resource_y + memory_panel_height, extract_results
     )
     operating_system = platform.platform()
     cpu_summary = (
@@ -643,14 +780,14 @@ def svg_chart(
     ]
     interactive_script = """<script><![CDATA[
 (() => {
-  const rows = Array.from(document.querySelectorAll('.bar-row'));
+  const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line'));
   const clear = () => rows.forEach(row => row.classList.remove('highlighted', 'dimmed'));
   const highlight = tool => rows.forEach(row => {
     const match = row.getAttribute('data-tool') === tool;
     row.classList.toggle('highlighted', match);
     row.classList.toggle('dimmed', !match);
   });
-  rows.forEach(row => {
+  document.querySelectorAll('.bar-row').forEach(row => {
     const tool = row.getAttribute('data-tool');
     row.addEventListener('mouseenter', () => highlight(tool));
     row.addEventListener('mouseleave', clear);
@@ -664,7 +801,7 @@ def svg_chart(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description">\n'
         '<title id="title">Archive creation and extraction benchmark charts</title>\n'
-        '<desc id="description">Archive size, creation time, and extraction time '
+        '<desc id="description">Archive size, creation and extraction times, and RAM over time '
         f"for native tools and zarc. Source size: {source_bytes / MIB:.1f} MiB. "
         f"Operating system: {html.escape(operating_system)}. "
         f"{html.escape(cpu_summary)}</desc>\n"
@@ -676,11 +813,12 @@ def svg_chart(
   .axis { font-size: 11px; fill: #64748b; }
   .value { font-size: 12px; font-weight: 600; }
   .grid { stroke: #dbe3ee; stroke-width: 1; }
-  .bar-row { transition: opacity 120ms ease; }
-  .bar-row.dimmed { opacity: 0.18; }
+  .bar-row, .resource-line { transition: opacity 120ms ease; }
+  .bar-row.dimmed, .resource-line.dimmed { opacity: 0.18; }
   .bar-row.highlighted .bar, .bar-row:focus .bar { stroke: #172033; stroke-width: 2; }
   .bar-row.highlighted .value { font-weight: 700; }
   .bar-row:focus { outline: none; }
+  .resource-line.highlighted { stroke-width: 3; opacity: 1; }
 </style>
 <rect width="100%" height="100%" fill="#ffffff"/>
 """
@@ -691,6 +829,10 @@ def svg_chart(
         + creation_panel
         + "\n"
         + extraction_panel
+        + "\n"
+        + creation_ram_panel
+        + "\n"
+        + extraction_ram_panel
         + "\n"
         + interactive_script
         + "</svg>\n"
@@ -760,7 +902,7 @@ def markdown_report(
             [
                 "",
                 f'<object data="./{chart_path.name}" type="image/svg+xml" aria-label="Interactive archive benchmark charts">',
-                f"![Archive size, creation time, and extraction time charts](./{chart_path.name})",
+                f"![Archive size, creation time, extraction time, and RAM charts](./{chart_path.name})",
                 "</object>",
                 "",
                 f"[Open the interactive chart directly](./{chart_path.name}). Hover over or focus a bar to highlight other results for the same tool.",
@@ -803,11 +945,11 @@ def markdown_report(
     lines.extend(
         [
             "",
-            "- **Bold** values mark winners: smallest archive, lowest value in each timing column, and lowest peak RSS. Ties are all highlighted; failed/skipped rows and missing measurements are excluded.",
+            "- **Bold** values mark winners: smallest archive, lowest value in each timing column, and lowest maximum RSS. Ties are all highlighted; failed/skipped rows and missing measurements are excluded.",
             "",
             "## Creation",
             "",
-            "| Format | Tool | Archive size | Peak RSS | Min | Median | Max | Status |",
+            "| Format | Tool | Archive size | Max RSS | Min | Median | Max | Status |",
             "|---|---|---:|---:|---:|---:|---:|---|",
         ]
     )
@@ -820,7 +962,7 @@ def markdown_report(
             "",
             "## Extraction",
             "",
-            "| Input format | Tool | Peak RSS | Min | Median | Max | Verified | Status |",
+            "| Input format | Tool | Max RSS | Min | Median | Max | Verified | Status |",
             "|---|---|---:|---:|---:|---:|---|---|",
         ]
     )
@@ -837,7 +979,7 @@ def markdown_report(
             "- Every supported direct output format is also created with `zarc create`; those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
             "- Extraction rows compare each format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
-            "- Peak RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. Short operations may have no samples and show —.",
+            "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
             "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
             "",
         ]
@@ -1003,14 +1145,16 @@ def benchmark(
                     )
                     print("Run command:", " ".join(command))
                     start = time.perf_counter()
+                    iteration_memory: list[tuple[float, int]] = []
                     peak_rss_bytes = run(
                         command,
                         cwd=cwd,
                         task=f"creating {fmt} with {tool_name} ({iteration + 1}/{repetitions})",
+                        memory_samples=iteration_memory,
                     )
                     elapsed = time.perf_counter() - start
                     result.seconds.append(elapsed)
-                    _record_peak(result, peak_rss_bytes)
+                    _record_memory(result, iteration, peak_rss_bytes, iteration_memory)
                     report_progress(
                         "create",
                         create_index,
@@ -1112,17 +1256,21 @@ def benchmark(
                         print("Run command:", " ".join(command))
                         start = time.perf_counter()
                         task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
+                        iteration_memory: list[tuple[float, int]] = []
                         if fmt == "7z" and label == "7z":
                             peak_rss_bytes = run_7z_extract(
                                 command,
                                 expected_link_warnings=expected_link_warnings,
                                 task=task,
+                                memory_samples=iteration_memory,
                             )
                         else:
-                            peak_rss_bytes = run(command, cwd=cwd, task=task)
+                            peak_rss_bytes = run(
+                                command, cwd=cwd, task=task, memory_samples=iteration_memory
+                            )
                         elapsed = time.perf_counter() - start
                         result.seconds.append(elapsed)
-                        _record_peak(result, peak_rss_bytes)
+                        _record_memory(result, iteration, peak_rss_bytes, iteration_memory)
                         report_progress(
                             "extract",
                             extraction_index,

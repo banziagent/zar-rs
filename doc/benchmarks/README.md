@@ -81,13 +81,14 @@ both producer outputs are also independently extracted and validated. The script
 validates regular-file paths and sizes after
 each extraction, supports `--iterations`, `--archive`, `--zarc`, and `--report`,
 and marks unavailable format/tool combinations as skipped in the report. It also
-writes an SVG beside the report with archive-size, creation-time, and
-extraction-time panels in the same format as the main archiver comparison.
+writes an SVG beside the report with archive-size, creation-time, extraction-time,
+and RAM time-series panels in the same format as the main archiver comparison.
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
-process-tree peak RSS. Tables show that memory metric and bold the smallest
-archives, lowest values in each timing column, and lowest peak RSS; all ties are
-highlighted, while failed, skipped, and missing measurements are excluded.
-Short operations may not produce an RSS sample.
+process-tree RSS. Tables show maximum RSS and bold the smallest archives, lowest
+values in each timing column, and lowest maximum RSS; all ties are highlighted,
+while failed, skipped, and missing measurements are excluded. RAM charts average
+samples into 100 ms buckets across repetitions, while table maxima use
+the unaveraged peak. Short operations may not produce an RSS sample.
 
 Open the interactive chart directly from the report link, or through the embedded
 SVG object where supported. Hovering over or keyboard-focusing a bar highlights
