@@ -4,5 +4,19 @@
     "git.ignoreLimitWarning": true,
     "plantuml.server": "https://www.plantuml.com/plantuml",
     "python-envs.defaultEnvManager": "ms-python.python:pyenv",
-    "java.configuration.updateBuildConfiguration": "disabled"
+    "java.configuration.updateBuildConfiguration": "disabled",
+    "C_Cpp.files.exclude": {
+        "**/build/**": true,
+        "**/dist/**": true,
+        "**/target/**": true,
+        "**/testdata/**": true,
+        "**/testresults/**": true,
+        "**/repo/**": true,
+        "**/tmp/**": true,
+        "**/node_modules/**": true,
+        "**/.venv/**": true,
+        "**/.flatpack-builder/**": true,
+        "**/.VSCodeCounter/**": true,
+    },
+    "C_Cpp.workspaceParsingPriority": "low"
 }
