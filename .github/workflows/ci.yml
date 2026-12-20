@@ -1,4 +1,4 @@
-name: CI
+name: CI Linux Windows
 
 on:
   push:
@@ -854,13 +854,3 @@ jobs:
           fail_on_unmatched_files: true
           draft: true
           files: dist/*
-
-  packages:
-    name: Package release
-    needs: publish-github-release
-    permissions:
-      actions: read
-      contents: write
-    uses: ./.github/workflows/packaging.yml
-    with:
-      ci_run_id: ${{ github.run_id }}

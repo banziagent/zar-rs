@@ -1,4 +1,4 @@
-name: Archive benchmarks
+name: Benchmark Archives
 
 on:
   workflow_dispatch:
