@@ -79,9 +79,9 @@ Extraction tests use native command-line tools plus `zarc`'s import/extract path
 An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
 `zarc`. Create report rows identify native tools versus `zarc` so
 both producer outputs are also independently extracted and validated. The script
-validates regular-file paths and sizes after
-each extraction, supports `--iterations`, `--archive`, `--zarc`, and `--report`,
-and marks unavailable format/tool combinations as skipped in the report. It also
+validates regular-file paths and sizes after each extraction, supports
+`--iterations`, `--archive`, `--zarc`, `--report`, and `--timeout SECONDS`, and
+marks unavailable format/tool combinations as skipped in the report. It also
 writes an SVG beside the report with archive-size, creation-time, extraction-time,
 and RAM time-series panels in the same format as the main archiver comparison.
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
@@ -102,6 +102,12 @@ Before preparing the source tree or running any benchmark, it checks for
 `zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`. If any are missing, it prints
 the complete missing-tool list and exits with an error. `unrar` is optional;
 when absent, the installed `rar` binary's `x` command is used for extraction.
+Archiver commands receive closed stdin and the configured timeout; RAR extraction
+also uses `-y -o+` to prevent interactive prompts. Before each extraction, the
+script checks that the destination has enough free space for the expected tree
+plus a 64 MiB margin. Failed extraction directories are removed, and each
+generated archive is deleted after its extraction cases finish. Allow enough
+temporary disk space for the source tree, generated archives, and one extraction.
 
 For example, use `python scripts/benchmark_extract_create.py --iterations 3`
 to collect three wall-clock samples per case.

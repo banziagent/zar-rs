@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,12 +41,23 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             finished.set()
         self.assertIn("still running: slow test task", output.getvalue())
 
+    def test_run_enforces_timeout_for_a_real_process(self) -> None:
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            benchmark.run(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                timeout=0.05,
+            )
+        self.assertLess(time.monotonic() - started, 2)
+
     def test_run_reports_failure_output_and_accepts_progress_task(self) -> None:
         failed = subprocess.CompletedProcess(["tool"], 1, "diagnostic output")
         with patch.object(benchmark.subprocess, "run", return_value=failed) as run:
             with self.assertRaisesRegex(RuntimeError, "diagnostic output"):
-                benchmark.run(["tool"], task="testing progress")
+                benchmark.run(["tool"], timeout=12, task="testing progress")
         self.assertEqual(run.call_args.kwargs["stdout"], subprocess.PIPE)
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args.kwargs["timeout"], 12)
 
     def test_run_returns_monitored_peak_rss(self) -> None:
         class FakeMonitor:
@@ -80,6 +92,21 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
             (extracted / "loose.txt").write_bytes(b"loose")
             self.assertEqual(benchmark.source_root(extracted), extracted)
+
+    def test_safe_path_components_and_disk_space_preflight(self) -> None:
+        self.assertEqual(benchmark.safe_path_component("native: rar"), "native-rar")
+        self.assertEqual(
+            benchmark.safe_path_component("rar (extract fallback)"),
+            "rar-extract-fallback",
+        )
+        self.assertEqual(benchmark.safe_path_component("///"), "case")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            benchmark.require_disk_space(root, 0, "test extraction")
+            with self.assertRaisesRegex(
+                RuntimeError, "insufficient disk space for test extraction"
+            ):
+                benchmark.require_disk_space(root, 1024**5, "test extraction")
 
     def test_command_builders_use_expected_formats_and_tools(self) -> None:
         tools = {
@@ -170,7 +197,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         command, cwd = benchmark.extraction_command(
             "rar", Path("/tmp/a.rar"), Path("/tmp/out"), tools
         )
-        self.assertEqual(command[:3], ["/usr/bin/rar", "x", "-idq"])
+        self.assertEqual(
+            command[:5], ["/usr/bin/rar", "x", "-idq", "-y", "-o+"]
+        )
         self.assertIsNone(cwd)
 
         command, _ = benchmark.extraction_command(
@@ -305,6 +334,27 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
              patch.object(benchmark, "benchmark") as run_benchmark:
             self.assertEqual(benchmark.main(["--check-tools"]), 1)
         run_benchmark.assert_not_called()
+
+    def test_timeout_is_validated_and_forwarded(self) -> None:
+        with self.assertRaisesRegex(ValueError, "timeout must be greater than zero"):
+            benchmark.benchmark(
+                Path("source.zar"), None, Path("report.md"), 1, timeout=0
+            )
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                benchmark.main(["--timeout", "0"])
+        self.assertEqual(error.exception.code, 2)
+
+        tools = {
+            name: f"/bin/{name}"
+            for name in ("zarc", "zip", "unzip", "7z", "tar", "rar")
+        }
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+        ):
+            self.assertEqual(benchmark.main(["--timeout", "12"]), 0)
+        self.assertEqual(run_benchmark.call_args.kwargs["timeout"], 12)
 
     def test_markdown_highlights_size_time_memory_winners_and_ties(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

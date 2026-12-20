@@ -57,6 +57,8 @@ ZARC_COMPRESSION_LEVELS = {
 }
 HEARTBEAT_INTERVAL_SECONDS = 15
 MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
+DEFAULT_TIMEOUT_SECONDS = 7200.0
+DISK_SPACE_MARGIN_BYTES = 64 * MIB
 
 
 @dataclass
@@ -216,7 +218,7 @@ def _execute(
     command: Sequence[str],
     *,
     cwd: Path | None = None,
-    timeout: float = 7200,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
     task: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], int | None, list[tuple[float, int]]]:
     monitor = PeakRSSMonitor()
@@ -226,6 +228,7 @@ def _execute(
         completed = subprocess.run(
             list(map(str, command)),
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -243,7 +246,7 @@ def run(
     command: Sequence[str],
     *,
     cwd: Path | None = None,
-    timeout: float = 7200,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
     task: str | None = None,
     memory_samples: list[tuple[float, int]] | None = None,
 ) -> int | None:
@@ -258,6 +261,23 @@ def run(
             f"exit {completed.returncode}: {' '.join(map(str, command))}\n{output}"
         )
     return peak_rss_bytes
+
+
+def require_disk_space(root: Path, required_bytes: int, task: str) -> None:
+    """Fail before extraction when the destination cannot hold the expected tree."""
+    available = shutil.disk_usage(root).free
+    if available < required_bytes:
+        required_gib = required_bytes / (1024 * MIB)
+        available_gib = available / (1024 * MIB)
+        raise RuntimeError(
+            f"insufficient disk space for {task}: need at least {required_gib:.2f} GiB, "
+            f"but only {available_gib:.2f} GiB are available at {root}"
+        )
+
+
+def safe_path_component(value: str) -> str:
+    """Return a portable path component without spaces, colons, or slashes."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-") or "case"
 
 
 def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
@@ -427,6 +447,21 @@ def creation_specs() -> list[tuple[str, str, str, list[str]]]:
     return native
 
 
+def rar_extraction_command(
+    executable: str, archive: Path, destination: Path
+) -> list[str]:
+    """Extract RAR without prompts, including on repeated benchmark runs."""
+    return [
+        executable,
+        "x",
+        "-idq",
+        "-y",
+        "-o+",
+        str(archive),
+        f"{destination}{os.sep}",
+    ]
+
+
 def extraction_command(
     fmt: str, archive: Path, destination: Path, tools: dict[str, str]
 ) -> tuple[list[str], Path | None]:
@@ -439,7 +474,7 @@ def extraction_command(
         return [tools["tar"], flag, str(archive), "-C", str(destination)], None
     if fmt == "rar":
         rar = tools.get("unrar") or tools["rar"]
-        return [rar, "x", "-idq", str(archive), f"{destination}{os.sep}"], None
+        return rar_extraction_command(rar, archive, destination), None
     if fmt == "zar":
         command = [tools["zarc"], "extract", "--no-config", "--no-progress"]
         if os.name == "nt":
@@ -475,9 +510,12 @@ def run_7z_extract(
     *,
     expected_link_warnings: int,
     task: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
     memory_samples: list[tuple[float, int]] | None = None,
 ) -> int | None:
-    completed, peak_rss_bytes, samples = _execute(command, task=task)
+    completed, peak_rss_bytes, samples = _execute(
+        command, timeout=timeout, task=task
+    )
     if memory_samples is not None:
         memory_samples.extend(samples)
     if completed.returncode == 0:
@@ -546,13 +584,20 @@ def tool_version(executable: str, args: Sequence[str]) -> str:
     return lines[0] if lines else f"exit {result.returncode}"
 
 
-def create_rar_fixture(source: Path, output: Path, tools: dict[str, str]) -> None:
+def create_rar_fixture(
+    source: Path,
+    output: Path,
+    tools: dict[str, str],
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> None:
     rar = tools.get("rar")
     if not rar:
         raise RuntimeError("RAR fixture preparation requires the `rar` command")
     run(
         [rar, "a", "-r", "-idq", "-m3", "-ol", str(output), source.name],
         cwd=source.parent,
+        timeout=timeout,
     )
 
 
@@ -1079,7 +1124,11 @@ def benchmark(
     zarc: str | None,
     report: Path,
     repetitions: int,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> int:
+    if timeout <= 0:
+        raise ValueError("timeout must be greater than zero")
     tools = locate_tools(zarc)
     absent = missing_tools(tools)
     if absent:
@@ -1104,6 +1153,7 @@ def benchmark(
         run(
             command,
             cwd=cwd,
+            timeout=timeout,
             task=f"extracting source archive {archive.name}",
         )
         source = source_root(source_extract)
@@ -1128,7 +1178,7 @@ def benchmark(
         if "rar" in tools:
             report_progress("setup", 3, 3, "prepare untimed RAR fixture")
             try:
-                create_rar_fixture(source, rar_path, tools)
+                create_rar_fixture(source, rar_path, tools, timeout=timeout)
                 rar_ready = True
                 print(
                     f"  RAR fixture ready: {rar_path.stat().st_size / MIB:.1f} MiB",
@@ -1199,12 +1249,13 @@ def benchmark(
                         creator="zarc" if zarc_export else "native",
                         source_archive=archive,
                     )
-                    print("Run command:", " ".join(command))
+                    print("Run command:", " ".join(command), flush=True)
                     start = time.perf_counter()
                     iteration_memory: list[tuple[float, int]] = []
                     peak_rss_bytes = run(
                         command,
                         cwd=cwd,
+                        timeout=timeout,
                         task=f"creating {fmt} with {tool_name} ({iteration + 1}/{repetitions})",
                         memory_samples=iteration_memory,
                     )
@@ -1221,6 +1272,7 @@ def benchmark(
                 result.archive_bytes = output.stat().st_size
                 created_archives[f"{fmt}/{tool_name}"] = output
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                output.unlink(missing_ok=True)
                 result.status = "failed"
                 result.detail = str(error)
             create_results.append(result)
@@ -1271,6 +1323,7 @@ def benchmark(
                     total_extractors,
                     f"{fmt} with {label} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
                 )
+                destination: Path | None = None
                 try:
                     for iteration in range(repetitions):
                         report_progress(
@@ -1282,10 +1335,18 @@ def benchmark(
                         destination = (
                             work
                             / "extract"
-                            / f"{fmt}-{creator}-{label.replace('/', '-')}-{iteration}"
+                            / (
+                                f"{safe_path_component(fmt)}-{safe_path_component(creator)}-"
+                                f"{safe_path_component(label)}-{iteration}"
+                            )
                         )
                         shutil.rmtree(destination, ignore_errors=True)
                         destination.mkdir(parents=True)
+                        require_disk_space(
+                            destination,
+                            sum(expected.values()) + DISK_SPACE_MARGIN_BYTES,
+                            f"{fmt}/{label} extraction",
+                        )
                         actual_fmt = "rar" if fmt == "rar" else fmt
                         if label == "unzip (zip fallback)":
                             command = [
@@ -1302,14 +1363,10 @@ def benchmark(
                                 actual_fmt, input_archive, destination, tools
                             )
                             if fmt == "rar" and label != "zarc":
-                                command = [
-                                    executable,
-                                    "x",
-                                    "-idq",
-                                    str(input_archive),
-                                    f"{destination}{os.sep}",
-                                ]
-                        print("Run command:", " ".join(command))
+                                command = rar_extraction_command(
+                                    executable, input_archive, destination
+                                )
+                        print("Run command:", " ".join(command), flush=True)
                         start = time.perf_counter()
                         task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
                         iteration_memory: list[tuple[float, int]] = []
@@ -1318,11 +1375,16 @@ def benchmark(
                                 command,
                                 expected_link_warnings=expected_link_warnings,
                                 task=task,
+                                timeout=timeout,
                                 memory_samples=iteration_memory,
                             )
                         else:
                             peak_rss_bytes = run(
-                                command, cwd=cwd, task=task, memory_samples=iteration_memory
+                                command,
+                                cwd=cwd,
+                                timeout=timeout,
+                                task=task,
+                                memory_samples=iteration_memory,
                             )
                         elapsed = time.perf_counter() - start
                         result.seconds.append(elapsed)
@@ -1351,6 +1413,8 @@ def benchmark(
                     subprocess.TimeoutExpired,
                     ValueError,
                 ) as error:
+                    if destination is not None:
+                        shutil.rmtree(destination, ignore_errors=True)
                     result.status = "failed"
                     result.detail = str(error)
                 extract_results.append(result)
@@ -1365,6 +1429,10 @@ def benchmark(
                     total_extractors,
                     f"{fmt}/{label} result: {summary}",
                 )
+            # All extractors for this input have finished; do not retain large
+            # generated archives while later formats are benchmarked.
+            if input_archive.parent == archive_root:
+                input_archive.unlink(missing_ok=True)
 
         if not rar_ready and not any(
             item.archive_format == "rar" for item in extract_results
@@ -1445,6 +1513,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="timed repetitions per case (default: %(default)s)",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="maximum runtime per archiver command (default: %(default)s)",
+    )
+    parser.add_argument(
         "--check-tools",
         action="store_true",
         help="only check required utilities, print any missing tools, and stop",
@@ -1452,6 +1527,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.iterations < 1:
         parser.error("--iterations must be at least 1")
+    if args.timeout <= 0:
+        parser.error("--timeout must be greater than zero")
     tools = locate_tools(args.zarc)
     absent = missing_tools(tools)
     print("Benchmark tool preflight:", flush=True)
@@ -1481,7 +1558,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return benchmark(
-            args.archive.resolve(), args.zarc, args.report.resolve(), args.iterations
+            args.archive.resolve(),
+            args.zarc,
+            args.report.resolve(),
+            args.iterations,
+            timeout=args.timeout,
         )
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"benchmark failed: {error}", file=sys.stderr, flush=True)
