@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import subprocess
 import tempfile
 import threading
@@ -106,9 +107,21 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(command[:2], ["/usr/bin/tar", "-cf"])
         self.assertIsNone(cwd)
 
-        command, cwd = benchmark.create_command("txz", Path("/tmp/out/a.txz"), source, tools, creator="zarc")
-        self.assertEqual(command[3], "--no-progress")
-        self.assertEqual(command[-2:], ["/tmp/out/a.txz", "source"])
+        command, cwd = benchmark.create_command("rar", Path("/tmp/out/a.rar"), source, tools)
+        self.assertEqual(
+            command,
+            [
+                "/usr/bin/rar", "a", "-r", "-idq", "-m3", "-ol",
+                "/tmp/out/a.rar", "source",
+            ],
+        )
+        self.assertEqual(cwd, source.parent)
+
+        command, cwd = benchmark.create_command(
+            "rar", Path("/tmp/out/a.rar"), source, tools, creator="zarc"
+        )
+        self.assertIn(["--compression-level", "6"], [command[i : i + 2] for i in range(len(command) - 1)])
+        self.assertEqual(command[-2:], ["/tmp/out/a.rar", "source"])
         self.assertEqual(cwd, source.parent)
 
         command, cwd = benchmark.extraction_command(
@@ -136,6 +149,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             [("/usr/bin/unrar", "unrar"), ("/usr/bin/zarc", "zarc")],
         )
 
+    def test_locate_tools_resolves_relative_zarc_for_subprocess_cwds(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "zarc"
+            executable.write_text("#!/bin/sh\n")
+            executable.chmod(0o755)
+            relative = os.path.relpath(executable, Path.cwd())
+            with patch.object(benchmark.shutil, "which", return_value=None):
+                tools = benchmark.locate_tools(relative)
+            self.assertEqual(Path(tools["zarc"]), executable.resolve())
+
     def test_creation_specs_include_each_direct_zarc_output_type(self) -> None:
         specs = benchmark.creation_specs()
         direct = [
@@ -147,12 +170,20 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             {fmt for fmt, _, _, _ in direct}, set(benchmark.ZARC_DIRECT_CREATE_FORMATS)
         )
         self.assertTrue(all(required == ["zarc"] for _, _, _, required in direct))
+        self.assertIn(("rar", "native: rar", "rar", ["rar"]), specs)
+        self.assertIn(("rar", "zarc", "rar", ["zarc"]), specs)
+        self.assertNotIn("tgz", benchmark.SUPPORTED_FORMATS)
+        self.assertNotIn("txz", benchmark.SUPPORTED_FORMATS)
+        self.assertEqual(len(direct), len({fmt for fmt, _, _, _ in direct}))
 
     def test_zarc_levels_match_native_creation_levels(self) -> None:
         self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["zip"], 6)
         self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["7z"], 5)
-        for fmt in ("tar.gz", "tgz", "tar.xz", "txz"):
+        self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["rar"], 6)
+        for fmt in ("tar.gz", "tar.xz"):
             self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS[fmt], 6)
+        self.assertNotIn("tgz", benchmark.ZARC_COMPRESSION_LEVELS)
+        self.assertNotIn("txz", benchmark.ZARC_COMPRESSION_LEVELS)
         self.assertIsNone(benchmark.zarc_compression_level("tar"))
 
 
@@ -183,6 +214,39 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(benchmark.main(["--check-tools"]), 1)
         run_benchmark.assert_not_called()
 
+    def test_svg_chart_has_size_creation_and_extraction_panels(self) -> None:
+        created = benchmark.Result(
+            "create",
+            "zip",
+            "native <zip>",
+            status="ok",
+            seconds=[1.0, 3.0],
+            archive_bytes=2 * benchmark.MIB,
+        )
+        failed = benchmark.Result("create", "rar", "zarc", status="failed")
+        extracted = benchmark.Result(
+            "extract", "zip (zarc)", "zarc", status="ok", seconds=[2.0, 4.0]
+        )
+        skipped = benchmark.Result("extract", "rar", "unrar", status="skipped")
+
+        chart = benchmark.svg_chart(
+            [created, failed], [extracted, skipped], 4 * benchmark.MIB
+        )
+
+        for heading in ("Archive size", "Creation time", "Extraction time"):
+            self.assertIn(f'class="heading">{heading}</text>', chart)
+        self.assertIn("2.00 MiB", chart)
+        self.assertIn("1.00-3.00 s", chart)
+        self.assertIn("2.00-4.00 s", chart)
+        self.assertIn("zip / native &lt;zip&gt;", chart)
+        self.assertIn("FAILED", chart)
+        self.assertIn("SKIPPED", chart)
+        self.assertIn('role="img" aria-labelledby="title description"', chart)
+        self.assertIn('class="grid"', chart)
+        self.assertIn('rx="4"', chart)
+        self.assertTrue(chart.endswith("</svg>\n"))
+        self.assertIn("Archive size", benchmark.svg_chart([], [], 0))
+
     def test_markdown_reports_measurements_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "input.zar"
@@ -204,11 +268,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 [skipped],
                 {},
                 2,
+                chart_path=Path(temporary) / "charts.svg",
             )
             self.assertIn("| zip | zip | 0.0 MiB | 1.000 s | 2.000 s | 3.000 s | ok |", report)
             self.assertIn("| rar | unrar | — | — | — | — | skipped: missing utility |", report)
             self.assertIn("Repetitions per case: 2", report)
             self.assertIn("Every supported direct output format is also created with `zarc create`", report)
+            self.assertIn(
+                "![Archive size, creation time, and extraction time charts](./charts.svg)",
+                report,
+            )
 
 
 

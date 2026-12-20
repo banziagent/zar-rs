@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Benchmark native archive creation and extraction tools against one ZAR dataset.
 
-The script extracts a source ZAR once, creates ZIP, 7z, TAR, TAR.GZ/TGZ,
-TAR.XZ/TXZ, and ZAR archives with their respective tools and with `zarc create`
-for every supported direct output suffix, then times native extraction and zarc's
-import/extraction path. A RAR archive is prepared outside the timed creation
-suite so RAR/unRAR and zarc's RAR importer can also be measured. Extraction is
-checked against the source tree's regular-file paths and sizes after each timed
-run. Timings are wall-clock measurements; cache state is not forcibly changed.
+The script extracts a source ZAR once, creates ZIP, 7z, RAR, TAR, TAR.GZ,
+TAR.XZ, and ZAR archives with their respective tools and with `zarc create`
+for every supported direct output format, then times native extraction and
+zarc's import/extraction path. TGZ and TXZ aliases are not benchmarked
+separately. An additional RAR archive is prepared outside the timed creation
+suite for extractor comparison. Extraction is checked against the source
+tree's regular-file paths and sizes after each timed run. Timings are wall-clock
+measurements; cache state is not forcibly changed.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import html
 import os
 import platform
 import re
@@ -39,13 +41,14 @@ DEFAULT_REPORT = (
     ROOT / "doc" / "benchmarks" / "benchmark-extract-create-linux-6.18.67-built.md"
 )
 MIB = 1024 * 1024
-SUPPORTED_FORMATS = ("zip", "7z", "tar", "tar.gz", "tar.xz")
-ZARC_DIRECT_CREATE_FORMATS = ("zip", "7z", "tar", "tar.gz", "tar.xz")
-# Match native benchmark settings: zip -6, 7z -mx=5, and gzip/xz preset 6.
-# Uncompressed TAR has no compression level.
+SUPPORTED_FORMATS = ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz")
+ZARC_DIRECT_CREATE_FORMATS = SUPPORTED_FORMATS
+# Match native benchmark settings: zip -6, 7z -mx=5, rar -m3, and gzip/xz preset 6.
+# ZAR's shared 0-9 level 6 maps to native RAR level 3. Uncompressed TAR has no level.
 ZARC_COMPRESSION_LEVELS = {
     "zip": 6,
     "7z": 5,
+    "rar": 6,
     "tar.gz": 6,
     "tar.xz": 6,
 }
@@ -233,6 +236,17 @@ def create_command(
             str(archive),
             name,
         ], parent
+    if fmt == "rar":
+        return [
+            tools["rar"],
+            "a",
+            "-r",
+            "-idq",
+            "-m3",
+            "-ol",
+            str(archive),
+            name,
+        ], parent
     if fmt == "tar":
         return [tools["tar"], "-cf", str(archive), "-C", str(parent), name], None
     if fmt == "tar.gz":
@@ -256,6 +270,7 @@ def creation_specs() -> list[tuple[str, str, str, list[str]]]:
     native = [
         ("zip", "native: zip", "zip", ["zip"]),
         ("7z", "native: 7z", "7z", ["7z"]),
+        ("rar", "native: rar", "rar", ["rar"]),
         ("tar", "native: tar", "tar", ["tar"]),
         ("tar.gz", "native: tar", "tar.gz", ["tar"]),
         ("tar.xz", "native: tar", "tar.xz", ["tar"]),
@@ -370,7 +385,10 @@ def locate_tools(zarc: str | None = None) -> dict[str, str]:
         str(DEFAULT_ZARC) if DEFAULT_ZARC.is_file() else shutil.which("zarc")
     )
     if selected_zarc:
-        tools["zarc"] = str(selected_zarc)
+        # Creation commands run with the source parent as cwd, so a relative
+        # executable path must not be reinterpreted from that directory.
+        resolved = shutil.which(selected_zarc) or selected_zarc
+        tools["zarc"] = str(Path(resolved).expanduser().resolve())
     return tools
 
 
@@ -409,6 +427,161 @@ def create_rar_fixture(source: Path, output: Path, tools: dict[str, str]) -> Non
     )
 
 
+def svg_chart(
+    create_results: list[Result],
+    extract_results: list[Result],
+    source_bytes: int,
+) -> str:
+    """Return an SVG with size, creation-time, and extraction-time panels."""
+    width = 1120
+    label_width = 250
+    plot_width = 700
+    row_height = 30
+    top = 120
+    colors = {
+        "zar": "#2563eb",
+        "zip": "#16a34a",
+        "7z": "#9333ea",
+        "tar": "#0891b2",
+        "tar.gz": "#ea580c",
+        "tar.xz": "#4f46e5",
+        "rar": "#0f766e",
+    }
+
+    def bounds(item: Result, kind: str) -> tuple[float, float] | None:
+        if item.status != "ok":
+            return None
+        if kind == "size":
+            if item.archive_bytes is None:
+                return None
+            return 0.0, item.archive_bytes / MIB
+        if not item.seconds:
+            return None
+        return min(item.seconds), max(item.seconds)
+
+    def chart_panel(
+        title: str,
+        unit: str,
+        y: int,
+        items: list[Result],
+        kind: str,
+    ) -> str:
+        scale_max = 1.0
+        for item in items:
+            measurement = bounds(item, kind)
+            if measurement is not None:
+                scale_max = max(scale_max, measurement[1])
+        parts = [f'<text x="24" y="{y}" class="heading">{html.escape(title)}</text>']
+        plot_x = label_width
+        grid_top = y + 34
+        grid_height = row_height * len(items)
+        for tick in range(5):
+            x = plot_x + int(plot_width * tick / 4)
+            parts.append(
+                f'<line x1="{x}" y1="{grid_top}" x2="{x}" y2="{grid_top + grid_height}" class="grid"/>'
+            )
+            parts.append(
+                f'<text x="{x}" y="{grid_top - 8}" text-anchor="middle" class="axis">'
+                f"{scale_max * tick / 4:.1f}</text>"
+            )
+        for index, item in enumerate(items):
+            row_y = grid_top + index * row_height
+            label = f"{item.archive_format} / {item.tool}"
+            parts.append(
+                f'<text x="{label_width - 12}" y="{row_y + 17}" '
+                f'text-anchor="end" class="label">{html.escape(label)}</text>'
+            )
+            measurement = bounds(item, kind)
+            if measurement is None:
+                status = item.status.upper() if item.status != "ok" else "N/A"
+                parts.append(
+                    f'<text x="{plot_x + 8}" y="{row_y + 17}" class="value">{status}</text>'
+                )
+                continue
+            minimum, value = measurement
+            bar_x = plot_x + int(plot_width * minimum / scale_max)
+            bar_width = max(1, int(plot_width * (value - minimum) / scale_max))
+            color = colors.get(item.archive_format.split(" ", 1)[0], "#64748b")
+            value_label = (
+                f"{value:.2f} {unit}"
+                if kind == "size"
+                else f"{minimum:.2f}-{value:.2f} {unit}"
+            )
+            parts.extend(
+                [
+                    (
+                        f'<rect x="{bar_x}" y="{row_y + 3}" width="{bar_width}" '
+                        f'height="18" rx="4" fill="{color}"/>'
+                    ),
+                    (
+                        f'<text x="{bar_x + bar_width + 8}" y="{row_y + 17}" '
+                        f'class="value">{value_label}</text>'
+                    ),
+                ]
+            )
+        return "\n".join(parts)
+
+    create_panel_height = 80 + row_height * len(create_results)
+    extract_panel_height = 80 + row_height * len(extract_results)
+    height = top + create_panel_height * 2 + extract_panel_height + 40
+    size_panel = chart_panel("Archive size", "MiB", top, create_results, "size")
+    creation_panel = chart_panel(
+        "Creation time", "s", top + create_panel_height, create_results, "time"
+    )
+    extraction_panel = chart_panel(
+        "Extraction time",
+        "s",
+        top + create_panel_height * 2,
+        extract_results,
+        "time",
+    )
+    operating_system = platform.platform()
+    cpu_summary = (
+        f"CPU: {platform.processor() or platform.machine()} "
+        f"({os.cpu_count() or 'unknown'} logical cores)"
+    )
+    metadata = [
+        '<text x="24" y="24" class="heading">Benchmark system</text>',
+        (
+            f'<text x="24" y="46" class="metadata">Operating system: '
+            f"{html.escape(operating_system)}</text>"
+        ),
+        f'<text x="24" y="64" class="metadata">{html.escape(cpu_summary)}</text>',
+        (
+            f'<text x="24" y="82" class="metadata">Source size: '
+            f"{source_bytes / MIB:.1f} MiB</text>"
+        ),
+    ]
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description">\n'
+        '<title id="title">Archive creation and extraction benchmark charts</title>\n'
+        '<desc id="description">Archive size, creation time, and extraction time '
+        f"for native tools and zarc. Source size: {source_bytes / MIB:.1f} MiB. "
+        f"Operating system: {html.escape(operating_system)}. "
+        f"{html.escape(cpu_summary)}</desc>\n"
+        """<style>
+  text { font-family: system-ui, sans-serif; fill: #172033; }
+  .heading { font-size: 19px; font-weight: 700; }
+  .label { font-size: 13px; }
+  .metadata { font-size: 12px; fill: #475569; }
+  .axis { font-size: 11px; fill: #64748b; }
+  .value { font-size: 12px; font-weight: 600; }
+  .grid { stroke: #dbe3ee; stroke-width: 1; }
+</style>
+<rect width="100%" height="100%" fill="#ffffff"/>
+"""
+        + "\n".join(metadata)
+        + "\n"
+        + size_panel
+        + "\n"
+        + creation_panel
+        + "\n"
+        + extraction_panel
+        + "\n</svg>\n"
+    )
+
+
 def markdown_report(
     archive: Path,
     source: Path,
@@ -417,6 +590,7 @@ def markdown_report(
     extract_results: list[Result],
     tools: dict[str, str],
     repetitions: int,
+    chart_path: Path | None = None,
 ) -> str:
     total_bytes = sum(source_manifest.values())
     lines = [
@@ -431,10 +605,15 @@ def markdown_report(
         "- Validation: every timed extraction is checked after timing against regular-file paths and sizes.",
         "- Timing: wall-clock process time; cache is not dropped, and source trees are reused between runs.",
         "- Symlinks and special files are excluded from verification; extraction of archive bytes is timed, verification is not.",
-        "",
-        "## Tool versions",
-        "",
     ]
+    if chart_path is not None:
+        lines.extend(
+            [
+                "",
+                f"![Archive size, creation time, and extraction time charts](./{chart_path.name})",
+            ]
+        )
+    lines.extend(["", "## Tool versions", ""])
     version_specs = {
         "zarc": ["--version"],
         "zip": ["-v"],
@@ -474,9 +653,9 @@ def markdown_report(
             "",
             "## Notes",
             "",
-            "- The RAR archive is generated once with `rar` for extraction tests; RAR creation is not part of the timed creation comparison.",
-            "- Every supported direct output format is also created with `zarc create`; those rows measure zarc's native ZIP, 7z, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ writers.",
-            "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, and TAR.GZ/TGZ/TAR.XZ/TXZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
+            "- RAR creation is timed with native `rar` and `zarc create`; an additional untimed RAR fixture supports extractor comparison.",
+            "- Every supported direct output format is also created with `zarc create`; those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
+            "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
             "- Extraction rows compare each format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
             "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
             "",
@@ -810,8 +989,13 @@ def benchmark(
                 "rar: SKIPPED (RAR utility unavailable)",
             )
 
-        report_progress("report", 1, 1, f"write results to {report}")
+        chart_path = report.with_suffix(".svg")
+        report_progress("report", 1, 1, f"write results and chart to {report}")
         report.parent.mkdir(parents=True, exist_ok=True)
+        chart_path.write_text(
+            svg_chart(create_results, extract_results, sum(expected.values())),
+            encoding="utf-8",
+        )
         report.write_text(
             markdown_report(
                 archive,
@@ -821,9 +1005,11 @@ def benchmark(
                 extract_results,
                 tools,
                 repetitions,
+                chart_path=chart_path,
             ),
             encoding="utf-8",
         )
+        print(f"Chart written to {chart_path}", flush=True)
     failures = sum(
         result.status == "failed" for result in create_results + extract_results
     )

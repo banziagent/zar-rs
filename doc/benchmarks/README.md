@@ -70,8 +70,9 @@ The script uses `testdata/linux-6.18.67-built.zar` by default and writes
 `doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. It measures
 creation of ZIP, 7z, RAR, TAR, TAR.GZ, TAR.XZ, and ZAR with their native
 command-line tools. It also benchmarks `zarc create` directly for each supported
-external output suffix: ZIP, 7z, RAR, TAR, TAR.GZ/TGZ, and TAR.XZ/TXZ. Its
-compression levels match the native-tool cases where comparable: ZIP 6, 7z 5,
+external output format: ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ. TGZ and TXZ
+aliases are not benchmarked separately. Its compression levels match the
+native-tool cases where comparable: ZIP 6, 7z 5,
 RAR `-m3` (`zarc` level 6), and gzip/xz TAR variants 6; TAR is uncompressed.
 Extraction tests use native command-line tools plus `zarc`'s import/extract path.
 An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
@@ -79,7 +80,9 @@ An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
 both producer outputs are also independently extracted and validated. The script
 validates regular-file paths and sizes after
 each extraction, supports `--iterations`, `--archive`, `--zarc`, and `--report`,
-and marks unavailable format/tool combinations as skipped in the report.
+and marks unavailable format/tool combinations as skipped in the report. It also
+writes an SVG beside the report with archive-size, creation-time, and
+extraction-time panels in the same format as the main archiver comparison.
 
 Before preparing the source tree or running any benchmark, it checks for
 `zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`. If any are missing, it prints
