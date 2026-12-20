@@ -1052,6 +1052,7 @@ fn external_entries_from_tree(
         if !seen_paths.insert(entry.archive_path.clone()) {
             return Err(format!("duplicate archive path: {}", entry.archive_path).into());
         }
+        #[cfg(unix)]
         let source_metadata = fs::symlink_metadata(&entry.source_path)?;
         #[cfg(unix)]
         let permissions = {
