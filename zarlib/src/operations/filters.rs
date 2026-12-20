@@ -129,6 +129,11 @@ impl FilterSet {
     }
 
     pub fn includes(&self, path: &str, is_directory: bool) -> bool {
+        // The default filter is used by every full extraction. Avoid walking
+        // empty rule/set state for every path and every referenced block.
+        if self.is_unrestricted() {
+            return true;
+        }
         if self.excluded_paths.contains(path) {
             return false;
         }
@@ -191,6 +196,11 @@ impl FilterSet {
     }
 
     pub fn filter_toc(&self, toc: &Toc) -> Result<Toc, Box<dyn std::error::Error>> {
+        if self.is_unrestricted() {
+            // Keep filter_entries' metadata behavior, but avoid building an
+            // inclusion list when every entry is known to be included.
+            return Ok(toc.filter_entries(|_, _| true));
+        }
         let included_entries: Vec<_> = toc
             .iter()
             .filter(|(path, entry)| {
@@ -304,6 +314,30 @@ mod tests {
             })
         );
         assert!(filtered.get(&path("other")).is_none());
+    }
+
+    #[test]
+    fn unrestricted_toc_filter_matches_include_all_filtering() {
+        let path = |value| ArchivePath::new(value).unwrap();
+        let mut toc = Toc::default();
+        toc.apply_commit(&[
+            TocChange::PutDirectory { path: path("docs") },
+            TocChange::PutSymlink {
+                path: path("docs/link"),
+                target: "file".into(),
+            },
+            TocChange::PutDirectory {
+                path: path("other"),
+            },
+        ])
+        .unwrap();
+
+        let filters = FilterSet::default();
+        assert!(filters.includes("any/path", false));
+        assert_eq!(
+            filters.filter_toc(&toc).unwrap(),
+            toc.filter_entries(|_, _| true)
+        );
     }
 
     #[test]

@@ -141,6 +141,126 @@ pub type ArchivedEntryMetadata = BTreeMap<ArchivePath, EntryMetadata>;
 pub type LoadedExtractionState = (Toc, ExtractionSources, ArchivedEntryMetadata);
 type DecodedBlockCache = Option<(u64, Zeroizing<Vec<u8>>)>;
 const MAX_WORKER_EXTRACTION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Progress callbacks are buffered per file and flushed once this many bytes
+/// have been written, so per-block callbacks do not dominate tiny files.
+/// Cancellation is still checked before every block.
+const PROGRESS_FLUSH_BYTES: u64 = 1024 * 1024;
+/// Maximum duplicate decoded bytes introduced by splitting one shared-block
+/// group across workers. This keeps parallelism from multiplying large decodes.
+#[cfg(not(target_os = "wasi"))]
+const MAX_GROUP_DECODE_BYTES: usize = 64 * 1024 * 1024;
+/// Small groups stay on one worker; larger groups are predecoded before being
+/// split so every worker reuses the same authenticated block.
+#[cfg(not(target_os = "wasi"))]
+const MIN_GROUP_SPLIT_FILES: usize = 32;
+
+#[cfg(not(target_os = "wasi"))]
+fn extraction_group_chunk_size(group: &[(PathBuf, ExtractedSource)], workers: usize) -> usize {
+    if group.len() <= 1 {
+        return 1;
+    }
+    if workers <= 1 || group.len() < MIN_GROUP_SPLIT_FILES {
+        return group.len();
+    }
+    let Some(block) = group[0].1.blocks.first() else {
+        return group.len();
+    };
+    // Encrypted blocks are more expensive to decode repeatedly.
+    let decode_budget = if block.dek.is_some() {
+        MAX_GROUP_DECODE_BYTES / 4
+    } else {
+        MAX_GROUP_DECODE_BYTES
+    };
+    let max_chunks =
+        (decode_budget / block.uncompressed_size.max(1)).clamp(1, workers.saturating_mul(4).max(1));
+    group.len().div_ceil(max_chunks).max(1)
+}
+
+#[cfg(not(target_os = "wasi"))]
+type ExtractionGroup<'a> = &'a [(PathBuf, ExtractedSource)];
+#[cfg(not(target_os = "wasi"))]
+type PlannedExtractionGroups<'a> =
+    Result<Vec<ExtractionGroup<'a>>, Box<dyn std::error::Error + Send + Sync>>;
+
+#[cfg(not(target_os = "wasi"))]
+fn plan_extraction_groups<'a>(
+    base_groups: Vec<ExtractionGroup<'a>>,
+    workers: usize,
+    archive: &str,
+    validate_blocks: bool,
+    shared_cache: &Option<std::sync::Arc<SharedBlockCache>>,
+) -> PlannedExtractionGroups<'a> {
+    let Some(cache) = shared_cache else {
+        return Ok(base_groups);
+    };
+    if !base_groups
+        .iter()
+        .any(|group| extraction_group_chunk_size(group, workers) < group.len())
+    {
+        return Ok(base_groups);
+    }
+    let mut reader =
+        ExtractionReader::open_with_shared_cache(archive, validate_blocks, cache.clone())?;
+    if reader.shared_cache.is_none() {
+        return Ok(base_groups);
+    }
+
+    let mut split_offsets = HashSet::new();
+    let mut decoded_bytes = 0_usize;
+    for group in &base_groups {
+        if extraction_group_chunk_size(group, workers) == group.len() {
+            continue;
+        }
+        let Some(block) = group[0].1.blocks.first() else {
+            continue;
+        };
+        if block.uncompressed_size > MAX_WORKER_EXTRACTION_CACHE_BYTES
+            || decoded_bytes.saturating_add(block.uncompressed_size) > SHARED_VALIDATION_CACHE_BYTES
+        {
+            continue;
+        }
+        let mut decoded = reader.decode_group_block(block)?;
+        if decoded.contents.len() != block.uncompressed_size {
+            return Err(Box::new(ExtractionFailure::new(
+                "archive block changed after extraction validation",
+            )));
+        }
+        decoded_bytes += decoded.contents.len();
+        let wipe = decoded.wipe;
+        let contents = std::mem::take(&mut decoded.contents);
+        cache.insert(
+            block.offset,
+            SharedBlock {
+                contents,
+                wipe,
+                fully_decoded: true,
+            },
+        );
+        split_offsets.insert(block.offset);
+    }
+
+    Ok(base_groups
+        .into_iter()
+        .flat_map(|group| {
+            let split = group[0]
+                .1
+                .blocks
+                .first()
+                .is_some_and(|block| split_offsets.contains(&block.offset));
+            let chunk_size = if split {
+                extraction_group_chunk_size(group, workers)
+            } else {
+                group.len().max(1)
+            };
+            group.chunks(chunk_size)
+        })
+        .collect())
+}
+
+/// Total byte budget for blocks retained from the validation phase and shared
+/// by all extraction workers. Blocks beyond the budget are decoded again by
+/// the workers, so this bounds the extra memory at one budget per extraction.
+const SHARED_VALIDATION_CACHE_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_CACHED_EXTRACTION_DIRECTORIES: usize = 32;
 
@@ -154,6 +274,9 @@ pub struct PreparedExtraction {
     to: Option<String>,
     state: LoadedExtractionState,
     range_cache: std::sync::Mutex<DecodedBlockCache>,
+    /// Blocks retained while validating, reused by `extract` workers when the
+    /// archive identity still matches.
+    shared_cache: std::sync::Arc<SharedBlockCache>,
 }
 
 impl std::fmt::Debug for PreparedExtraction {
@@ -227,6 +350,8 @@ impl PreparedExtraction {
                 metadata.ctime_nsec(),
             )
         };
+        let shared_cache =
+            std::sync::Arc::new(SharedBlockCache::new(SHARED_VALIDATION_CACHE_BYTES));
         let state = if require_complete {
             let headers =
                 load_extraction_headers(&mut File::open(archive)?, to, passwords, Some(&progress))?;
@@ -245,9 +370,19 @@ impl PreparedExtraction {
                 filters,
                 Some(headers),
                 false,
+                Some(shared_cache.as_ref()),
             )?
         } else {
-            load_extraction_state_with_passwords_progress(archive, to, passwords, Some(&progress))?
+            load_extraction_state_impl(
+                archive,
+                to,
+                passwords,
+                Some(&progress),
+                None,
+                None,
+                false,
+                Some(shared_cache.as_ref()),
+            )?
         };
         let prepared = Self {
             archive: PathBuf::from(archive),
@@ -258,6 +393,7 @@ impl PreparedExtraction {
             to: to.map(str::to_owned),
             state,
             range_cache: std::sync::Mutex::new(None),
+            shared_cache,
         };
         prepared.check_unchanged()?;
         Ok(prepared)
@@ -384,7 +520,7 @@ impl PreparedExtraction {
             options,
             progress,
             filters,
-            ExtractionPreparation::Prepared(&self.state),
+            ExtractionPreparation::Prepared(self),
             validate_blocks,
         )
     }
@@ -638,6 +774,7 @@ pub fn extract_archive_to_memory_with_selection(
         None,
         Some(headers),
         ExtractionWork::default(),
+        None,
     )?;
     let toc = filters.filter_toc(&toc)?;
     let mut archive_file = File::open(archive)?;
@@ -719,6 +856,7 @@ pub fn extract_archive_reader_to_memory_with_limits(
             skip_unselected_frame_validation: false,
             bounded_work: Some((limits.validation, max_total_size.saturating_mul(8))),
         },
+        None,
     )?;
     let mut selected = Vec::new();
     for (path, entry) in filtered.iter() {
@@ -879,8 +1017,16 @@ pub fn extract_single_file_through_with_block_validation(
     validate_blocks: bool,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     let wanted = FilterSet::from_patterns(&[escape_glob(path)], &[], &[], &[], &[] as &[PathBuf])?;
-    let (toc, sources, _) =
-        load_extraction_state_impl(archive, to, passwords, None, Some(&wanted), None, false)?;
+    let (toc, sources, _) = load_extraction_state_impl(
+        archive,
+        to,
+        passwords,
+        None,
+        Some(&wanted),
+        None,
+        false,
+        None,
+    )?;
     extract_single_file_from_state(archive, path, output, &toc, &sources, validate_blocks)
 }
 
@@ -995,6 +1141,7 @@ pub fn extract_single_file_to_writer(
             skip_unselected_frame_validation: true,
             bounded_work: None,
         },
+        None,
     )?;
     let Some(TocEntry::File(entry)) = toc.get(&archive_path) else {
         return Err(format!("{path} is not a file in the archive").into());
@@ -1691,7 +1838,7 @@ enum ExtractionPreparation<'a> {
         skip_unselected_frame_validation: bool,
         selection: Option<super::CommitSelection<'a>>,
     },
-    Prepared(&'a LoadedExtractionState),
+    Prepared(&'a PreparedExtraction),
 }
 
 fn extract_archive_impl(
@@ -1704,14 +1851,27 @@ fn extract_archive_impl(
     validate_blocks: bool,
 ) -> Result<ExtractionPlan, Box<dyn std::error::Error>> {
     let default_passwords = PasswordSet::default();
-    let (passwords, skip_unselected_frame_validation, selection, prepared) = match preparation {
-        ExtractionPreparation::Validate {
-            passwords,
-            skip_unselected_frame_validation,
-            selection,
-        } => (passwords, skip_unselected_frame_validation, selection, None),
-        ExtractionPreparation::Prepared(state) => (&default_passwords, false, None, Some(state)),
-    };
+    let (passwords, skip_unselected_frame_validation, selection, prepared, prepared_cache) =
+        match preparation {
+            ExtractionPreparation::Validate {
+                passwords,
+                skip_unselected_frame_validation,
+                selection,
+            } => (
+                passwords,
+                skip_unselected_frame_validation,
+                selection,
+                None,
+                None,
+            ),
+            ExtractionPreparation::Prepared(prepared) => (
+                &default_passwords,
+                false,
+                None,
+                Some(&prepared.state),
+                Some(prepared.shared_cache.clone()),
+            ),
+        };
     if let Some(kind) = import_archive_kind(Path::new(archive)) {
         return extract_external_archive(
             Path::new(archive),
@@ -1781,9 +1941,12 @@ fn extract_archive_impl(
     let summary = summarize_toc(&toc, restore_symlinks, restore_devices)?;
     progress.extraction_summary(&summary);
     let loaded;
+    let shared_cache: Option<std::sync::Arc<SharedBlockCache>>;
     let (_, extraction_sources, entry_metadata) = if let Some(state) = prepared {
+        shared_cache = prepared_cache;
         state
     } else if dry_run {
+        shared_cache = None;
         loaded = load_extraction_state_impl(
             archive,
             to,
@@ -1792,6 +1955,7 @@ fn extract_archive_impl(
             Some(filters),
             headers,
             skip_unselected_frame_validation,
+            None,
         )?;
         &loaded
     } else {
@@ -1801,6 +1965,9 @@ fn extract_archive_impl(
         } else {
             "Validating data frames"
         });
+        // Retain blocks that validation authenticates and decodes so the
+        // extraction workers below can reuse them instead of decoding twice.
+        let cache = std::sync::Arc::new(SharedBlockCache::new(SHARED_VALIDATION_CACHE_BYTES));
         loaded = load_extraction_state_impl(
             archive,
             to,
@@ -1809,7 +1976,9 @@ fn extract_archive_impl(
             Some(filters),
             headers,
             skip_unselected_frame_validation,
+            Some(cache.as_ref()),
         )?;
+        shared_cache = Some(cache);
         &loaded
     };
     progress.check_cancelled()?;
@@ -2134,7 +2303,7 @@ fn extract_archive_impl(
             source.blocks.len() != 1,
         )
     });
-    let groups: Vec<_> = regular_files
+    let base_groups: Vec<_> = regular_files
         .chunk_by(|(_, left), (_, right)| {
             left.blocks.len() == 1
                 && right.blocks.len() == 1
@@ -2142,27 +2311,48 @@ fn extract_archive_impl(
                     == right.blocks.first().map(|block| block.offset)
         })
         .collect();
+    #[cfg(not(target_os = "wasi"))]
+    let workers = compression_worker_count(CREATE_BLOCK_SIZE);
+    #[cfg(not(target_os = "wasi"))]
+    let groups = plan_extraction_groups(
+        base_groups,
+        workers,
+        archive,
+        validate_blocks,
+        &shared_cache,
+    )
+    .map_err(extraction_worker_error)?;
+    #[cfg(target_os = "wasi")]
+    let groups = base_groups;
 
     #[cfg(target_os = "wasi")]
-    for group in groups {
-        let mut reader = ExtractionReader::open(archive, validate_blocks)?;
-        for (target, source) in group {
-            extract_regular_file(
-                &mut reader,
-                destination,
-                target,
-                source,
-                existing_policy,
-                restore_metadata,
-                progress.0,
-            )
-            .map_err(extraction_worker_error)?;
+    {
+        // One reader for all groups so its decoded-block and directory caches
+        // persist across files instead of being rebuilt per group.
+        let mut reader = match &shared_cache {
+            Some(cache) => {
+                ExtractionReader::open_with_shared_cache(archive, validate_blocks, cache.clone())?
+            }
+            None => ExtractionReader::open(archive, validate_blocks)?,
+        };
+        for group in groups {
+            for (target, source) in group {
+                extract_regular_file(
+                    &mut reader,
+                    destination,
+                    target,
+                    source,
+                    existing_policy,
+                    restore_metadata,
+                    progress.0,
+                )
+                .map_err(extraction_worker_error)?;
+            }
         }
     }
 
     #[cfg(not(target_os = "wasi"))]
     {
-        let workers = compression_worker_count(CREATE_BLOCK_SIZE);
         let parallel_files = super::worker_priority::worker_pool(
             workers,
             "zarc-extract",
@@ -2171,7 +2361,14 @@ fn extract_archive_impl(
         parallel_files
             .install(|| {
                 groups.into_par_iter().try_for_each_init(
-                    || ExtractionReader::open(archive, validate_blocks),
+                    || match &shared_cache {
+                        Some(cache) => ExtractionReader::open_with_shared_cache(
+                            archive,
+                            validate_blocks,
+                            cache.clone(),
+                        ),
+                        None => ExtractionReader::open(archive, validate_blocks),
+                    },
                     |reader, group| {
                         let reader = match reader {
                             Ok(reader) => reader,
@@ -2183,12 +2380,9 @@ fn extract_archive_impl(
                                     as Box<dyn std::error::Error + Send + Sync>);
                             }
                         };
-                        if group
-                            .first()
-                            .is_some_and(|(_, source)| source.blocks.len() == 1)
-                        {
-                            reader.clear_block_cache();
-                        }
+                        // Keep decoded blocks cached across groups: the cache is
+                        // byte-bounded, and deduplicated content is often referenced
+                        // by files in later groups.
                         for (target, source) in group {
                             extract_regular_file(
                                 reader,
@@ -2315,6 +2509,133 @@ fn extraction_worker_error(
     Box::new(ExtractionFailure::from_send_sync(error))
 }
 
+/// Identity snapshot of an archive file, used to gate reuse of blocks that
+/// were authenticated during the validation phase. If the archive changes
+/// between validation and extraction, cached blocks are not trusted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArchiveIdentity {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl ArchiveIdentity {
+    fn capture(metadata: &std::fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            unix: {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )
+            },
+        })
+    }
+}
+
+/// A block that the validation phase already authenticated and (partially)
+/// decoded, retained for reuse by extraction workers.
+///
+/// Cloning a `SharedBlock` copies the contents; the copy is a memcpy, which is
+/// still far cheaper than repeating decryption and decompression.
+#[derive(Clone)]
+struct SharedBlock {
+    contents: Vec<u8>,
+    /// Wipe the contents on drop (decrypted data).
+    wipe: bool,
+    /// True when `contents` are final block data; false when they are a
+    /// decrypted payload that still needs zstd decompression.
+    fully_decoded: bool,
+}
+
+impl Drop for SharedBlock {
+    fn drop(&mut self) {
+        if self.wipe {
+            self.contents.zeroize();
+        }
+    }
+}
+
+struct SharedBlockCacheInner {
+    blocks: HashMap<u64, SharedBlock>,
+    order: VecDeque<u64>,
+    bytes: usize,
+    identity: Option<ArchiveIdentity>,
+}
+
+/// Bounded cache of blocks decoded during validation, shared by all extraction
+/// workers. Only blocks whose payload checksum (and AEAD tag, for encrypted
+/// blocks) was verified during validation are inserted, and workers consult
+/// the cache only when the archive identity still matches the snapshot taken
+/// at validation time. Cache misses fall back to the normal decoding path.
+struct SharedBlockCache {
+    inner: std::sync::Mutex<SharedBlockCacheInner>,
+    budget: usize,
+}
+
+impl SharedBlockCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(SharedBlockCacheInner {
+                blocks: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+                identity: None,
+            }),
+            budget,
+        }
+    }
+
+    fn set_identity(&self, identity: ArchiveIdentity) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.identity = Some(identity);
+        }
+    }
+
+    fn matches_identity(&self, identity: &ArchiveIdentity) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|inner| inner.identity.as_ref() == Some(identity))
+    }
+
+    fn insert(&self, offset: u64, block: SharedBlock) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if block.contents.len() > self.budget {
+            return;
+        }
+        if let Some(existing) = inner.blocks.remove(&offset) {
+            inner.bytes -= existing.contents.len();
+            inner.order.retain(|queued| *queued != offset);
+        }
+        while inner.bytes + block.contents.len() > self.budget {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = inner.blocks.remove(&oldest) {
+                inner.bytes -= evicted.contents.len();
+            }
+        }
+        inner.bytes += block.contents.len();
+        inner.order.push_back(offset);
+        inner.blocks.insert(offset, block);
+    }
+
+    fn get(&self, offset: u64) -> Option<SharedBlock> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.blocks.get(&offset).cloned())
+    }
+}
+
 /// Decoded block held by a worker. Blocks decoded from encrypted data are
 /// wiped on drop. Plaintext blocks skip the wipe, which costs measurable time
 /// when very many small blocks pass through the cache.
@@ -2341,12 +2662,36 @@ struct ExtractionReader {
     #[cfg(unix)]
     directory_cache_order: VecDeque<PathBuf>,
     validate_blocks: bool,
+    /// Blocks retained by the validation phase; only set when this reader's
+    /// archive file still matches the identity snapshot taken during validation.
+    shared_cache: Option<std::sync::Arc<SharedBlockCache>>,
 }
 
 impl ExtractionReader {
     fn open(archive: &str, validate_blocks: bool) -> io::Result<Self> {
+        Self::open_inner(File::open(archive)?, validate_blocks, None)
+    }
+
+    fn open_with_shared_cache(
+        archive: &str,
+        validate_blocks: bool,
+        cache: std::sync::Arc<SharedBlockCache>,
+    ) -> io::Result<Self> {
+        let file = File::open(archive)?;
+        let identity = ArchiveIdentity::capture(&file.metadata()?)?;
+        // Trust validation-phase blocks only while the archive is unchanged;
+        // otherwise fall back to decoding and validating every block here.
+        let shared_cache = cache.matches_identity(&identity).then_some(cache);
+        Self::open_inner(file, validate_blocks, shared_cache)
+    }
+
+    fn open_inner(
+        file: File,
+        validate_blocks: bool,
+        shared_cache: Option<std::sync::Arc<SharedBlockCache>>,
+    ) -> io::Result<Self> {
         Ok(Self {
-            archive: File::open(archive)?,
+            archive: file,
             block_cache: HashMap::new(),
             block_cache_order: VecDeque::new(),
             block_cache_bytes: 0,
@@ -2355,7 +2700,51 @@ impl ExtractionReader {
             #[cfg(unix)]
             directory_cache_order: VecDeque::new(),
             validate_blocks,
+            shared_cache,
         })
+    }
+
+    /// Returns a block retained during validation, if this reader may trust it.
+    fn shared_block(&self, offset: u64) -> Option<SharedBlock> {
+        self.shared_cache
+            .as_ref()
+            .and_then(|cache| cache.get(offset))
+    }
+
+    /// Decodes a block once before a same-block group is split across workers.
+    fn decode_group_block(
+        &mut self,
+        block: &ExtractedBlock,
+    ) -> Result<CachedBlock, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(cached) = self.block_cache.get(&block.offset) {
+            return Ok(CachedBlock {
+                contents: cached.contents.clone(),
+                wipe: cached.wipe,
+            });
+        }
+        let (contents, wipe) = if let Some(mut shared) = self.shared_block(block.offset) {
+            let wipe = shared.wipe;
+            let contents = if shared.fully_decoded {
+                std::mem::take(&mut shared.contents)
+            } else {
+                crate::frames::decompress_zstd_limited(
+                    &shared.contents,
+                    CommitValidationLimits::default().max_uncompressed_block_size,
+                )
+                .map_err(ExtractionFailure::wrap)?
+            };
+            (contents, wipe)
+        } else {
+            (
+                decode_extraction_block_with_validation(
+                    &mut self.archive,
+                    block,
+                    self.validate_blocks,
+                )?,
+                block.dek.is_some(),
+            )
+        };
+        Ok(CachedBlock { contents, wipe })
     }
 
     fn create_output_file(
@@ -2393,6 +2782,8 @@ impl ExtractionReader {
     }
 
     /// Drops decoded blocks that no later file in this worker can reuse.
+    /// Used by cache-invalidation tests; production eviction is byte-bounded LRU.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn clear_block_cache(&mut self) {
         self.block_cache.clear();
         self.block_cache_order.clear();
@@ -2447,16 +2838,39 @@ fn extract_regular_file(
     };
     let mut written = 0_u64;
     let mut checksum = Xxh3::new();
+    // Buffered progress so the callback runs per MiB instead of per block.
+    let mut pending_progress = 0_u64;
     for block in &source.blocks {
         progress.check_cancelled()?;
         let mut uncached = None;
         if !reader.block_cache.contains_key(&block.offset) {
-            let decoded = decode_extraction_block_with_validation(
-                &mut reader.archive,
-                block,
-                reader.validate_blocks,
-            )?;
-            let wipe = block.dek.is_some();
+            // Prefer the worker-local cache. Only a local miss consults the
+            // shared validation cache, and a hit is moved into the local cache
+            // so later files do not repeat the mutex lookup and memcpy.
+            let (decoded, wipe) = if let Some(mut shared) = reader.shared_block(block.offset) {
+                let wipe = shared.wipe;
+                let decoded = if shared.fully_decoded {
+                    std::mem::take(&mut shared.contents)
+                } else {
+                    // Validation retained the decrypted but still compressed
+                    // payload; only decompression remains.
+                    crate::frames::decompress_zstd_limited(
+                        &shared.contents,
+                        CommitValidationLimits::default().max_uncompressed_block_size,
+                    )
+                    .map_err(ExtractionFailure::wrap)?
+                };
+                (decoded, wipe)
+            } else {
+                (
+                    decode_extraction_block_with_validation(
+                        &mut reader.archive,
+                        block,
+                        reader.validate_blocks,
+                    )?,
+                    block.dek.is_some(),
+                )
+            };
             if let Err(contents) = reader.cache_decoded_block(block.offset, decoded, wipe) {
                 uncached = Some(Zeroizing::new(contents));
             }
@@ -2477,10 +2891,17 @@ fn extract_regular_file(
         let file_contents = &contents[range];
         output.write_all(file_contents)?;
         checksum.update(file_contents);
-        progress.inc(file_contents.len() as u64);
+        pending_progress += file_contents.len() as u64;
+        if pending_progress >= PROGRESS_FLUSH_BYTES {
+            progress.inc(pending_progress);
+            pending_progress = 0;
+        }
         written = written
             .checked_add(file_contents.len() as u64)
             .ok_or_else(|| ExtractionFailure::new("extracted file size overflow"))?;
+    }
+    if pending_progress > 0 {
+        progress.inc(pending_progress);
     }
     if written != source.entry.size {
         return Err(Box::new(ExtractionFailure::new(format!(
@@ -2589,6 +3010,7 @@ fn decode_extraction_block_with_validation(
     Ok(contents)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_extraction_block_batch(
     batch: Vec<(u64, crate::frames::BlockFrameMetadata, Vec<u8>)>,
     commit_header: &CommitHeader,
@@ -2596,6 +3018,7 @@ fn validate_extraction_block_batch(
     dek: Option<&Zeroizing<[u8; DEK_SIZE]>>,
     limits: CommitValidationLimits,
     budget: Option<&mut u64>,
+    cache: Option<&SharedBlockCache>,
     #[cfg(not(target_os = "wasi"))] pool: Option<&rayon::ThreadPool>,
 ) -> Result<HashMap<u32, ExtractedBlock>, Box<dyn std::error::Error>> {
     #[cfg(target_os = "wasi")]
@@ -2608,6 +3031,7 @@ fn validate_extraction_block_batch(
             algorithm,
             dek,
             limits,
+            cache,
         )
     });
     #[cfg(not(target_os = "wasi"))]
@@ -2623,6 +3047,7 @@ fn validate_extraction_block_batch(
                     algorithm,
                     dek,
                     limits,
+                    cache,
                 )
             })
             .collect::<Result<HashMap<_, _>, ExtractionFailure>>()
@@ -2647,6 +3072,7 @@ fn validate_extraction_block_batch(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_encoded_extraction_frame(
     offset: u64,
     metadata: crate::frames::BlockFrameMetadata,
@@ -2655,6 +3081,7 @@ fn validate_encoded_extraction_frame(
     algorithm: Option<ContentAead>,
     dek: Option<&Zeroizing<[u8; DEK_SIZE]>>,
     limits: CommitValidationLimits,
+    cache: Option<&SharedBlockCache>,
 ) -> Result<(u32, ExtractedBlock), ExtractionFailure> {
     let mut input = bytes.as_slice();
     let frame = BlockFrame::read_from(&mut input, limits.max_frame_payload_size)
@@ -2666,36 +3093,72 @@ fn validate_encoded_extraction_frame(
     {
         return Err(ExtractionFailure::wrap(crate::FramingError::InvalidSize));
     }
-    validate_extraction_frame(offset, frame, commit_header, algorithm, dek, limits)
+    validate_extraction_frame(offset, frame, commit_header, algorithm, dek, limits, cache)
 }
 
 fn validate_extraction_frame(
     offset: u64,
-    frame: BlockFrame,
+    mut frame: BlockFrame,
     commit_header: &CommitHeader,
     algorithm: Option<ContentAead>,
     dek: Option<&Zeroizing<[u8; DEK_SIZE]>>,
     limits: CommitValidationLimits,
+    cache: Option<&SharedBlockCache>,
 ) -> Result<(u32, ExtractedBlock), ExtractionFailure> {
+    // Computed up front because the payload may be moved into the shared cache
+    // below, and `encoded_size` still has to describe the original frame.
+    let block_index = frame.block_index;
+    let encoded_size = u64::try_from(frame.encoded_size().map_err(ExtractionFailure::wrap)?)
+        .map_err(ExtractionFailure::wrap)?;
     let uncompressed_size = if frame.flags & crate::BLOCK_FLAG_ENCRYPTED != 0 {
         let (Some(key), Some(algorithm)) = (dek, algorithm) else {
             return Err(ExtractionFailure::new(
                 "cannot extract data-encrypted blocks without a password",
             ));
         };
-        frame
-            .encrypted_decoded_size(
+        let validated = frame
+            .decrypt_payload_for_validation(
                 commit_header,
                 key,
                 algorithm,
                 limits.max_uncompressed_block_size,
             )
-            .map_err(ExtractionFailure::wrap)?
+            .map_err(ExtractionFailure::wrap)?;
+        if let Some(cache) = cache {
+            // Retain the authenticated plaintext so extraction does not have
+            // to decrypt (and possibly decompress) this block a second time.
+            let mut payload = validated.payload;
+            let contents = std::mem::take(&mut *payload);
+            cache.insert(
+                offset,
+                SharedBlock {
+                    contents,
+                    wipe: true,
+                    fully_decoded: validated.fully_decoded,
+                },
+            );
+        }
+        validated.decoded_size
     } else if frame.flags & crate::BLOCK_FLAG_UNCOMPRESSED != 0 {
         if frame.payload.len() > limits.max_uncompressed_block_size {
             return Err(ExtractionFailure::wrap(crate::FramingError::InvalidSize));
         }
-        frame.payload.len()
+        let size = frame.payload.len();
+        if let Some(cache) = cache {
+            // The payload checksum was already verified when the frame was
+            // read; move it into the cache so extraction can write it without
+            // reading and hashing the same bytes again.
+            let contents = std::mem::take(&mut frame.payload);
+            cache.insert(
+                offset,
+                SharedBlock {
+                    contents,
+                    wipe: false,
+                    fully_decoded: true,
+                },
+            );
+        }
+        size
     } else if let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(&frame.payload) {
         let content_size = usize::try_from(content_size)
             .map_err(|_| ExtractionFailure::wrap(crate::FramingError::InvalidSize))?;
@@ -2704,18 +3167,30 @@ fn validate_extraction_frame(
         }
         content_size
     } else {
-        frame
+        // Unknown content size: validation has to decompress the block anyway,
+        // so retain the result for extraction.
+        let decoded = frame
             .uncompressed_at_most(limits.max_uncompressed_block_size)
-            .map_err(ExtractionFailure::wrap)?
-            .len()
+            .map_err(ExtractionFailure::wrap)?;
+        let size = decoded.len();
+        if let Some(cache) = cache {
+            cache.insert(
+                offset,
+                SharedBlock {
+                    contents: decoded,
+                    wipe: false,
+                    fully_decoded: true,
+                },
+            );
+        }
+        size
     };
     Ok((
-        frame.block_index,
+        block_index,
         ExtractedBlock {
             offset,
-            block_index: frame.block_index,
-            encoded_size: u64::try_from(frame.encoded_size().map_err(ExtractionFailure::wrap)?)
-                .map_err(ExtractionFailure::wrap)?,
+            block_index,
+            encoded_size,
             uncompressed_size,
             commit_header: commit_header.clone(),
             algorithm,
@@ -2802,7 +3277,7 @@ pub fn load_extraction_state_with_passwords_progress(
     passwords: &PasswordSet,
     progress: Option<&ProgressReporter<'_>>,
 ) -> Result<LoadedExtractionState, Box<dyn std::error::Error>> {
-    load_extraction_state_impl(archive, to, passwords, progress, None, None, false)
+    load_extraction_state_impl(archive, to, passwords, progress, None, None, false, None)
 }
 
 struct ExtractionCommit {
@@ -3312,6 +3787,9 @@ impl PreparedGrep {
             to: to.map(str::to_owned),
             state: (headers.toc, BTreeMap::new(), BTreeMap::new()),
             range_cache: std::sync::Mutex::new(None),
+            // No data blocks were validated here; with no identity snapshot
+            // the cache is never trusted by extraction readers.
+            shared_cache: std::sync::Arc::new(SharedBlockCache::new(SHARED_VALIDATION_CACHE_BYTES)),
         };
         snapshot.check_metadata(&file.metadata()?)?;
         snapshot.check_unchanged()?;
@@ -3749,6 +4227,7 @@ fn hard_link_targets(
 
 /// Filtered file blocks are skipped unless needed by a selected hard-link target.
 /// Cached headers and their TOC are reused without rereading the archive headers.
+#[allow(clippy::too_many_arguments)]
 fn load_extraction_state_impl(
     archive: &str,
     to: Option<&str>,
@@ -3757,8 +4236,14 @@ fn load_extraction_state_impl(
     filters: Option<&FilterSet>,
     headers: Option<ExtractionHeaders>,
     skip_unselected_frame_validation: bool,
+    cache: Option<&SharedBlockCache>,
 ) -> Result<LoadedExtractionState, Box<dyn std::error::Error>> {
     let mut file = File::open(archive)?;
+    if let Some(cache) = cache {
+        // Snapshot the identity of the exact file being validated; extraction
+        // workers only reuse cached blocks while their file matches it.
+        cache.set_identity(ArchiveIdentity::capture(&file.metadata()?)?);
+    }
     load_extraction_state_from_reader(
         &mut file,
         to,
@@ -3770,6 +4255,7 @@ fn load_extraction_state_impl(
             skip_unselected_frame_validation,
             bounded_work: None,
         },
+        cache,
     )
 }
 
@@ -3779,6 +4265,7 @@ struct ExtractionWork {
     bounded_work: Option<(CommitValidationLimits, u64)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_extraction_state_from_reader(
     file: &mut (impl Read + Seek),
     to: Option<&str>,
@@ -3787,6 +4274,7 @@ fn load_extraction_state_from_reader(
     filters: Option<&FilterSet>,
     headers: Option<ExtractionHeaders>,
     work: ExtractionWork,
+    cache: Option<&SharedBlockCache>,
 ) -> Result<LoadedExtractionState, Box<dyn std::error::Error>> {
     let use_block_index =
         filters.is_some() && (headers.is_none() || work.skip_unselected_frame_validation);
@@ -3964,6 +4452,7 @@ fn load_extraction_state_from_reader(
                             dek.as_ref(),
                             limits,
                             budget.as_mut(),
+                            cache,
                             #[cfg(not(target_os = "wasi"))]
                             priority_pool.as_ref(),
                         )?);
@@ -4023,6 +4512,7 @@ fn load_extraction_state_from_reader(
                             dek.as_ref(),
                             limits,
                             budget.as_mut(),
+                            cache,
                             #[cfg(not(target_os = "wasi"))]
                             priority_pool.as_ref(),
                         )?);
@@ -4041,6 +4531,7 @@ fn load_extraction_state_from_reader(
                 dek.as_ref(),
                 limits,
                 budget.as_mut(),
+                cache,
                 #[cfg(not(target_os = "wasi"))]
                 priority_pool.as_ref(),
             )?);
@@ -5606,6 +6097,7 @@ mod tests {
                     Some(&filters),
                     Some(headers),
                     false,
+                    None,
                 );
                 if corrupt_data {
                     assert!(state.is_err());
@@ -5853,21 +6345,30 @@ mod tests {
         };
         let stored = BlockFrame::from_stored(1, b"plain text").unwrap();
         assert!(
-            validate_extraction_frame(0, stored.clone(), &header, None, None, small_limits)
+            validate_extraction_frame(0, stored.clone(), &header, None, None, small_limits, None)
                 .is_err()
         );
-        let (_, block) = validate_extraction_frame(0, stored, &header, None, None, limits).unwrap();
+        let (_, block) =
+            validate_extraction_frame(0, stored, &header, None, None, limits, None).unwrap();
         assert_eq!(block.uncompressed_size, 10);
 
         let contents = vec![b'x'; 1024];
         let compressed = BlockFrame::from_uncompressed(2, &contents, 3).unwrap();
         assert_eq!(compressed.flags & crate::BLOCK_FLAG_UNCOMPRESSED, 0);
         assert!(
-            validate_extraction_frame(0, compressed.clone(), &header, None, None, small_limits)
-                .is_err()
+            validate_extraction_frame(
+                0,
+                compressed.clone(),
+                &header,
+                None,
+                None,
+                small_limits,
+                None,
+            )
+            .is_err()
         );
         let (_, block) =
-            validate_extraction_frame(0, compressed, &header, None, None, limits).unwrap();
+            validate_extraction_frame(0, compressed, &header, None, None, limits, None).unwrap();
         assert_eq!(block.uncompressed_size, contents.len());
 
         let key = Zeroizing::new([7; DEK_SIZE]);
@@ -5876,7 +6377,8 @@ mod tests {
             BlockFrame::from_uncompressed_encrypted(3, &contents, 3, &header, &key, algorithm)
                 .unwrap();
         assert!(
-            validate_extraction_frame(0, encrypted.clone(), &header, None, None, limits).is_err()
+            validate_extraction_frame(0, encrypted.clone(), &header, None, None, limits, None)
+                .is_err()
         );
         let wrong_key = Zeroizing::new([8; DEK_SIZE]);
         assert!(
@@ -5886,7 +6388,8 @@ mod tests {
                 &header,
                 Some(algorithm),
                 Some(&wrong_key),
-                limits
+                limits,
+                None,
             )
             .is_err()
         );
@@ -5897,6 +6400,7 @@ mod tests {
             Some(algorithm),
             Some(&key),
             limits,
+            None,
         )
         .unwrap();
         let mut file = tempfile::tempfile().unwrap();
@@ -6197,6 +6701,259 @@ mod tests {
         assert!(!reader.block_cache.contains_key(&first_offset));
         assert!(reader.block_cache.contains_key(&second_offset));
         assert!(reader.block_cache_bytes <= MAX_WORKER_EXTRACTION_CACHE_BYTES);
+    }
+
+    #[test]
+    fn shared_cache_replacement_keeps_lru_accounting_consistent() {
+        let cache = SharedBlockCache::new(16);
+        let block = |size| SharedBlock {
+            contents: vec![0; size],
+            wipe: false,
+            fully_decoded: true,
+        };
+        cache.insert(1, block(4));
+        cache.insert(2, block(4));
+        cache.insert(2, block(4));
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert_eq!(inner.bytes, 8);
+            assert_eq!(inner.order.len(), inner.blocks.len());
+            assert_eq!(inner.order.back(), Some(&2));
+        }
+
+        cache.insert(3, block(12));
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(3).is_some());
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.bytes, 16);
+        assert_eq!(inner.order.len(), inner.blocks.len());
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn extraction_group_chunking_bounds_duplicate_decoding() {
+        let source = |block_size: usize, encrypted: bool| ExtractedSource {
+            entry: FileEntry::new(block_size as u64, vec![0]).unwrap(),
+            blocks: vec![ExtractedBlock {
+                offset: 0,
+                block_index: 0,
+                encoded_size: 1,
+                uncompressed_size: block_size,
+                commit_header: CommitHeader::new(0, [0; 4], 0, 64).unwrap(),
+                algorithm: None,
+                dek: encrypted.then(|| Zeroizing::new([0; DEK_SIZE])),
+            }],
+            metadata: None,
+            kind: ExtractedKind::File,
+            hard_link_group: None,
+        };
+        let group = |block_size: usize, encrypted: bool| {
+            (0..128)
+                .map(|index| {
+                    (
+                        PathBuf::from(format!("file-{index}")),
+                        source(block_size, encrypted),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let plain = group(4096, false);
+        assert_eq!(extraction_group_chunk_size(&plain, 1), plain.len());
+        assert_eq!(
+            extraction_group_chunk_size(&plain[..MIN_GROUP_SPLIT_FILES - 1], 8),
+            MIN_GROUP_SPLIT_FILES - 1
+        );
+        let plain_chunk = extraction_group_chunk_size(&plain, 8);
+        assert!(plain_chunk < plain.len());
+        let encrypted = group(4096, true);
+        assert!(extraction_group_chunk_size(&encrypted, 8) >= plain_chunk);
+        let huge = group(MAX_GROUP_DECODE_BYTES * 2, false);
+        assert_eq!(extraction_group_chunk_size(&huge, 8), huge.len());
+    }
+
+    #[test]
+    fn packed_small_files_extract_correctly_in_parallel_groups() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive.zar");
+        let mut inputs = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..512 {
+            let name = format!("file-{index:04}.txt");
+            let contents = format!("value-{index}-").repeat(2).into_bytes();
+            let input = directory.path().join(&name);
+            std::fs::write(&input, &contents).unwrap();
+            inputs.push(input);
+            expected.push((name, contents));
+        }
+        crate::operations::create_archive_with_encoding(
+            archive.to_str().unwrap(),
+            &inputs,
+            false,
+            EncodingOptions {
+                block_size: 64 * 1024,
+                compression_level: 1,
+            },
+        )
+        .unwrap();
+
+        let destination = directory.path().join("output");
+        extract_archive(archive.to_str().unwrap(), &destination, false).unwrap();
+        for (name, contents) in expected {
+            assert_eq!(std::fs::read(destination.join(name)).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn validation_cache_retains_decoded_blocks_and_enforces_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.bin");
+        let archive = directory.path().join("archive.zar");
+        // Incompressible data is stored with BLOCK_FLAG_UNCOMPRESSED, which
+        // validation can retain without any extra decoding work.
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let contents: Vec<u8> = (0..65_536)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        std::fs::write(&input, &contents).unwrap();
+        crate::operations::create_archive(archive.to_str().unwrap(), &[input]).unwrap();
+
+        let cache = std::sync::Arc::new(SharedBlockCache::new(SHARED_VALIDATION_CACHE_BYTES));
+        let (_, sources, _) = load_extraction_state_impl(
+            archive.to_str().unwrap(),
+            None,
+            &PasswordSet::default(),
+            None,
+            None,
+            None,
+            false,
+            Some(cache.as_ref()),
+        )
+        .unwrap();
+        let source = &sources[&ArchivePath::new("input.bin").unwrap()];
+        assert_eq!(source.blocks.len(), 1);
+        let shared = cache.get(source.blocks[0].offset).expect("block retained");
+        assert!(shared.fully_decoded);
+        assert!(!shared.wipe);
+        assert_eq!(shared.contents, contents);
+
+        // A reader over the unchanged archive trusts the retained block.
+        let mut reader = ExtractionReader::open_with_shared_cache(
+            archive.to_str().unwrap(),
+            true,
+            cache.clone(),
+        )
+        .unwrap();
+        assert!(reader.shared_cache.is_some());
+        let output = directory.path().join("output.bin");
+        extract_regular_file(
+            &mut reader,
+            directory.path(),
+            &output,
+            source,
+            ExistingPolicy::Error,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), contents);
+
+        // Once the archive changes, the retained blocks are no longer trusted.
+        let mut file = OpenOptions::new().append(true).open(&archive).unwrap();
+        file.write_all(&[0]).unwrap();
+        drop(file);
+        let reader =
+            ExtractionReader::open_with_shared_cache(archive.to_str().unwrap(), true, cache)
+                .unwrap();
+        assert!(reader.shared_cache.is_none());
+    }
+
+    #[test]
+    fn encrypted_validation_cache_reuses_decrypted_payloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.bin");
+        let archive = directory.path().join("archive.zar");
+        let contents = vec![b'x'; 65_536];
+        std::fs::write(&input, &contents).unwrap();
+        let password = b"test password";
+        crate::operations::create_archive_with_password(
+            archive.to_str().unwrap(),
+            &[input],
+            false,
+            EncodingOptions::default(),
+            Some(password),
+        )
+        .unwrap();
+        let passwords = PasswordSet::new(Some(password.to_vec()));
+
+        let cache = std::sync::Arc::new(SharedBlockCache::new(SHARED_VALIDATION_CACHE_BYTES));
+        let (_, sources, _) = load_extraction_state_impl(
+            archive.to_str().unwrap(),
+            None,
+            &passwords,
+            None,
+            None,
+            None,
+            false,
+            Some(cache.as_ref()),
+        )
+        .unwrap();
+        let source = &sources[&ArchivePath::new("input.bin").unwrap()];
+        assert_eq!(source.blocks.len(), 1);
+        let shared = cache.get(source.blocks[0].offset).expect("block retained");
+        assert!(shared.wipe);
+        // Compressible data keeps its zstd frame header size, so validation
+        // only decrypted the payload and extraction just decompresses it.
+        assert!(!shared.fully_decoded);
+
+        let mut reader =
+            ExtractionReader::open_with_shared_cache(archive.to_str().unwrap(), true, cache)
+                .unwrap();
+        assert!(reader.shared_cache.is_some());
+        let output = directory.path().join("output.bin");
+        extract_regular_file(
+            &mut reader,
+            directory.path(),
+            &output,
+            source,
+            ExistingPolicy::Error,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), contents);
+
+        // The public extraction path uses the same cache end to end.
+        let destination = directory.path().join("full");
+        extract_archive_with_passwords_progress_and_filters(
+            archive.to_str().unwrap(),
+            &destination,
+            ExtractionOptions {
+                dry_run: false,
+                to: None,
+                collision_policy: CollisionPolicy::Error,
+                existing_policy: ExistingPolicy::Error,
+                restore_metadata: false,
+                restore_symlinks: false,
+                allow_external_link_targets: false,
+                restore_devices: false,
+                strip_top_level: false,
+            },
+            &passwords,
+            None,
+            &FilterSet::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("input.bin")).unwrap(),
+            contents
+        );
     }
 
     #[test]
