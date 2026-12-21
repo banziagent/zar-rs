@@ -2202,17 +2202,23 @@ def write_report(
     def _winner_indices(
         selector: Callable[[dict[str, object]], float | int | None],
     ) -> set[int]:
-        values: list[tuple[int, float | int]] = []
+        groups: dict[str, list[tuple[int, dict[str, object]]]] = {}
         for index, item in enumerate(results):
-            if item.get("failures"):
+            groups.setdefault(str(item["method"]), []).append((index, item))
+        winners: set[int] = set()
+        for group in groups.values():
+            values: list[tuple[int, float | int]] = []
+            for index, item in group:
+                if item.get("failures"):
+                    continue
+                value = selector(item)
+                if value is not None:
+                    values.append((index, value))
+            if not values:
                 continue
-            value = selector(item)
-            if value is not None:
-                values.append((index, value))
-        if not values:
-            return set()
-        best = min(value for _, value in values)
-        return {index for index, value in values if value == best}
+            best = min(value for _, value in values)
+            winners.update(index for index, value in values if value == best)
+        return winners
 
     def _average_ram(item: dict[str, object], key: str) -> float | None:
         samples = item.get(key, [])
@@ -2392,7 +2398,7 @@ Symbolic links excluded from path/size verification: {symlink_count}
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 {chr(10).join(table_rows)}
 
-**Bold values mark winners:** smallest archive, lowest timing minima and maxima (evaluated independently), and lowest average RAM in each phase. Ties are all highlighted; FAILED and N/A values are excluded.
+**Bold values mark winners within each archive format:** smallest archive, lowest timing minima and maxima (evaluated independently), and lowest average RAM in each phase across cache and encryption variants. Ties are all highlighted; FAILED and N/A values are excluded.
 
 {chr(10).join(failure_details)}
 

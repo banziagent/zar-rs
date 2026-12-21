@@ -425,6 +425,11 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     peak_rss_bytes=300 * benchmark.MIB,
                 ),
                 benchmark.Result(
+                    "create", "zip", "zarc", status="ok",
+                    seconds=[2.0, 6.0], archive_bytes=3 * benchmark.MIB,
+                    peak_rss_bytes=200 * benchmark.MIB,
+                ),
+                benchmark.Result(
                     "create", "rar", "native: rar", status="ok",
                     seconds=[1.0, 4.0], archive_bytes=benchmark.MIB,
                     peak_rss_bytes=200 * benchmark.MIB,
@@ -445,6 +450,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     peak_rss_bytes=300 * benchmark.MIB,
                 ),
                 benchmark.Result(
+                    "extract", "zip", "zarc", status="ok", seconds=[5.0, 5.0],
+                    peak_rss_bytes=200 * benchmark.MIB,
+                ),
+                benchmark.Result(
                     "extract", "rar (zarc)", "zarc", status="ok", seconds=[2.0, 3.0],
                     peak_rss_bytes=200 * benchmark.MIB,
                 ),
@@ -453,25 +462,35 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 archive, source, benchmark.manifest(source), created, extracted, {}, 2
             )
 
-            def row(prefix: str) -> str:
-                return next(line for line in report.splitlines() if line.startswith(prefix))
+            def row(prefix: str, occurrence: int = 0) -> str:
+                return [
+                    line for line in report.splitlines() if line.startswith(prefix)
+                ][occurrence]
 
             self.assertEqual(
                 row("| zip | native: zip"),
-                "| zip | native: zip | 2.0 MiB | 300.00 MiB | 3.000 s | 4.000 s | 5.000 s | ok |",
+                "| zip | native: zip | **2.0 MiB** | 300.00 MiB | 3.000 s | **4.000 s** | **5.000 s** | ok |",
+            )
+            self.assertEqual(
+                row("| zip | zarc"),
+                "| zip | zarc | 3.0 MiB | **200.00 MiB** | **2.000 s** | **4.000 s** | 6.000 s | ok |",
             )
             self.assertEqual(
                 row("| rar | native: rar"),
-                "| rar | native: rar | **1.0 MiB** | **200.00 MiB** | **1.000 s** | 2.500 s | 4.000 s | ok |",
+                "| rar | native: rar | **1.0 MiB** | **200.00 MiB** | **1.000 s** | **2.500 s** | **4.000 s** | ok |",
             )
             self.assertEqual(
                 row("| tar | native: tar"),
-                "| tar | native: tar | **1.0 MiB** | **200.00 MiB** | 2.000 s | **2.000 s** | **2.000 s** | ok |",
+                "| tar | native: tar | **1.0 MiB** | **200.00 MiB** | **2.000 s** | **2.000 s** | **2.000 s** | ok |",
             )
             self.assertNotIn("**", row("| 7z | zarc"))
             self.assertEqual(
                 row("| zip | unzip"),
-                "| zip | unzip | 300.00 MiB | 4.000 s | 5.000 s | 6.000 s | yes | ok |",
+                "| zip | unzip | 300.00 MiB | **4.000 s** | **5.000 s** | 6.000 s | yes | ok |",
+            )
+            self.assertEqual(
+                row("| zip | zarc", 1),
+                "| zip | zarc | **200.00 MiB** | 5.000 s | **5.000 s** | **5.000 s** | yes | ok |",
             )
             self.assertEqual(
                 row("| rar (zarc) | zarc"),

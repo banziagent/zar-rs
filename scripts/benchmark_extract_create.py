@@ -1112,20 +1112,25 @@ def _winner_highlights(
     selectors: dict[str, Callable[[Result], float | int | None]],
 ) -> list[set[str]]:
     highlights = [set() for _ in results]
+    groups: dict[tuple[str, str], list[tuple[int, Result]]] = {}
+    for index, result in enumerate(results):
+        key = (result.operation, result.archive_format)
+        groups.setdefault(key, []).append((index, result))
     for kind, selector in selectors.items():
-        values: list[tuple[int, float | int]] = []
-        for index, result in enumerate(results):
-            if result.status != "ok":
+        for group in groups.values():
+            values: list[tuple[int, float | int]] = []
+            for index, result in group:
+                if result.status != "ok":
+                    continue
+                value = selector(result)
+                if value is not None:
+                    values.append((index, value))
+            if not values:
                 continue
-            value = selector(result)
-            if value is not None:
-                values.append((index, value))
-        if not values:
-            continue
-        best = min(value for _, value in values)
-        for index, value in values:
-            if value == best:
-                highlights[index].add(kind)
+            best = min(value for _, value in values)
+            for index, value in values:
+                if value == best:
+                    highlights[index].add(kind)
     return highlights
 
 
@@ -1213,7 +1218,7 @@ def markdown_report(
     lines.extend(
         [
             "",
-            "- **Bold** values mark winners: smallest archive, lowest value in each timing column, and lowest maximum RSS. Ties are all highlighted; failed/skipped rows and missing measurements are excluded.",
+            "- **Bold** values mark the native/`zarc` winner within each archive format (and each input producer for extraction): smallest archive, lowest value in each timing column, and lowest maximum RSS. Ties are all highlighted; failed/skipped rows and missing measurements are excluded.",
             "",
             "## Creation",
             "",

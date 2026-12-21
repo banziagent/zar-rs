@@ -85,10 +85,11 @@ marks unavailable format/tool combinations as skipped in the report. It also
 writes an SVG beside the report with archive-size, creation-time, extraction-time,
 and RAM time-series panels in the same format as the main archiver comparison.
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
-process-tree RSS. Tables show maximum RSS and bold the smallest archives, lowest
-values in each timing column, and lowest maximum RSS; all ties are highlighted,
-while failed, skipped, and missing measurements are excluded. RAM charts average
-samples into 100 ms buckets across repetitions, while table maxima use
+process-tree RSS. Tables show maximum RSS and bold the best native/`zarc` result
+within each archive format for archive size, timing columns, and maximum RSS.
+Extraction winners are grouped by input format and producer. All ties are
+highlighted, while failed, skipped, and missing measurements are excluded. RAM
+charts average samples into 100 ms buckets across repetitions, while table maxima use
 the unaveraged peak. Short operations may not produce an RSS sample.
 
 Open the interactive chart directly from the report link, or through the embedded
@@ -223,9 +224,10 @@ directory, which is created if needed. The default is `doc/benchmarks/`.
 This does not relocate datasets, temporary archives, or the benchmark cache;
 the output directory cannot be inside those scratch directories.
 
-Report tables bold the smallest archive, the lowest timing minima and maxima
-(evaluated independently), and the lowest displayed average RAM in each phase.
-All ties are highlighted; failed and unavailable measurements are excluded.
+Report tables bold the best result within each archive format for archive size,
+timing minima and maxima (evaluated independently), and displayed average RAM in
+each phase across cache and encryption variants. All ties are highlighted; failed
+and unavailable measurements are excluded.
 The SVG charts are interactive when opened directly or embedded as an object:
 hovering over or keyboard-focusing a bar highlights other results for the same
 archiver across the bar and resource panels and dims unrelated results. RAM

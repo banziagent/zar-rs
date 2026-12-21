@@ -1621,11 +1621,14 @@ def test_write_report_highlights_category_winners_and_ties(tmp_path, monkeypatch
         lambda: benchmark_archivers.BenchmarkHardware("Linux", "CPU", ()),
     )
 
-    def make_result(method, size, cmin, cmax, emin, emax, pmin, pmax, cran, eram):
+    def make_result(
+        method, size, cmin, cmax, emin, emax, pmin, pmax, cran, eram,
+        cache="hot", encrypted=False,
+    ):
         return {
             "method": method,
-            "cache": "hot",
-            "encrypted": False,
+            "cache": cache,
+            "encrypted": encrypted,
             "archive_bytes": size,
             "compression_min_seconds": cmin,
             "compression_max_seconds": cmax,
@@ -1642,6 +1645,10 @@ def test_write_report_highlights_category_winners_and_ties(tmp_path, monkeypatch
     results = [
         make_result("tar", 2 * mib, 1, 5, 4, 6, 0.5, 0.8, 0.2, 0.3),
         make_result("zip", mib, 2, 3, 2, 7, 0.4, 0.9, 0.1, 0.4),
+        make_result(
+            "zip", 2 * mib, 1, 4, 3, 6, 0.4, 0.8, 0.2, 0.3,
+            cache="cold", encrypted=True,
+        ),
         make_result("rar", mib, 9, 10, 9, 10, 9, 10, 9, 9),
         {
             "method": "7z",
@@ -1655,20 +1662,28 @@ def test_write_report_highlights_category_winners_and_ties(tmp_path, monkeypatch
     )
     report = report_path.read_text(encoding="utf-8")
 
-    def row(prefix: str) -> str:
-        return next(line for line in report.splitlines() if line.startswith(prefix))
+    def row(prefix: str, occurrence: int = 0) -> str:
+        return [
+            line for line in report.splitlines() if line.startswith(prefix)
+        ][occurrence]
 
     tar = row("| tar |")
-    assert "| tar | No | hot | 2.0 MiB | **1.00**-5.00 s" in tar
-    assert "4.00-**6.00** s" in tar
-    assert "0.500-**0.800** s" in tar
-    assert "| 10 % / 0.20 GiB | 20 % / **0.30 GiB** |" in tar
+    assert "| tar | No | hot | **2.0** MiB | **1.00**-**5.00** s" in tar
+    assert "**4.00**-**6.00** s" in tar
+    assert "**0.500**-**0.800** s" in tar
+    assert "| 10 % / **0.20 GiB** | 20 % / **0.30 GiB** |" in tar
 
     zip_row = row("| zip |")
     assert "| zip | No | hot | **1.0** MiB | 2.00-**3.00** s" in zip_row
     assert "**2.00**-7.00 s" in zip_row
     assert "**0.400**-0.900 s" in zip_row
     assert "| 10 % / **0.10 GiB** | 20 % / 0.40 GiB |" in zip_row
+
+    zip_cold = row("| zip |", 1)
+    assert "| zip | Yes | cold | 2.0 MiB | **1.00**-4.00 s" in zip_cold
+    assert "3.00-**6.00** s" in zip_cold
+    assert "**0.400**-**0.800** s" in zip_cold
+    assert "| 10 % / 0.20 GiB | 20 % / **0.30 GiB** |" in zip_cold
 
     assert "| rar | No | hot | **1.0** MiB |" in row("| rar |")
     assert "**" not in row("| 7z |")
