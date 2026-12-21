@@ -40,8 +40,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "wasi"))]
-/// Bounds each active TAR file reader to one queued and one in-flight chunk.
+/// Bounds each active file reader to two queued chunks plus its current chunk.
 const EXPORT_READ_CHUNK_SIZE: usize = 256 * 1024;
+#[cfg(not(target_os = "wasi"))]
+const EXPORT_READ_QUEUE_CHUNKS: usize = 2;
+/// Matches the largest 7z solid folder, whose readers are all opened up front.
+#[cfg(not(target_os = "wasi"))]
+const EXPORT_READ_MAX_JOBS: usize = 65_536;
 
 #[cfg(feature = "archive-export")]
 const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
@@ -768,6 +773,10 @@ impl ExportEntry {
         }
         let mut source = File::open(&self.source)?;
         let mut reader = ProgressReader::new(&mut source, progress);
+        self.zip_data_from_reader(&mut reader)
+    }
+
+    fn zip_data_from_reader(&self, reader: &mut impl Read) -> io::Result<Vec<u8>> {
         let mut data = Vec::with_capacity(self.size.min(usize::MAX as u64) as usize);
         reader.read_to_end(&mut data)?;
         Ok(data)
@@ -916,7 +925,7 @@ pub fn create_external_archive_with_progress(
         },
     );
     match format {
-        ExportFormat::Zip => write_zip(
+        ExportFormat::Zip => write_zip_tree(
             &temporary_output,
             &entries,
             options.compression_level,
@@ -924,7 +933,7 @@ pub fn create_external_archive_with_progress(
             options.password,
             progress.0,
         )?,
-        ExportFormat::SevenZip => write_7z(
+        ExportFormat::SevenZip => write_7z_tree(
             &temporary_output,
             &entries,
             options.compression_level,
@@ -941,7 +950,7 @@ pub fn create_external_archive_with_progress(
             options.password,
             progress.0,
         )?,
-        ExportFormat::Tar => write_tar(
+        ExportFormat::Tar => write_tar_tree(
             &temporary_output,
             &entries,
             compression_method,
@@ -1636,6 +1645,82 @@ fn write_zip(
     )
 }
 
+#[cfg(not(target_os = "wasi"))]
+fn write_zip_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workers = export_worker_count(entries);
+    let file_count = entries.iter().filter(|entry| entry.is_file()).count();
+    if workers <= 1 || file_count <= 1 {
+        return write_zip(
+            output,
+            entries,
+            compression_level,
+            method,
+            password,
+            progress,
+        );
+    }
+    if method == ExportCompressionMethod::Deflate64 {
+        return write_zip_deflate64_tree(output, entries, compression_level, progress, workers);
+    }
+    if password.is_none()
+        && method == ExportCompressionMethod::Deflate
+        && entries.iter().all(|entry| {
+            entry.payload.is_none()
+                && matches!(
+                    entry.kind,
+                    ExportEntryKind::File | ExportEntryKind::Directory
+                )
+        })
+    {
+        return write_zip_parallel_tree(
+            output,
+            entries,
+            compression_level,
+            method,
+            password,
+            progress,
+            workers,
+        );
+    }
+    with_export_reader_pool(workers, progress, |readers| {
+        write_zip_sequential_tree(
+            output,
+            entries,
+            compression_level,
+            method,
+            password,
+            progress,
+            readers,
+        )
+    })
+}
+
+#[cfg(target_os = "wasi")]
+fn write_zip_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_zip(
+        output,
+        entries,
+        compression_level,
+        method,
+        password,
+        progress,
+    )
+}
+
 fn zip_file_options(
     compression_level: u8,
     method: ExportCompressionMethod,
@@ -1673,6 +1758,18 @@ fn write_zip_deflate64(
     compression_level: u8,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_zip_deflate64_with_reader(output, entries, compression_level, progress, |entry| {
+        entry.zip_data_with_progress(progress)
+    })
+}
+
+fn write_zip_deflate64_with_reader(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    progress: Option<&dyn Progress>,
+    read_entry: impl Fn(&ExportEntry) -> io::Result<Vec<u8>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut writer = File::create(output)?;
     let mut central_directory = Vec::new();
     for entry in entries {
@@ -1705,7 +1802,7 @@ fn write_zip_deflate64(
             )
             .into());
         }
-        let input = entry.zip_data_with_progress(progress)?;
+        let input = read_entry(entry)?;
         let compressed = omnizip_deflate64::Deflate64Codec
             .compress(
                 &input,
@@ -1831,6 +1928,26 @@ fn central_file_header(
     Ok(bytes)
 }
 
+#[cfg(not(target_os = "wasi"))]
+fn write_zip_deflate64_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    progress: Option<&dyn Progress>,
+    workers: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    with_export_reader_pool(workers, progress, |readers| {
+        write_zip_deflate64_with_reader(output, entries, compression_level, progress, |entry| {
+            if entry.is_file() && entry.payload.is_none() {
+                let mut reader = readers.reader(&entry.source, entry.size)?;
+                entry.zip_data_from_reader(&mut reader)
+            } else {
+                entry.zip_data_with_progress(progress)
+            }
+        })
+    })
+}
+
 fn write_zip_sequential(
     output: &Path,
     entries: &[ExportEntry],
@@ -1864,6 +1981,68 @@ fn write_zip_sequential(
                 let mut source = File::open(&entry.source)?;
                 let mut reader = ProgressReader::new(&mut source, progress);
                 io::copy(&mut reader, &mut writer)?;
+            }
+        }
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn write_zip_sequential_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+    readers: &ExportReaderPool<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut writer = zip::ZipWriter::new(File::create(output)?);
+    for batch in entries.chunks(readers.workers) {
+        let mut pending = Vec::with_capacity(batch.len());
+        for entry in batch {
+            if progress.is_some_and(Progress::is_cancelled) {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into(),
+                );
+            }
+            let reader = if entry.is_file() && entry.payload.is_none() {
+                Some(readers.reader(&entry.source, entry.size)?)
+            } else {
+                None
+            };
+            pending.push(reader);
+        }
+        for (entry, pooled) in batch.iter().zip(pending) {
+            if progress.is_some_and(Progress::is_cancelled) {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into(),
+                );
+            }
+            let options = entry.zip_options(compression_level, method);
+            if matches!(entry.kind, ExportEntryKind::Directory) {
+                writer.add_directory(&entry.archive_path, options)?;
+            } else {
+                let file_options = password.map_or(options, |password| {
+                    options.with_aes_encryption(zip::AesMode::Aes256, password)
+                });
+                writer.start_file(&entry.archive_path, file_options)?;
+                if let ExportEntryKind::Symlink(target) = &entry.kind {
+                    let mut cursor = Cursor::new(target.as_bytes());
+                    let mut reader = ProgressReader::new(&mut cursor, progress);
+                    io::copy(&mut reader, &mut writer)?;
+                } else if let Some(payload) = &entry.payload {
+                    let mut cursor = Cursor::new(payload);
+                    let mut reader = ProgressReader::new(&mut cursor, progress);
+                    io::copy(&mut reader, &mut writer)?;
+                } else if let Some(mut reader) = pooled {
+                    io::copy(&mut reader, &mut writer)?;
+                } else {
+                    let mut source = File::open(&entry.source)?;
+                    let mut reader = ProgressReader::new(&mut source, progress);
+                    io::copy(&mut reader, &mut writer)?;
+                }
             }
         }
     }
@@ -1941,6 +2120,74 @@ fn write_zip_parallel(
 }
 
 #[cfg(not(target_os = "wasi"))]
+fn write_zip_parallel_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+    workers: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    with_export_reader_pool(workers, progress, |readers| {
+        let pool = worker_pool(workers, "zarlib-export-zip", worker_priority())?;
+        let spool_directory = tempfile::Builder::new()
+            .prefix("zar-export-zip-entries-")
+            .tempdir()?;
+        let options = zip_file_options(compression_level, method);
+        let mut writer = zip::ZipWriter::new(File::create(output)?);
+        for (batch_index, batch) in entries.chunks(workers).enumerate() {
+            let first_entry = batch_index * workers;
+            let spools = pool.install(|| {
+                batch
+                    .par_iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        if !entry.is_file() {
+                            return Ok(None);
+                        }
+                        if progress.is_some_and(Progress::is_cancelled) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "operation cancelled",
+                            ));
+                        }
+                        let spool = spool_directory
+                            .path()
+                            .join(format!("{}.zip", first_entry + index));
+                        let reader = readers.reader(&entry.source, entry.size)?;
+                        write_zip_entry_spool_channel(
+                            &spool, entry, options, method, password, reader,
+                        )?;
+                        Ok(Some(spool))
+                    })
+                    .collect::<Result<Vec<_>, io::Error>>()
+            })?;
+            for (entry, spool) in batch.iter().zip(spools) {
+                if progress.is_some_and(Progress::is_cancelled) {
+                    return Err(
+                        io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into(),
+                    );
+                }
+                let options = entry.zip_options(compression_level, method);
+                if matches!(entry.kind, ExportEntryKind::Directory) {
+                    writer.add_directory(&entry.archive_path, options)?;
+                } else {
+                    let spool = spool.ok_or_else(|| io::Error::other("missing ZIP entry spool"))?;
+                    let mut source = zip::ZipArchive::new(File::open(&spool)?)?;
+                    let file = source.by_index(0)?;
+                    writer.raw_copy_file_rename(file, &entry.archive_path)?;
+                    drop(source);
+                    fs::remove_file(spool)?;
+                }
+            }
+        }
+        writer.finish()?;
+        Ok(())
+    })
+}
+
+#[cfg(not(target_os = "wasi"))]
 fn write_zip_entry_spool(
     output: &Path,
     entry: &ExportEntry,
@@ -1966,6 +2213,28 @@ fn write_zip_entry_spool(
         let mut reader = ProgressReader::new(&mut source, progress);
         io::copy(&mut reader, &mut writer)?;
     }
+    writer.finish().map_err(io::Error::other)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn write_zip_entry_spool_channel<R: Read>(
+    output: &Path,
+    entry: &ExportEntry,
+    options: zip::write::SimpleFileOptions,
+    method: ExportCompressionMethod,
+    password: Option<&str>,
+    mut reader: R,
+) -> io::Result<()> {
+    let mut writer = zip::ZipWriter::new(File::create(output)?);
+    let options = entry.zip_options(options.get_compression_level().unwrap_or(0) as u8, method);
+    let options = password.map_or(options, |password| {
+        options.with_aes_encryption(zip::AesMode::Aes256, password)
+    });
+    writer
+        .start_file(&entry.archive_path, options)
+        .map_err(io::Error::other)?;
+    io::copy(&mut reader, &mut writer)?;
     writer.finish().map_err(io::Error::other)?;
     Ok(())
 }
@@ -2111,6 +2380,14 @@ fn write_rar(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct SevenZipWriteOptions<'a> {
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    filter: Option<SevenZipFilter>,
+    password: Option<&'a str>,
+}
+
 fn write_7z(
     output: &Path,
     entries: &[ExportEntry],
@@ -2120,6 +2397,38 @@ fn write_7z(
     password: Option<&str>,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_7z_with_reader(
+        output,
+        entries,
+        SevenZipWriteOptions {
+            compression_level,
+            method,
+            filter,
+            password,
+        },
+        progress,
+        seven_zip_source_reader,
+    )
+}
+
+fn write_7z_with_reader(
+    output: &Path,
+    entries: &[ExportEntry],
+    options: SevenZipWriteOptions<'_>,
+    progress: Option<&dyn Progress>,
+    open_reader: impl for<'a> Fn(
+        &'a ExportEntry,
+        Option<&'a dyn Progress>,
+    ) -> io::Result<
+        sevenz_turbo::SourceReader<ProgressCallbackReader<'a, SevenZipInputReader<'a>>>,
+    > + Sync,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let SevenZipWriteOptions {
+        compression_level,
+        method,
+        filter,
+        password,
+    } = options;
     let writer = ProgressWriter {
         inner: File::create(output)?,
         progress,
@@ -2168,7 +2477,7 @@ fn write_7z(
                 let archive_entries = batch.iter().map(export_7z_entry).collect();
                 let readers = batch
                     .iter()
-                    .map(|entry| seven_zip_source_reader(entry, progress))
+                    .map(|entry| open_reader(entry, progress))
                     .collect::<io::Result<Vec<_>>>()?;
                 let batch_bytes = batch
                     .iter()
@@ -2223,7 +2532,7 @@ fn write_7z(
                 if matches!(entry.kind, ExportEntryKind::Directory) {
                     Ok(None)
                 } else {
-                    Ok(Some(seven_zip_source_reader(entry, progress)?))
+                    Ok(Some(open_reader(entry, progress)?))
                 }
             },
             lzma2_threads,
@@ -2232,6 +2541,66 @@ fn write_7z(
     }
     archive.finish()?;
     Ok(())
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn write_7z_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    filter: Option<SevenZipFilter>,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workers = export_worker_count(entries);
+    let file_count = entries.iter().filter(|entry| entry.is_file()).count();
+    if workers <= 1 || file_count <= 1 {
+        return write_7z(
+            output,
+            entries,
+            compression_level,
+            method,
+            filter,
+            password,
+            progress,
+        );
+    }
+    with_export_reader_pool(workers, progress, |readers| {
+        write_7z_with_reader(
+            output,
+            entries,
+            SevenZipWriteOptions {
+                compression_level,
+                method,
+                filter,
+                password,
+            },
+            progress,
+            |entry, progress| seven_zip_source_reader_pooled(entry, progress, readers),
+        )
+    })
+}
+
+#[cfg(target_os = "wasi")]
+fn write_7z_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    method: ExportCompressionMethod,
+    filter: Option<SevenZipFilter>,
+    password: Option<&str>,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_7z(
+        output,
+        entries,
+        compression_level,
+        method,
+        filter,
+        password,
+        progress,
+    )
 }
 
 #[cfg(feature = "archive-export")]
@@ -2263,11 +2632,30 @@ fn seven_zip_source_reader<'a>(
     }))
 }
 
+#[cfg(not(target_os = "wasi"))]
+fn seven_zip_source_reader_pooled<'a>(
+    entry: &'a ExportEntry,
+    progress: Option<&'a dyn Progress>,
+    readers: &ExportReaderPool<'_>,
+) -> io::Result<sevenz_turbo::SourceReader<ProgressCallbackReader<'a, SevenZipInputReader<'a>>>> {
+    if entry.is_file() && entry.payload.is_none() {
+        let reader = readers.reader(&entry.source, entry.size)?;
+        return Ok(sevenz_turbo::SourceReader::new(ProgressCallbackReader {
+            inner: SevenZipInputReader::Channel(reader),
+            progress: None,
+            cancelled: false,
+        }));
+    }
+    seven_zip_source_reader(entry, progress)
+}
+
 #[cfg(feature = "archive-export")]
 enum SevenZipInputReader<'a> {
     File(File),
     Payload(Cursor<&'a [u8]>),
     Empty(io::Empty),
+    #[cfg(not(target_os = "wasi"))]
+    Channel(ExportChunkReader),
 }
 
 #[cfg(feature = "archive-export")]
@@ -2277,6 +2665,8 @@ impl Read for SevenZipInputReader<'_> {
             Self::File(reader) => reader.read(buffer),
             Self::Payload(reader) => reader.read(buffer),
             Self::Empty(reader) => reader.read(buffer),
+            #[cfg(not(target_os = "wasi"))]
+            Self::Channel(reader) => reader.read(buffer),
         }
     }
 }
@@ -2385,6 +2775,26 @@ fn write_tar_lzma(
     compression_level: u8,
     progress: Option<&dyn Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_tar_lzma_with_append(
+        output,
+        entries,
+        compression_level,
+        progress,
+        append_tar_entries,
+    )
+}
+
+fn write_tar_lzma_with_append(
+    output: &Path,
+    entries: &[ExportEntry],
+    compression_level: u8,
+    progress: Option<&dyn Progress>,
+    append: impl FnOnce(
+        &mut tar::Builder<File>,
+        &[ExportEntry],
+        Option<&dyn Progress>,
+    ) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2394,7 +2804,7 @@ fn write_tar_lzma(
         .tempfile_in(parent)?;
     {
         let mut archive = tar::Builder::new(temporary_tar.reopen()?);
-        append_tar_entries(&mut archive, entries, progress)?;
+        append(&mut archive, entries, progress)?;
         archive.into_inner()?;
     }
     let tar_size = temporary_tar.as_file().metadata()?.len();
@@ -2404,6 +2814,42 @@ fn write_tar_lzma(
     let mut tar_file = temporary_tar.reopen()?;
     io::copy(&mut tar_file, &mut encoder)?;
     encoder.finish()?;
+    Ok(())
+}
+
+fn tar_writer(
+    file: File,
+    method: ExportCompressionMethod,
+    compression_level: u8,
+) -> Result<TarWriter, Box<dyn std::error::Error>> {
+    match method {
+        ExportCompressionMethod::Gzip => Ok(tar_gzip_writer(file, compression_level)?),
+        ExportCompressionMethod::Bzip2 => Ok(TarWriter::Bzip2(bzip2::write::BzEncoder::new(
+            file,
+            bzip2::Compression::new(u32::from(compression_level)),
+        ))),
+        ExportCompressionMethod::Xz => Ok(tar_xz_writer(file, compression_level)?),
+        ExportCompressionMethod::Zstandard => Ok(TarWriter::Zstandard(
+            zstd::stream::write::Encoder::new(file, i32::from(compression_level))?,
+        )),
+        ExportCompressionMethod::Copy => Ok(TarWriter::Copy(file)),
+        _ => Err(format!("{} compression is not supported for TAR", method.label()).into()),
+    }
+}
+
+fn write_tar_with_append(
+    writer: TarWriter,
+    entries: &[ExportEntry],
+    progress: Option<&dyn Progress>,
+    append: impl FnOnce(
+        &mut tar::Builder<TarWriter>,
+        &[ExportEntry],
+        Option<&dyn Progress>,
+    ) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut archive = tar::Builder::new(writer);
+    append(&mut archive, entries, progress)?;
+    archive.into_inner()?.finish()?;
     Ok(())
 }
 
@@ -2419,22 +2865,84 @@ fn write_tar(
         drop(file);
         return write_tar_lzma(output, entries, compression_level, progress);
     }
-    let writer = match method {
-        ExportCompressionMethod::Gzip => tar_gzip_writer(file, compression_level)?,
-        ExportCompressionMethod::Bzip2 => TarWriter::Bzip2(bzip2::write::BzEncoder::new(
-            file,
-            bzip2::Compression::new(u32::from(compression_level)),
-        )),
-        ExportCompressionMethod::Xz => tar_xz_writer(file, compression_level)?,
-        ExportCompressionMethod::Zstandard => TarWriter::Zstandard(
-            zstd::stream::write::Encoder::new(file, i32::from(compression_level))?,
-        ),
-        ExportCompressionMethod::Copy => TarWriter::Copy(file),
-        _ => return Err(format!("{} compression is not supported for TAR", method.label()).into()),
-    };
-    let mut archive = tar::Builder::new(writer);
-    append_tar_entries(&mut archive, entries, progress)?;
-    archive.into_inner()?.finish()?;
+    let writer = tar_writer(file, method, compression_level)?;
+    write_tar_with_append(writer, entries, progress, append_tar_entries)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn write_tar_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    method: ExportCompressionMethod,
+    compression_level: u8,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workers = export_worker_count(entries);
+    let file_count = entries.iter().filter(|entry| entry.is_file()).count();
+    if workers <= 1 || file_count <= 1 {
+        return write_tar(output, entries, method, compression_level, progress);
+    }
+    let file = File::create(output)?;
+    if method == ExportCompressionMethod::Lzma {
+        drop(file);
+        return with_export_reader_pool(workers, progress, |readers| {
+            write_tar_lzma_with_append(
+                output,
+                entries,
+                compression_level,
+                progress,
+                |archive, entries, _| append_tar_entries_from_pool(archive, entries, readers),
+            )
+        });
+    }
+    let writer = tar_writer(file, method, compression_level)?;
+    with_export_reader_pool(workers, progress, |readers| {
+        write_tar_with_append(writer, entries, progress, |archive, entries, _| {
+            append_tar_entries_from_pool(archive, entries, readers)
+        })
+    })
+}
+
+#[cfg(target_os = "wasi")]
+fn write_tar_tree(
+    output: &Path,
+    entries: &[ExportEntry],
+    method: ExportCompressionMethod,
+    compression_level: u8,
+    progress: Option<&dyn Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_tar(output, entries, method, compression_level, progress)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn append_tar_entries_from_pool<W: Write>(
+    archive: &mut tar::Builder<W>,
+    entries: &[ExportEntry],
+    readers: &ExportReaderPool<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for batch in entries.chunks(readers.workers) {
+        let mut pending = Vec::with_capacity(batch.len());
+        for entry in batch {
+            if readers.progress.is_some_and(Progress::is_cancelled) {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into(),
+                );
+            }
+            let reader = if entry.is_file() {
+                Some(readers.reader(&entry.source, entry.size)?)
+            } else {
+                None
+            };
+            pending.push((entry, reader));
+        }
+        for (entry, reader) in pending {
+            if let Some(reader) = reader {
+                append_tar_entry(archive, entry, reader)?;
+            } else {
+                append_tar_entry(archive, entry, io::empty())?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2501,7 +3009,9 @@ fn append_tar_entries_parallel<W: Write + Send>(
                 } else {
                     let (sender, receiver) = mpsc::sync_channel(1);
                     let source = &entry.source;
-                    scope.spawn(move |_| read_export_file_chunks(source, progress, sender));
+                    scope.spawn(move |_| {
+                        read_export_file_chunks(source, entry.size, progress, sender)
+                    });
                     readers.push(Some(receiver));
                 }
             }
@@ -2532,14 +3042,18 @@ fn append_tar_entries_parallel<W: Write + Send>(
 #[cfg(not(target_os = "wasi"))]
 fn read_export_file_chunks(
     path: &Path,
+    size: u64,
     progress: Option<&dyn Progress>,
     sender: SyncSender<io::Result<Vec<u8>>>,
 ) {
     let result = (|| {
         let mut source = File::open(path)?;
         let mut reader = ProgressReader::new(&mut source, progress);
+        let chunk_size = usize::try_from(size).map_or(EXPORT_READ_CHUNK_SIZE, |size| {
+            size.clamp(1, EXPORT_READ_CHUNK_SIZE)
+        });
         loop {
-            let mut chunk = vec![0; EXPORT_READ_CHUNK_SIZE];
+            let mut chunk = vec![0; chunk_size];
             let length = reader.read(&mut chunk)?;
             if length == 0 {
                 break;
@@ -2580,6 +3094,76 @@ impl Read for ExportChunkReader {
             }
         }
     }
+}
+
+#[cfg(not(target_os = "wasi"))]
+struct ExportReadJob<'a> {
+    path: PathBuf,
+    size: u64,
+    progress: Option<&'a dyn Progress>,
+    sender: SyncSender<io::Result<Vec<u8>>>,
+}
+
+#[cfg(not(target_os = "wasi"))]
+struct ExportReaderPool<'a> {
+    jobs: SyncSender<ExportReadJob<'a>>,
+    progress: Option<&'a dyn Progress>,
+    workers: usize,
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl ExportReaderPool<'_> {
+    fn reader(&self, path: &Path, size: u64) -> io::Result<ExportChunkReader> {
+        let (sender, receiver) = mpsc::sync_channel(EXPORT_READ_QUEUE_CHUNKS);
+        self.jobs
+            .send(ExportReadJob {
+                path: path.to_path_buf(),
+                size,
+                progress: self.progress,
+                sender,
+            })
+            .map_err(|_| io::Error::other("file reader pool stopped"))?;
+        Ok(ExportChunkReader {
+            receiver,
+            current: Cursor::new(Vec::new()),
+        })
+    }
+}
+
+/// Runs an export with scoped file readers and bounded job/chunk queues.
+/// Dropping the pool closes job submission; dropping chunk readers releases blocked workers.
+#[cfg(not(target_os = "wasi"))]
+fn with_export_reader_pool<T>(
+    workers: usize,
+    progress: Option<&dyn Progress>,
+    operation: impl FnOnce(&ExportReaderPool<'_>) -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let workers = workers.max(1);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = mpsc::sync_channel::<ExportReadJob<'_>>(EXPORT_READ_MAX_JOBS);
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        for _ in 0..workers {
+            let receiver = std::sync::Arc::clone(&receiver);
+            scope.spawn(move || {
+                loop {
+                    let job = receiver
+                        .lock()
+                        .ok()
+                        .and_then(|receiver| receiver.recv().ok());
+                    let Some(job) = job else {
+                        break;
+                    };
+                    read_export_file_chunks(&job.path, job.size, job.progress, job.sender);
+                }
+            });
+        }
+        let pool = ExportReaderPool {
+            jobs: sender,
+            progress,
+            workers,
+        };
+        operation(&pool)
+    })
 }
 
 fn append_tar_entry<W: Write, R: Read>(
@@ -2822,6 +3406,214 @@ mod tests {
                 "round trip failed for .{extension}"
             );
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn export_reader_pool_preserves_chunk_boundaries_and_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let sizes = [
+            0,
+            1,
+            EXPORT_READ_CHUNK_SIZE - 1,
+            EXPORT_READ_CHUNK_SIZE,
+            EXPORT_READ_CHUNK_SIZE + 1,
+            3 * EXPORT_READ_CHUNK_SIZE + 17,
+        ];
+        let mut expected = Vec::new();
+        for (index, size) in sizes.into_iter().enumerate() {
+            let path = directory.path().join(format!("file-{index}"));
+            let contents = (0..size)
+                .map(|offset| ((offset + index) % 251) as u8)
+                .collect::<Vec<_>>();
+            fs::write(&path, &contents).unwrap();
+            expected.push((path, contents));
+        }
+
+        with_export_reader_pool(3, None, |pool| {
+            let mut readers = expected
+                .iter()
+                .map(|(path, contents)| pool.reader(path, contents.len() as u64))
+                .collect::<io::Result<Vec<_>>>()?;
+            for (reader, (_, contents)) in readers.iter_mut().zip(&expected) {
+                let mut actual = Vec::new();
+                reader.read_to_end(&mut actual)?;
+                assert_eq!(actual.as_slice(), contents.as_slice());
+            }
+
+            let mut missing = pool.reader(&directory.path().join("missing"), 1)?;
+            let error = missing.read_to_end(&mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn direct_tree_pool_preserves_multi_batch_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let sizes = [
+            0,
+            1,
+            17,
+            EXPORT_READ_CHUNK_SIZE - 1,
+            EXPORT_READ_CHUNK_SIZE,
+            EXPORT_READ_CHUNK_SIZE + 1,
+        ];
+        let mut expected = Vec::new();
+        for index in 0..20 {
+            let name = format!("file-{index:02}.bin");
+            let size = sizes[index % sizes.len()];
+            let contents = (0..size)
+                .map(|offset| (index as u8).wrapping_add((offset % 251) as u8))
+                .collect::<Vec<_>>();
+            fs::write(source.join(&name), &contents).unwrap();
+            expected.push((format!("source/{name}"), contents));
+        }
+
+        for extension in ["zip", "tar"] {
+            let output = directory.path().join(format!("pooled.{extension}"));
+            create_external_archive_with_progress(
+                &output,
+                std::slice::from_ref(&source),
+                ExternalCreateOptions::default(),
+                None,
+                &FilterSet::default(),
+            )
+            .unwrap();
+            let mut actual = Vec::new();
+            if extension == "zip" {
+                let mut archive = zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
+                for index in 0..archive.len() {
+                    let mut entry = archive.by_index(index).unwrap();
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let name = entry.name().unwrap().into_owned();
+                    let mut contents = Vec::new();
+                    entry.read_to_end(&mut contents).unwrap();
+                    actual.push((name, contents));
+                }
+            } else {
+                let mut archive = tar::Archive::new(File::open(&output).unwrap());
+                for entry in archive.entries().unwrap() {
+                    let mut entry = entry.unwrap();
+                    if !entry.header().entry_type().is_file() {
+                        continue;
+                    }
+                    let name = entry.path().unwrap().to_string_lossy().into_owned();
+                    let mut contents = Vec::new();
+                    entry.read_to_end(&mut contents).unwrap();
+                    actual.push((name, contents));
+                }
+            }
+            assert_eq!(actual.as_slice(), expected.as_slice(), ".{extension}");
+        }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn direct_tree_pool_supports_zip_codecs_and_passwords() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), b"first direct-tree payload").unwrap();
+        fs::write(source.join("b.txt"), b"second direct-tree payload").unwrap();
+
+        for method in [
+            ExportCompressionMethod::Deflate64,
+            ExportCompressionMethod::Bzip2,
+            ExportCompressionMethod::Zstandard,
+            ExportCompressionMethod::Xz,
+            ExportCompressionMethod::Ppmd,
+        ] {
+            let output = directory
+                .path()
+                .join(format!("direct-{}.zip", method.label()));
+            create_external_archive_with_progress(
+                &output,
+                std::slice::from_ref(&source),
+                ExternalCreateOptions {
+                    compression_method: Some(method),
+                    ..Default::default()
+                },
+                None,
+                &FilterSet::default(),
+            )
+            .unwrap();
+            let imported = directory
+                .path()
+                .join(format!("imported-{}.zar", method.label()));
+            super::super::create::create_archive(
+                imported.to_str().unwrap(),
+                std::slice::from_ref(&output),
+            )
+            .unwrap();
+            let contents = super::super::extract::extract_archive_to_memory(
+                imported.to_str().unwrap(),
+                None,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                contents.get("source/a.txt"),
+                Some(&b"first direct-tree payload".to_vec())
+            );
+            assert_eq!(
+                contents.get("source/b.txt"),
+                Some(&b"second direct-tree payload".to_vec())
+            );
+        }
+
+        let password = "direct-tree-secret";
+        let protected_zip = directory.path().join("protected.zip");
+        create_external_archive_with_progress(
+            &protected_zip,
+            std::slice::from_ref(&source),
+            ExternalCreateOptions {
+                password: Some(password),
+                ..Default::default()
+            },
+            None,
+            &FilterSet::default(),
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&protected_zip).unwrap()).unwrap();
+        let mut entry = zip
+            .by_name_decrypt("source/a.txt", password.as_bytes())
+            .unwrap();
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"first direct-tree payload");
+
+        let protected_7z = directory.path().join("protected.7z");
+        create_external_archive_with_progress(
+            &protected_7z,
+            std::slice::from_ref(&source),
+            ExternalCreateOptions {
+                password: Some(password),
+                ..Default::default()
+            },
+            None,
+            &FilterSet::default(),
+        )
+        .unwrap();
+        let extracted = directory.path().join("protected-7z");
+        sevenz_turbo::decompress_file_with_password(
+            &protected_7z,
+            &extracted,
+            sevenz_turbo::Password::from(password),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(extracted.join("source/b.txt")).unwrap(),
+            b"second direct-tree payload"
+        );
     }
 
     #[cfg(not(target_os = "wasi"))]
