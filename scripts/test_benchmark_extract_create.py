@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
@@ -80,6 +84,118 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             )
         self.assertEqual(samples, [(0.05, 123456)])
 
+    def test_run_returns_cpu_and_io_totals(self) -> None:
+        class FakeMonitor:
+            total_cpu_seconds = 1.25
+            bytes_read = 4096
+            bytes_written = 8192
+
+            def __init__(self) -> None:
+                self.samples = [
+                    benchmark.MonitorSample(0.05, 123456, 75.0, 1000, 2000)
+                ]
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> int:
+                return 123456
+
+        monitor = FakeMonitor()
+        totals = benchmark.ProcessTotals()
+        completed = subprocess.CompletedProcess(["tool"], 0, "")
+        with (
+            patch.object(benchmark, "PeakRSSMonitor", return_value=monitor),
+            patch.object(benchmark.subprocess, "run", return_value=completed),
+        ):
+            self.assertEqual(
+                benchmark.run(["tool"], resource_totals=totals), 123456
+            )
+        self.assertEqual(
+            totals,
+            benchmark.ProcessTotals(
+                total_cpu_seconds=1.25, bytes_read=4096, bytes_written=8192
+            ),
+        )
+
+        result = benchmark.Result("create", "zip", "zip", seconds=[2.0])
+        benchmark._record_memory(result, 0, 123456, monitor.samples, totals)
+        self.assertEqual(result.total_cpu_seconds, 1.25)
+        self.assertEqual(result.average_cpu_percent, 62.5)
+        self.assertEqual(result.bytes_read, 4096)
+        self.assertEqual(result.bytes_written, 8192)
+        self.assertEqual(
+            result.memory_samples,
+            [benchmark.MemorySample(0, 0.05, 123456, 75.0, 1000, 2000)],
+        )
+
+    def test_monitor_accumulates_cpu_and_io_deltas(self) -> None:
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.rss_values = iter((1000, 1500))
+                self.cpu_values = iter((1.0, 2.5))
+                self.io_values = iter(((100, 200), (350, 500)))
+
+            def children(self, recursive: bool = True) -> list[object]:
+                return []
+
+            def memory_info(self) -> SimpleNamespace:
+                return SimpleNamespace(rss=next(self.rss_values))
+
+            def cpu_times(self) -> SimpleNamespace:
+                value = next(self.cpu_values)
+                return SimpleNamespace(user=value * 0.75, system=value * 0.25)
+
+            def io_counters(self) -> SimpleNamespace:
+                read, written = next(self.io_values)
+                return SimpleNamespace(read_bytes=read, write_bytes=written)
+
+        process = FakeProcess()
+        monitor = benchmark.PeakRSSMonitor()
+        monitor._parent = SimpleNamespace(children=lambda: [process])
+        monitor._start_time = 0.0
+        monitor._last_sample_time = 0.0
+        with patch.object(benchmark.time, "monotonic", side_effect=(1.0, 2.0)):
+            monitor._sample()
+            monitor._sample()
+
+        self.assertEqual(monitor.total_cpu_seconds, 2.5)
+        self.assertEqual(monitor.bytes_read, 350)
+        self.assertEqual(monitor.bytes_written, 500)
+        self.assertEqual(monitor._peak_rss_bytes, 1500)
+        self.assertEqual(len(monitor.samples), 2)
+        first, second = monitor.samples
+        self.assertEqual(first, benchmark.MonitorSample(1.0, 1000, 100.0, 100, 200))
+        self.assertEqual(second, benchmark.MonitorSample(2.0, 1500, 150.0, 350, 500))
+
+    def test_monitor_leaves_unsupported_counters_unknown(self) -> None:
+        class UnsupportedProcess:
+            def children(self, recursive: bool = True) -> list[object]:
+                return []
+
+            def memory_info(self) -> SimpleNamespace:
+                return SimpleNamespace(rss=4096)
+
+            def cpu_times(self) -> SimpleNamespace:
+                raise AttributeError("unsupported")
+
+            def io_counters(self) -> SimpleNamespace:
+                raise AttributeError("unsupported")
+
+        process = UnsupportedProcess()
+        monitor = benchmark.PeakRSSMonitor()
+        monitor._parent = SimpleNamespace(children=lambda: [process])
+        monitor._start_time = 0.0
+        monitor._last_sample_time = 0.0
+        with patch.object(benchmark.time, "monotonic", return_value=1.0):
+            monitor._sample()
+        self.assertIsNone(monitor.total_cpu_seconds)
+        self.assertIsNone(monitor.bytes_read)
+        self.assertIsNone(monitor.bytes_written)
+        self.assertEqual(
+            monitor.samples, [benchmark.MonitorSample(1.0, 4096, None, None, None)]
+        )
+
     def test_manifest_and_single_archive_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -128,9 +244,12 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 detail="cached detail",
                 peak_rss_bytes=6789,
                 memory_samples=[
-                    benchmark.MemorySample(0, 0.1, 1000),
+                    benchmark.MemorySample(0, 0.1, 1000, 25.0, 100, 200),
                     benchmark.MemorySample(1, 0.2, 2000),
                 ],
+                total_cpu_seconds=3.5,
+                bytes_read=1000,
+                bytes_written=2000,
             )
             cache.store(result)
             path = cache.path(result)
@@ -146,6 +265,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(loaded.detail, result.detail)
             self.assertEqual(loaded.peak_rss_bytes, result.peak_rss_bytes)
             self.assertEqual(loaded.memory_samples, result.memory_samples)
+            self.assertEqual(loaded.total_cpu_seconds, result.total_cpu_seconds)
+            self.assertEqual(loaded.bytes_read, result.bytes_read)
+            self.assertEqual(loaded.bytes_written, result.bytes_written)
+            self.assertAlmostEqual(loaded.average_cpu_percent, 3.5 / 3.75 * 100)
             self.assertIsNone(
                 cache.load(benchmark.Result("extract", "zip", "native: zip"))
             )
@@ -734,6 +857,45 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertAlmostEqual(series[2][0], 1.1)
         self.assertAlmostEqual(series[2][1], 5.0)
 
+    def test_cpu_and_io_speed_series_use_counter_deltas_per_run(self) -> None:
+        result = benchmark.Result(
+            "create",
+            "zip",
+            "zip",
+            memory_samples=[
+                benchmark.MemorySample(
+                    0, 0.1, 1024**3, 50.0, 10 * benchmark.MIB, 20 * benchmark.MIB
+                ),
+                benchmark.MemorySample(
+                    0, 0.2, 2 * 1024**3, 150.0, 30 * benchmark.MIB, 50 * benchmark.MIB
+                ),
+                benchmark.MemorySample(
+                    1, 0.1, 3 * 1024**3, 100.0, 20 * benchmark.MIB, 10 * benchmark.MIB
+                ),
+                benchmark.MemorySample(
+                    1, 0.2, 4 * 1024**3, None, 50 * benchmark.MIB, 20 * benchmark.MIB
+                ),
+            ],
+        )
+        expected = {
+            "cpu": [(0.1, 75.0), (0.2, 150.0)],
+            "read": [(0.1, 150.0), (0.2, 250.0)],
+            "write": [(0.1, 150.0), (0.2, 200.0)],
+        }
+        for metric, points in expected.items():
+            with self.subTest(metric=metric):
+                actual = benchmark._resource_series(result, metric)
+                self.assertEqual(len(actual), len(points))
+                for (actual_time, actual_value), (expected_time, expected_value) in zip(
+                    actual, points, strict=True
+                ):
+                    self.assertAlmostEqual(actual_time, expected_time)
+                    self.assertAlmostEqual(actual_value, expected_value)
+        with self.assertRaises(ValueError):
+            benchmark._io_speed_series(result, "invalid")
+        with self.assertRaises(ValueError):
+            benchmark._resource_series(result, "invalid")
+
     def test_svg_chart_has_size_creation_and_extraction_panels(self) -> None:
         created = benchmark.Result(
             "create",
@@ -885,6 +1047,148 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             for area in hit_areas
         )
         self.assertGreaterEqual(heading_top - legend_bottom, 8)
+
+    def test_interactive_web_report_has_controls_data_and_safe_json(self) -> None:
+        tool = "native </script><script>alert(1)</script>"
+        created = benchmark.Result(
+            "create",
+            "zip",
+            tool,
+            status="ok",
+            seconds=[2.0],
+            archive_bytes=2 * benchmark.MIB,
+            peak_rss_bytes=100 * benchmark.MIB,
+            total_cpu_seconds=1.5,
+            bytes_read=10 * benchmark.MIB,
+            bytes_written=4 * benchmark.MIB,
+            memory_samples=[
+                benchmark.MemorySample(
+                    0, 0.1, 100 * benchmark.MIB, 50.0, 10 * benchmark.MIB, 4 * benchmark.MIB
+                )
+            ],
+        )
+        extracted = benchmark.Result(
+            "extract", "tar", "native: tar", status="ok", seconds=[0.5]
+        )
+        page = benchmark.interactive_web_report(
+            [created], [extracted], 4 * benchmark.MIB
+        )
+
+        class Parser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ids: set[str] = set()
+                self.external: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attributes = dict(attrs)
+                if attributes.get("id"):
+                    self.ids.add(attributes["id"])
+                for name in ("src", "href"):
+                    value = attributes.get(name) or ""
+                    if value.startswith(("https://", "http://")):
+                        self.external.append(value)
+
+        parser = Parser()
+        parser.feed(page)
+        self.assertTrue(
+            {
+                "archive-format",
+                "size-chart",
+                "create-chart",
+                "extract-chart",
+                "cpu-chart",
+                "ram-chart",
+                "read-chart",
+                "write-chart",
+                "cpu-legend",
+                "ram-legend",
+                "read-legend",
+                "write-legend",
+                "totals-body",
+            }.issubset(parser.ids)
+        )
+        self.assertEqual(parser.external, [])
+        match = re.search(
+            r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+            page,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        assert match is not None
+        raw_json = match.group(1)
+        self.assertNotIn("</script>", raw_json)
+        payload = json.loads(raw_json)
+        self.assertEqual(payload["formats"], ["zip", "tar"])
+        zip_result = payload["results"][0]
+        self.assertEqual(zip_result["tool"], tool)
+        self.assertEqual(zip_result["totalCpuSeconds"], 1.5)
+        self.assertEqual(zip_result["averageCpuPercent"], 75.0)
+        self.assertEqual(zip_result["bytesRead"], 10 * benchmark.MIB)
+        self.assertEqual(zip_result["bytesWritten"], 4 * benchmark.MIB)
+        self.assertEqual(zip_result["series"]["cpu"], [[0.1, 50.0]])
+        self.assertNotEqual(zip_result["color"], payload["results"][1]["color"])
+        for text in (
+            "select.addEventListener('change'",
+            "button.setAttribute('aria-pressed'",
+            "new URLSearchParams(window.location.search)",
+            "@media (prefers-color-scheme: dark)",
+            "renderBarChart('size-chart'",
+            "Object.keys(metricNames).forEach",
+        ):
+            self.assertIn(text, page)
+        self.assertNotIn("__WEB_", page)
+
+    def test_write_benchmark_reports_creates_markdown_svg_and_html(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "input.zar"
+            archive.write_bytes(b"archive")
+            source = root / "source"
+            source.mkdir()
+            (source / "file").write_bytes(b"data")
+            result = benchmark.Result(
+                "create",
+                "zip",
+                "zip",
+                status="ok",
+                seconds=[2.0],
+                archive_bytes=1024,
+                peak_rss_bytes=1024,
+                total_cpu_seconds=1.0,
+                bytes_read=2048,
+                bytes_written=4096,
+            )
+            report = root / "reports" / "benchmark.md"
+            chart, web = benchmark.write_benchmark_reports(
+                report,
+                archive,
+                source,
+                benchmark.manifest(source),
+                [result],
+                [],
+                {},
+                1,
+            )
+            self.assertEqual(chart, report.with_suffix(".svg"))
+            self.assertEqual(web, report.with_suffix(".html"))
+            self.assertTrue(report.is_file())
+            self.assertTrue(chart.is_file())
+            self.assertTrue(web.is_file())
+            markdown = report.read_text(encoding="utf-8")
+            self.assertIn("## Resource totals", markdown)
+            self.assertIn(
+                "| create | zip | zip | 1.000 | 50.0% | 2.0 KiB | 4.0 KiB | 1.0 KiB |",
+                markdown,
+            )
+            self.assertIn(
+                "[Open the interactive web report](./benchmark.html)", markdown
+            )
+            page = web.read_text(encoding="utf-8")
+            self.assertIn('id="archive-format"', page)
+            self.assertIn('id="cpu-chart"', page)
+            self.assertIn('id="read-chart"', page)
+            self.assertIn('id="write-chart"', page)
 
     def test_markdown_reports_measurements_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

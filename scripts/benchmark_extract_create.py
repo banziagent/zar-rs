@@ -8,8 +8,11 @@ extraction and zarc's import/extraction path. TGZ and TXZ aliases are not benchm
 separately. An additional RAR archive is prepared outside the timed creation
 suite for extractor comparison. Extraction is checked against the source
 tree's regular-file paths and sizes after each timed run. Timings are wall-clock
-measurements; cache state is not forcibly changed. Use `--format` or `--formats`
-with repeated or comma-separated names to benchmark only selected archive formats.
+measurements; cache state is not forcibly changed. Process-tree RSS, CPU time,
+and device I/O counters are sampled where supported. In addition to Markdown and
+SVG reports, the script writes a standalone interactive HTML report with archive
+filtering and resource timelines. Use `--format` or `--formats` with repeated or
+comma-separated names to benchmark only selected archive formats.
 """
 
 from __future__ import annotations
@@ -49,6 +52,15 @@ MIB = 1024 * 1024
 SUPPORTED_FORMATS = ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz")
 BENCHMARK_FORMATS = (*SUPPORTED_FORMATS, "zar")
 ZARC_EXPORT_FORMATS = SUPPORTED_FORMATS
+FORMAT_COLORS = {
+    "zar": "#2563eb",
+    "zip": "#16a34a",
+    "7z": "#9333ea",
+    "tar": "#0891b2",
+    "tar.gz": "#ea580c",
+    "tar.xz": "#4f46e5",
+    "rar": "#0f766e",
+}
 # Match native benchmark settings: zip -6, 7z -mx=5, rar -m3, and gzip/xz preset 6.
 # ZAR's shared 0-9 level 6 maps to native RAR level 3. Uncompressed TAR has no level.
 ZARC_COMPRESSION_LEVELS = {
@@ -62,7 +74,7 @@ HEARTBEAT_INTERVAL_SECONDS = 15
 MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
 DEFAULT_TIMEOUT_SECONDS = 7200.0
 DISK_SPACE_MARGIN_BYTES = 64 * MIB
-RESULT_CACHE_SCHEMA = 1
+RESULT_CACHE_SCHEMA = 2
 RESULT_CACHE_DIRECTORY = ".benchmark_extract_create"
 
 
@@ -91,11 +103,34 @@ def normalize_formats(formats: Collection[str] | None) -> tuple[str, ...]:
     return tuple(fmt for fmt in BENCHMARK_FORMATS if fmt in selected)
 
 
+@dataclass(frozen=True)
+class MonitorSample:
+    """One process-tree resource sample; byte counters are cumulative."""
+
+    elapsed: float
+    rss_bytes: int
+    cpu_percent: float | None = None
+    bytes_read: int | None = None
+    bytes_written: int | None = None
+
+
 @dataclass
 class MemorySample:
     run: int
     elapsed: float
     rss_bytes: int
+    cpu_percent: float | None = None
+    bytes_read: int | None = None
+    bytes_written: int | None = None
+
+
+@dataclass
+class ProcessTotals:
+    """Resource totals for one executed command."""
+
+    total_cpu_seconds: float | None = None
+    bytes_read: int | None = None
+    bytes_written: int | None = None
 
 
 @dataclass
@@ -109,10 +144,26 @@ class Result:
     detail: str = ""
     peak_rss_bytes: int | None = None
     memory_samples: list[MemorySample] = field(default_factory=list)
+    total_cpu_seconds: float | None = None
+    bytes_read: int | None = None
+    bytes_written: int | None = None
 
     @property
     def median(self) -> float | None:
         return statistics.median(self.seconds) if self.seconds else None
+
+    @property
+    def average_cpu_percent(self) -> float | None:
+        """Return CPU seconds per wall-clock second, multiplied by 100."""
+        wall_seconds = sum(self.seconds)
+        if self.total_cpu_seconds is None or wall_seconds <= 0:
+            return None
+        return self.total_cpu_seconds / wall_seconds * 100.0
+
+    @property
+    def format_id(self) -> str:
+        """Return the base archive type without its producer annotation."""
+        return self.archive_format.split(" ", 1)[0]
 
     @property
     def tool_id(self) -> str:
@@ -133,12 +184,34 @@ def _record_memory(
     result: Result,
     run_index: int,
     peak_rss_bytes: int | None,
-    samples: list[tuple[float, int]],
+    samples: Sequence[MonitorSample | tuple[float, int]],
+    totals: ProcessTotals | None = None,
 ) -> None:
     _record_peak(result, peak_rss_bytes)
-    result.memory_samples.extend(
-        MemorySample(run_index, elapsed, rss_bytes) for elapsed, rss_bytes in samples
-    )
+    for sample in samples:
+        if isinstance(sample, MonitorSample):
+            result.memory_samples.append(
+                MemorySample(
+                    run_index,
+                    sample.elapsed,
+                    sample.rss_bytes,
+                    sample.cpu_percent,
+                    sample.bytes_read,
+                    sample.bytes_written,
+                )
+            )
+        else:
+            elapsed, rss_bytes = sample
+            result.memory_samples.append(MemorySample(run_index, elapsed, rss_bytes))
+    if totals is not None:
+        if totals.total_cpu_seconds is not None:
+            result.total_cpu_seconds = (
+                (result.total_cpu_seconds or 0.0) + totals.total_cpu_seconds
+            )
+        if totals.bytes_read is not None:
+            result.bytes_read = (result.bytes_read or 0) + totals.bytes_read
+        if totals.bytes_written is not None:
+            result.bytes_written = (result.bytes_written or 0) + totals.bytes_written
 
 
 def report_progress(phase: str, current: int, total: int, message: str) -> None:
@@ -177,7 +250,7 @@ def _stop_heartbeat(heartbeat: tuple[threading.Event, threading.Thread | None]) 
 
 
 class PeakRSSMonitor:
-    """Sample the RSS of new child process trees and retain the peak byte count."""
+    """Sample RSS, CPU time, and device I/O for new child process trees."""
 
     def __init__(self) -> None:
         self._parent = psutil.Process()
@@ -185,9 +258,20 @@ class PeakRSSMonitor:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._peak_rss_bytes = 0
-        self._samples: list[tuple[float, int]] = []
+        self._samples: list[MonitorSample] = []
         self._start_time = 0.0
+        self._last_sample_time = 0.0
         self._error: Exception | None = None
+        self._cpu_times: dict[psutil.Process, float] = {}
+        self._io_counters: dict[
+            psutil.Process, tuple[int | None, int | None]
+        ] = {}
+        self._total_cpu_seconds = 0.0
+        self._total_bytes_read = 0
+        self._total_bytes_written = 0
+        self._cpu_sampled = False
+        self._read_sampled = False
+        self._write_sampled = False
 
     def start(self) -> None:
         self._existing_children = set(self._parent.children())
@@ -195,7 +279,16 @@ class PeakRSSMonitor:
         self._error = None
         self._peak_rss_bytes = 0
         self._samples.clear()
+        self._cpu_times.clear()
+        self._io_counters.clear()
+        self._total_cpu_seconds = 0.0
+        self._total_bytes_read = 0
+        self._total_bytes_written = 0
+        self._cpu_sampled = False
+        self._read_sampled = False
+        self._write_sampled = False
         self._start_time = time.monotonic()
+        self._last_sample_time = self._start_time
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -210,8 +303,20 @@ class PeakRSSMonitor:
         return self._peak_rss_bytes or None
 
     @property
-    def samples(self) -> list[tuple[float, int]]:
+    def samples(self) -> list[MonitorSample]:
         return list(self._samples)
+
+    @property
+    def total_cpu_seconds(self) -> float | None:
+        return self._total_cpu_seconds if self._cpu_sampled else None
+
+    @property
+    def bytes_read(self) -> int | None:
+        return self._total_bytes_read if self._read_sampled else None
+
+    @property
+    def bytes_written(self) -> int | None:
+        return self._total_bytes_written if self._write_sampled else None
 
     def _run(self) -> None:
         try:
@@ -222,24 +327,88 @@ class PeakRSSMonitor:
 
     def _sample(self) -> None:
         try:
+            now = time.monotonic()
+            elapsed = now - self._start_time
+            interval = now - self._last_sample_time
             rss = 0
             sampled = False
+            cpu_sampled = False
+            interval_cpu_seconds = 0.0
             for child in self._parent.children():
                 if child in self._existing_children:
                     continue
                 try:
                     processes = [child, *child.children(recursive=True)]
-                except psutil.NoSuchProcess:
+                except psutil.Error:
                     continue
                 for process in processes:
                     try:
                         rss += process.memory_info().rss
                         sampled = True
-                    except psutil.NoSuchProcess:
-                        continue
+                    except (psutil.Error, AttributeError, NotImplementedError):
+                        pass
+                    try:
+                        times = process.cpu_times()
+                        current = times.user + times.system
+                        previous = self._cpu_times.get(process)
+                        delta = (
+                            current
+                            if previous is None
+                            else max(0.0, current - previous)
+                        )
+                        self._cpu_times[process] = current
+                        self._total_cpu_seconds += delta
+                        interval_cpu_seconds += delta
+                        self._cpu_sampled = True
+                        cpu_sampled = True
+                        sampled = True
+                    except (psutil.Error, AttributeError, NotImplementedError):
+                        pass
+                    try:
+                        counters = process.io_counters()
+                        current_read = getattr(counters, "read_bytes", None)
+                        current_written = getattr(counters, "write_bytes", None)
+                        previous_read, previous_written = self._io_counters.get(
+                            process, (None, None)
+                        )
+                        if current_read is not None:
+                            delta = (
+                                current_read
+                                if previous_read is None
+                                else max(0, current_read - previous_read)
+                            )
+                            self._total_bytes_read += delta
+                            self._read_sampled = True
+                            sampled = True
+                        if current_written is not None:
+                            delta = (
+                                current_written
+                                if previous_written is None
+                                else max(0, current_written - previous_written)
+                            )
+                            self._total_bytes_written += delta
+                            self._write_sampled = True
+                            sampled = True
+                        self._io_counters[process] = (current_read, current_written)
+                    except (psutil.Error, AttributeError, NotImplementedError):
+                        pass
             if sampled:
-                self._samples.append((time.monotonic() - self._start_time, rss))
+                cpu_percent = (
+                    interval_cpu_seconds / interval * 100.0
+                    if cpu_sampled and interval > 0
+                    else None
+                )
+                self._samples.append(
+                    MonitorSample(
+                        elapsed,
+                        rss,
+                        cpu_percent,
+                        self.bytes_read,
+                        self.bytes_written,
+                    )
+                )
                 self._peak_rss_bytes = max(self._peak_rss_bytes, rss)
+                self._last_sample_time = now
         except Exception as error:
             self._error = error
 
@@ -250,7 +419,12 @@ def _execute(
     cwd: Path | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     task: str | None = None,
-) -> tuple[subprocess.CompletedProcess[str], int | None, list[tuple[float, int]]]:
+) -> tuple[
+    subprocess.CompletedProcess[str],
+    int | None,
+    list[MonitorSample],
+    ProcessTotals,
+]:
     monitor = PeakRSSMonitor()
     monitor.start()
     heartbeat = _start_heartbeat(task)
@@ -269,7 +443,12 @@ def _execute(
     finally:
         _stop_heartbeat(heartbeat)
         peak_rss_bytes = monitor.stop()
-    return completed, peak_rss_bytes, monitor.samples
+    totals = ProcessTotals(
+        total_cpu_seconds=getattr(monitor, "total_cpu_seconds", None),
+        bytes_read=getattr(monitor, "bytes_read", None),
+        bytes_written=getattr(monitor, "bytes_written", None),
+    )
+    return completed, peak_rss_bytes, monitor.samples, totals
 
 
 def run(
@@ -278,13 +457,18 @@ def run(
     cwd: Path | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     task: str | None = None,
-    memory_samples: list[tuple[float, int]] | None = None,
+    memory_samples: list[MonitorSample | tuple[float, int]] | None = None,
+    resource_totals: ProcessTotals | None = None,
 ) -> int | None:
-    completed, peak_rss_bytes, samples = _execute(
+    completed, peak_rss_bytes, samples, totals = _execute(
         command, cwd=cwd, timeout=timeout, task=task
     )
     if memory_samples is not None:
         memory_samples.extend(samples)
+    if resource_totals is not None:
+        resource_totals.total_cpu_seconds = totals.total_cpu_seconds
+        resource_totals.bytes_read = totals.bytes_read
+        resource_totals.bytes_written = totals.bytes_written
     if completed.returncode:
         output = completed.stdout[-4000:]
         raise RuntimeError(
@@ -427,9 +611,32 @@ class ResultCache:
                     int(peak_rss_bytes) if peak_rss_bytes is not None else None
                 ),
                 memory_samples=[
-                    MemorySample(int(run), float(elapsed), int(rss_bytes))
-                    for run, elapsed, rss_bytes in data["memory_samples"]
+                    MemorySample(
+                        int(run),
+                        float(elapsed),
+                        int(rss_bytes),
+                        float(cpu_percent) if cpu_percent is not None else None,
+                        int(bytes_read) if bytes_read is not None else None,
+                        int(bytes_written) if bytes_written is not None else None,
+                    )
+                    for run, elapsed, rss_bytes, cpu_percent, bytes_read, bytes_written
+                    in data["memory_samples"]
                 ],
+                total_cpu_seconds=(
+                    float(data["total_cpu_seconds"])
+                    if data.get("total_cpu_seconds") is not None
+                    else None
+                ),
+                bytes_read=(
+                    int(data["bytes_read"])
+                    if data.get("bytes_read") is not None
+                    else None
+                ),
+                bytes_written=(
+                    int(data["bytes_written"])
+                    if data.get("bytes_written") is not None
+                    else None
+                ),
             )
             if self.identity(cached) != identity:
                 return None
@@ -456,8 +663,19 @@ class ResultCache:
                 "archive_bytes": result.archive_bytes,
                 "detail": result.detail,
                 "peak_rss_bytes": result.peak_rss_bytes,
+                "total_cpu_seconds": result.total_cpu_seconds,
+                "average_cpu_percent": result.average_cpu_percent,
+                "bytes_read": result.bytes_read,
+                "bytes_written": result.bytes_written,
                 "memory_samples": [
-                    [sample.run, sample.elapsed, sample.rss_bytes]
+                    [
+                        sample.run,
+                        sample.elapsed,
+                        sample.rss_bytes,
+                        sample.cpu_percent,
+                        sample.bytes_read,
+                        sample.bytes_written,
+                    ]
                     for sample in result.memory_samples
                 ],
             },
@@ -731,13 +949,18 @@ def run_7z_extract(
     expected_link_warnings: int,
     task: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
-    memory_samples: list[tuple[float, int]] | None = None,
+    memory_samples: list[MonitorSample | tuple[float, int]] | None = None,
+    resource_totals: ProcessTotals | None = None,
 ) -> int | None:
-    completed, peak_rss_bytes, samples = _execute(
+    completed, peak_rss_bytes, samples, totals = _execute(
         command, timeout=timeout, task=task
     )
     if memory_samples is not None:
         memory_samples.extend(samples)
+    if resource_totals is not None:
+        resource_totals.total_cpu_seconds = totals.total_cpu_seconds
+        resource_totals.bytes_read = totals.bytes_read
+        resource_totals.bytes_written = totals.bytes_written
     if completed.returncode == 0:
         return peak_rss_bytes
     warnings = [
@@ -837,19 +1060,70 @@ def create_rar_fixture(
     )
 
 
-def _memory_series(result: Result) -> list[tuple[float, float]]:
-    """Average RSS samples into 100 ms buckets and return GiB values."""
-    buckets: dict[int, list[int]] = {}
-    for sample in result.memory_samples:
-        bucket = round(sample.elapsed / MEMORY_SAMPLE_INTERVAL_SECONDS)
-        buckets.setdefault(bucket, []).append(sample.rss_bytes)
+def _average_series(
+    samples: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Average elapsed/value pairs into 100 ms buckets across repetitions."""
+    buckets: dict[int, list[float]] = {}
+    for elapsed, value in samples:
+        bucket = round(elapsed / MEMORY_SAMPLE_INTERVAL_SECONDS)
+        buckets.setdefault(bucket, []).append(value)
     return [
-        (
-            bucket * MEMORY_SAMPLE_INTERVAL_SECONDS,
-            sum(values) / len(values) / (1024**3),
-        )
+        (bucket * MEMORY_SAMPLE_INTERVAL_SECONDS, sum(values) / len(values))
         for bucket, values in sorted(buckets.items())
     ]
+
+
+def _memory_series(result: Result) -> list[tuple[float, float]]:
+    """Average RSS samples into 100 ms buckets and return GiB values."""
+    return _average_series([
+        (sample.elapsed, sample.rss_bytes / (1024**3))
+        for sample in result.memory_samples
+    ])
+
+
+def _cpu_series(result: Result) -> list[tuple[float, float]]:
+    """Return interval process-tree CPU percentages in 100 ms buckets."""
+    return _average_series([
+        (sample.elapsed, sample.cpu_percent)
+        for sample in result.memory_samples
+        if sample.cpu_percent is not None
+    ])
+
+
+def _io_speed_series(result: Result, counter: str) -> list[tuple[float, float]]:
+    """Derive MiB/s from cumulative I/O counters independently for each run."""
+    if counter not in ("bytes_read", "bytes_written"):
+        raise ValueError(f"unsupported I/O counter: {counter}")
+    runs: dict[int, list[tuple[float, int]]] = {}
+    for sample in result.memory_samples:
+        value = getattr(sample, counter)
+        if value is not None:
+            runs.setdefault(sample.run, []).append((sample.elapsed, value))
+    speeds: list[tuple[float, float]] = []
+    for samples in runs.values():
+        previous_elapsed = 0.0
+        previous_bytes = 0
+        for elapsed, current_bytes in sorted(samples):
+            interval = elapsed - previous_elapsed
+            delta = current_bytes - previous_bytes
+            if interval > 0 and delta >= 0:
+                speeds.append((elapsed, delta / interval / MIB))
+            previous_elapsed = elapsed
+            previous_bytes = current_bytes
+    return _average_series(speeds)
+
+
+def _resource_series(result: Result, metric: str) -> list[tuple[float, float]]:
+    if metric == "ram":
+        return _memory_series(result)
+    if metric == "cpu":
+        return _cpu_series(result)
+    if metric == "read":
+        return _io_speed_series(result, "bytes_read")
+    if metric == "write":
+        return _io_speed_series(result, "bytes_written")
+    raise ValueError(f"unsupported resource metric: {metric}")
 
 
 def svg_chart(
@@ -863,15 +1137,7 @@ def svg_chart(
     plot_width = 700
     row_height = 30
     top = 120
-    colors = {
-        "zar": "#2563eb",
-        "zip": "#16a34a",
-        "7z": "#9333ea",
-        "tar": "#0891b2",
-        "tar.gz": "#ea580c",
-        "tar.xz": "#4f46e5",
-        "rar": "#0f766e",
-    }
+    colors = FORMAT_COLORS
 
     def bounds(item: Result, kind: str) -> tuple[float, float] | None:
         if item.status != "ok":
@@ -1179,6 +1445,401 @@ def svg_chart(
     )
 
 
+def _web_result_data(result: Result) -> dict[str, object]:
+    """Convert one result to the standalone web report's JSON representation."""
+    return {
+        "operation": result.operation,
+        "format": result.format_id,
+        "label": result.archive_format,
+        "tool": result.tool,
+        "toolId": result.tool_id,
+        "status": result.status,
+        "seconds": result.seconds,
+        "minimum": min(result.seconds) if result.seconds else None,
+        "median": result.median,
+        "maximum": max(result.seconds) if result.seconds else None,
+        "archiveBytes": result.archive_bytes,
+        "peakRssBytes": result.peak_rss_bytes,
+        "totalCpuSeconds": result.total_cpu_seconds,
+        "averageCpuPercent": result.average_cpu_percent,
+        "bytesRead": result.bytes_read,
+        "bytesWritten": result.bytes_written,
+        "series": {
+            metric: _resource_series(result, metric)
+            for metric in ("cpu", "ram", "read", "write")
+        },
+    }
+
+
+def interactive_web_report(
+    create_results: list[Result],
+    extract_results: list[Result],
+    source_bytes: int,
+) -> str:
+    """Return a responsive, offline interactive HTML benchmark report."""
+    results = [_web_result_data(result) for result in create_results + extract_results]
+    palette = (
+        "#2563eb",
+        "#16a34a",
+        "#9333ea",
+        "#ea580c",
+        "#0891b2",
+        "#4f46e5",
+        "#0f766e",
+        "#dc2626",
+        "#db2777",
+        "#65a30d",
+    )
+    for index, result in enumerate(results):
+        result["color"] = palette[index % len(palette)]
+    present = {result.format_id for result in create_results + extract_results}
+    payload = {
+        "sourceBytes": source_bytes,
+        "platform": platform.platform(),
+        "formats": [fmt for fmt in BENCHMARK_FORMATS if fmt in present],
+        "results": results,
+    }
+    encoded = (
+        json.dumps(payload, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    template = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archive creation and extraction benchmark</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --window: #efefef; --panel: #f8f8f8; --input: #ffffff; --text: #172033;
+  --muted: #475569; --border: #c8c8c8; --track: #dbe3ee; --grid: #dbe3ee;
+  --accent: #2563eb; --error: #b42318;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--window); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+main { max-width: 1500px; margin: 0 auto; padding: 16px; }
+h1 { margin: 0 0 4px; font-size: 24px; } h2 { margin: 20px 0 8px; font-size: 19px; }
+h3 { margin: 0 0 4px; font-size: 16px; } p { margin: 4px 0 10px; }
+.subtitle, .unit, .footnote { color: var(--muted); font-size: 12px; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 0; }
+.controls label { font-weight: 650; }
+select, .legend-button { border: 1px solid var(--border); border-radius: 2px; background: var(--input); color: var(--text); font: inherit; }
+select { min-width: 10rem; padding: 6px 8px; }
+#selection-summary { color: var(--muted); }
+.bar-grid, .timeline-grid { display: grid; gap: 12px; }
+.bar-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); }
+.timeline-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 36rem), 1fr)); }
+.panel { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 3px; background: var(--panel); }
+.bar-row { display: grid; grid-template-columns: minmax(9rem, 1.4fr) minmax(7rem, 2fr) auto; align-items: center; gap: 8px; padding: 5px 2px; border-radius: 2px; }
+.bar-label { overflow-wrap: anywhere; font-size: 12px; }
+.bar-track { height: 14px; overflow: hidden; border-radius: 2px; background: var(--track); }
+.bar-fill { height: 100%; min-width: 0; }
+.bar-value { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+svg { display: block; width: 100%; height: auto; }
+.axis { fill: var(--muted); font-size: 10px; }
+.grid { stroke: var(--grid); stroke-width: 1; }
+.empty { fill: var(--muted); color: var(--muted); font-size: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.legend-button { padding: 4px 7px; font-size: 12px; cursor: pointer; }
+.legend-button[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
+.timeline-series { transition: opacity 120ms ease; }
+.timeline-series.highlighted { stroke-width: 4; }
+.dimmed { opacity: 0.18 !important; }
+.totals-panel { margin-top: 14px; }
+.table-wrapper { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+.error { color: var(--error); font-weight: 650; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-color-scheme: dark) {
+  :root { --window: #353535; --panel: #3d3d3d; --input: #2d2d2d; --text: #f0f0f0;
+    --muted: #c8c8c8; --border: #666666; --track: #555555; --grid: #666666;
+    --accent: #8ab4ff; --error: #ff9b93; }
+}
+@media (max-width: 600px) {
+  main { padding: 10px; }
+  .bar-row { grid-template-columns: 1fr; gap: 3px; }
+  .bar-value { white-space: normal; }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Archive creation and extraction benchmark</h1>
+  <p class="subtitle">Source tree: __SOURCE_BYTES__ MiB · __PLATFORM__</p>
+</header>
+<section class="controls" aria-label="Report controls">
+  <label for="archive-format">Archive type</label>
+  <select id="archive-format" name="archive-format"></select>
+  <span id="selection-summary" role="status" aria-live="polite"></span>
+</section>
+<noscript><p class="error">JavaScript is required for the interactive charts. The embedded JSON contains all measurements.</p></noscript>
+<section aria-labelledby="bars-heading">
+  <h2 id="bars-heading">Archive comparisons</h2>
+  <div class="bar-grid">
+    <section class="panel"><h3>Archive sizes</h3><div id="size-chart" class="bar-chart" role="group" aria-label="Archive sizes"></div></section>
+    <section class="panel"><h3>Creation times</h3><div id="create-chart" class="bar-chart" role="group" aria-label="Creation times"></div></section>
+    <section class="panel"><h3>Extraction times</h3><div id="extract-chart" class="bar-chart" role="group" aria-label="Extraction times"></div></section>
+  </div>
+</section>
+<section aria-labelledby="timelines-heading">
+  <h2 id="timelines-heading">Resource timelines</h2>
+  <p class="subtitle">Samples are averaged into 100 ms buckets across repetitions. Activate a legend button to show or hide its series.</p>
+  <div class="timeline-grid">
+    <section class="panel"><h3>CPU load</h3><p class="unit">Percent of one logical CPU; multicore totals can exceed 100%</p><svg id="cpu-chart" viewBox="0 0 640 220" role="img" aria-label="CPU load timeline"></svg><div id="cpu-legend" class="legend" aria-label="CPU load series"></div></section>
+    <section class="panel"><h3>RAM usage</h3><p class="unit">Process-tree resident set size (GiB)</p><svg id="ram-chart" viewBox="0 0 640 220" role="img" aria-label="RAM usage timeline"></svg><div id="ram-legend" class="legend" aria-label="RAM usage series"></div></section>
+    <section class="panel"><h3>Read speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="read-chart" viewBox="0 0 640 220" role="img" aria-label="Read speed timeline"></svg><div id="read-legend" class="legend" aria-label="Read speed series"></div></section>
+    <section class="panel"><h3>Write speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="write-chart" viewBox="0 0 640 220" role="img" aria-label="Write speed timeline"></svg><div id="write-legend" class="legend" aria-label="Write speed series"></div></section>
+  </div>
+</section>
+<section class="panel totals-panel" aria-labelledby="totals-heading">
+  <h2 id="totals-heading">Measured totals</h2>
+  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Average CPU is CPU seconds divided by wall-clock seconds. Read and written values are operating-system device I/O counters where available; — means unavailable.</p>
+  <div class="table-wrapper"><table>
+    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Read</th><th>Written</th><th>Max RSS</th></tr></thead>
+    <tbody id="totals-body"></tbody>
+  </table></div>
+</section>
+<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads.</p>
+</main>
+<script type="application/json" id="benchmark-data">__BENCHMARK_DATA__</script>
+<script>
+(() => {
+  'use strict';
+  const data = JSON.parse(document.getElementById('benchmark-data').textContent);
+  const select = document.getElementById('archive-format');
+  const summary = document.getElementById('selection-summary');
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const MIB = 1024 * 1024;
+  const hidden = new Set();
+  const metricNames = {cpu: 'CPU load', ram: 'RAM usage', read: 'Read speed', write: 'Write speed'};
+  const metricUnits = {cpu: '%', ram: 'GiB', read: 'MiB/s', write: 'MiB/s'};
+  let currentFormat = '';
+  const byId = id => document.getElementById(id);
+  const clearNode = node => { while (node.firstChild) node.removeChild(node.firstChild); };
+  const element = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const svgElement = (tag, attributes = {}, text) => {
+    const node = document.createElementNS(svgNS, tag);
+    Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, value));
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const formatOptional = (value, suffix = '', digits = 2) =>
+    value === null || value === undefined ? '—' : `${value.toFixed(digits)}${suffix}`;
+  const formatBytes = value => {
+    if (value === null || value === undefined) return '—';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let scaled = value;
+    let unit = 0;
+    while (scaled >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
+    return `${scaled.toFixed(unit === 0 ? 0 : 2)} ${units[unit]}`;
+  };
+  const resultLabel = result => `${result.label} / ${result.tool}`;
+  const selectedResults = () => data.results.filter(result => result.format === currentFormat);
+  const seriesKey = (metric, index) => `${metric}:${index}`;
+  const clearHighlight = () => document.querySelectorAll('[data-tool-id]').forEach(node => {
+    node.classList.remove('highlighted', 'dimmed');
+  });
+  const highlight = tool => document.querySelectorAll('[data-tool-id]').forEach(node => {
+    const match = node.dataset.toolId === tool;
+    node.classList.toggle('highlighted', match);
+    node.classList.toggle('dimmed', !match);
+  });
+  const bindHighlight = (node, tool) => {
+    node.addEventListener('mouseenter', () => highlight(tool));
+    node.addEventListener('mouseleave', clearHighlight);
+    node.addEventListener('focus', () => highlight(tool));
+    node.addEventListener('blur', clearHighlight);
+  };
+  function renderBarChart(id, operation, kind) {
+    const container = byId(id);
+    clearNode(container);
+    const items = selectedResults().filter(result => result.operation === operation);
+    if (!items.length) {
+      container.append(element('p', 'empty', `No ${operation} results for this archive type`));
+      return;
+    }
+    const measure = result => kind === 'size'
+      ? (result.archiveBytes === null ? null : result.archiveBytes / MIB)
+      : result.median;
+    const values = items.map(measure).filter(value => value !== null && Number.isFinite(value));
+    const scale = Math.max(...values, kind === 'size' ? 1 : 0.001);
+    items.forEach(result => {
+      const value = measure(result);
+      const labelText = resultLabel(result);
+      const row = element('div', 'bar-row');
+      row.tabIndex = 0;
+      row.dataset.toolId = result.toolId;
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', labelText);
+      bindHighlight(row, result.toolId);
+      const label = element('span', 'bar-label', labelText);
+      label.title = labelText;
+      const track = element('div', 'bar-track');
+      track.setAttribute('aria-hidden', 'true');
+      const fill = element('div', 'bar-fill');
+      fill.style.backgroundColor = result.color;
+      fill.style.width = value === null ? '0%' : `${Math.max(0.5, value / scale * 100)}%`;
+      track.append(fill);
+      let valueText;
+      if (value === null) {
+        valueText = result.status.toUpperCase();
+      } else if (kind === 'size') {
+        valueText = `${value.toFixed(2)} MiB`;
+      } else {
+        valueText = `${formatOptional(result.minimum)} / ${formatOptional(result.median)} / ${formatOptional(result.maximum)} s`;
+      }
+      row.append(label, track, element('span', 'bar-value', valueText));
+      container.append(row);
+    });
+  }
+  function renderBars() {
+    renderBarChart('size-chart', 'create', 'size');
+    renderBarChart('create-chart', 'create', 'time');
+    renderBarChart('extract-chart', 'extract', 'time');
+  }
+  function renderTimeline(metric) {
+    const svg = byId(`${metric}-chart`);
+    const legend = byId(`${metric}-legend`);
+    clearNode(svg);
+    clearNode(legend);
+    const items = selectedResults().map((result, index) => ({
+      result, index, points: result.series[metric] || [],
+    })).filter(item => item.points.length > 0);
+    if (!items.length) {
+      svg.append(svgElement('text', {x: 32, y: 110, class: 'empty'}, `No ${metricNames[metric].toLowerCase()} samples recorded`));
+      return;
+    }
+    const allPoints = items.flatMap(item => item.points);
+    const maxTime = Math.max(...allPoints.map(point => point[0]), 0.1);
+    let maxValue = Math.max(...allPoints.map(point => point[1]), metric === 'cpu' ? 100 : 0.1);
+    maxValue *= 1.05;
+    const width = 640, height = 220, left = 56, right = 16, top = 16, bottom = 36;
+    const plotWidth = width - left - right, plotHeight = height - top - bottom;
+    const x = elapsed => left + elapsed / maxTime * plotWidth;
+    const y = value => top + plotHeight - value / maxValue * plotHeight;
+    svg.append(svgElement('text', {x: left, y: 12, class: 'axis'}, `${metricNames[metric]} (${metricUnits[metric]})`));
+    for (let tick = 0; tick <= 4; tick += 1) {
+      const gridY = top + plotHeight * tick / 4;
+      const value = maxValue * (1 - tick / 4);
+      svg.append(svgElement('line', {x1: left, y1: gridY, x2: width - right, y2: gridY, class: 'grid'}));
+      svg.append(svgElement('text', {x: left - 8, y: gridY + 4, 'text-anchor': 'end', class: 'axis'}, value.toFixed(value >= 100 ? 0 : 2)));
+      const gridX = left + plotWidth * tick / 4;
+      svg.append(svgElement('line', {x1: gridX, y1: top, x2: gridX, y2: top + plotHeight, class: 'grid'}));
+      svg.append(svgElement('text', {x: gridX, y: height - 10, 'text-anchor': 'middle', class: 'axis'}, `${(maxTime * tick / 4).toFixed(1)}s`));
+    }
+    items.forEach(({result, index, points}) => {
+      const key = seriesKey(metric, index);
+      if (hidden.has(key)) return;
+      const label = `${result.operation}: ${resultLabel(result)} ${metricNames[metric]}`;
+      const attributes = {
+        class: 'timeline-series', 'data-tool-id': result.toolId, 'data-series-key': key,
+        tabindex: '0', role: 'img', 'aria-label': label, stroke: result.color,
+        'stroke-width': '2', 'stroke-dasharray': result.toolId === 'zarc' ? '6 3' : '',
+      };
+      let node;
+      if (points.length === 1) {
+        node = svgElement('circle', {...attributes, cx: x(points[0][0]), cy: y(points[0][1]), r: '4', fill: result.color});
+      } else {
+        const path = points.map((point, pointIndex) =>
+          `${pointIndex === 0 ? 'M' : 'L'}${x(point[0]).toFixed(2)},${y(point[1]).toFixed(2)}`
+        ).join(' ');
+        node = svgElement('path', {...attributes, d: path, fill: 'none'});
+      }
+      bindHighlight(node, result.toolId);
+      svg.append(node);
+    });
+    items.forEach(({result, index}) => {
+      const key = seriesKey(metric, index);
+      const label = `${result.operation}: ${resultLabel(result)}`;
+      const button = element('button', 'legend-button', label);
+      button.type = 'button';
+      button.dataset.toolId = result.toolId;
+      button.dataset.seriesKey = key;
+      button.style.borderColor = result.color;
+      button.setAttribute('aria-pressed', String(!hidden.has(key)));
+      button.title = `${label} — activate to show or hide this series`;
+      button.addEventListener('click', () => {
+        if (hidden.has(key)) hidden.delete(key); else hidden.add(key);
+        renderTimeline(metric);
+      });
+      bindHighlight(button, result.toolId);
+      legend.append(button);
+    });
+  }
+  function renderTotals() {
+    const body = byId('totals-body');
+    clearNode(body);
+    const items = selectedResults();
+    if (!items.length) {
+      const row = document.createElement('tr');
+      const cell = element('td', 'empty', 'No results for this archive type');
+      cell.colSpan = 8;
+      row.append(cell);
+      body.append(row);
+      return;
+    }
+    items.forEach(result => {
+      const row = document.createElement('tr');
+      const values = [
+        result.operation, result.label, result.tool,
+        formatOptional(result.totalCpuSeconds, ' s', 3),
+        formatOptional(result.averageCpuPercent, ' %', 1),
+        formatBytes(result.bytesRead), formatBytes(result.bytesWritten),
+        formatBytes(result.peakRssBytes),
+      ];
+      values.forEach(value => row.append(element('td', '', value)));
+      body.append(row);
+    });
+  }
+  function renderAll() {
+    renderBars();
+    Object.keys(metricNames).forEach(metric => renderTimeline(metric));
+    renderTotals();
+    const items = selectedResults();
+    const creations = items.filter(result => result.operation === 'create').length;
+    const extractions = items.filter(result => result.operation === 'extract').length;
+    summary.textContent = currentFormat
+      ? `${currentFormat}: ${creations} creation and ${extractions} extraction results`
+      : 'No benchmark results recorded';
+  }
+  data.formats.forEach(format => {
+    const option = element('option', '', format);
+    option.value = format;
+    select.append(option);
+  });
+  const requested = new URLSearchParams(window.location.search).get('format');
+  currentFormat = data.formats.includes(requested) ? requested : (data.formats[0] || '');
+  select.value = currentFormat;
+  select.disabled = data.formats.length === 0;
+  select.addEventListener('change', () => {
+    currentFormat = select.value;
+    hidden.clear();
+    renderAll();
+  });
+  renderAll();
+})();
+</script>
+</body>
+</html>
+"""
+    return (
+        template.replace("__BENCHMARK_DATA__", encoded)
+        .replace("__SOURCE_BYTES__", f"{source_bytes / MIB:.1f}")
+        .replace("__PLATFORM__", html.escape(platform.platform()))
+    )
+
+
 def _winner_highlights(
     results: list[Result],
     selectors: dict[str, Callable[[Result], float | int | None]],
@@ -1218,6 +1879,24 @@ def _format_rss(peak_rss_bytes: int | None) -> str:
     return f"{peak_rss_bytes / (1024 * MIB):.2f} GiB"
 
 
+def _resource_total_row(result: Result) -> str:
+    cpu_seconds = (
+        f"{result.total_cpu_seconds:.3f}"
+        if result.total_cpu_seconds is not None
+        else "—"
+    )
+    average_cpu = (
+        f"{result.average_cpu_percent:.1f}%"
+        if result.average_cpu_percent is not None
+        else "—"
+    )
+    return (
+        f"| {result.operation} | {result.archive_format} | {result.tool} "
+        f"| {cpu_seconds} | {average_cpu} | {_format_rss(result.bytes_read)} "
+        f"| {_format_rss(result.bytes_written)} | {_format_rss(result.peak_rss_bytes)} |"
+    )
+
+
 def markdown_report(
     archive: Path,
     source: Path,
@@ -1227,6 +1906,7 @@ def markdown_report(
     tools: dict[str, str],
     repetitions: int,
     chart_path: Path | None = None,
+    web_path: Path | None = None,
 ) -> str:
     total_bytes = sum(source_manifest.values())
     lines = [
@@ -1251,6 +1931,13 @@ def markdown_report(
                 "</object>",
                 "",
                 f"[Open the interactive chart directly](./{chart_path.name}). Hover over or focus a bar to highlight other results for the same tool.",
+            ]
+        )
+    if web_path is not None:
+        lines.extend(
+            [
+                "",
+                f"[Open the interactive web report](./{web_path.name}) to select an archive type and inspect size, timing, CPU, RAM, read-speed, and write-speed charts.",
             ]
         )
     lines.extend(["", "## Tool versions", ""])
@@ -1318,6 +2005,18 @@ def markdown_report(
     lines.extend(
         [
             "",
+            "## Resource totals",
+            "",
+            "| Operation | Format | Tool | CPU total (s) | Avg CPU (%) | Read | Written | Max RSS |",
+            "|---|---|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    lines.extend(
+        _resource_total_row(result) for result in create_results + extract_results
+    )
+    lines.extend(
+        [
+            "",
             "## Notes",
             "",
             "- RAR creation is timed with native `rar` and `zarc export`; an additional untimed RAR fixture supports extractor comparison.",
@@ -1326,6 +2025,8 @@ def markdown_report(
             "- Extraction rows compare each selected format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
             "- Input format names identify the archive producer: plain names are native-tool outputs, `(zarc)` marks `zarc export` output, and `(rar)` marks the additional native RAR fixture. The Tool column identifies the extractor.",
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
+            "- CPU totals sum user and system CPU seconds across each process tree and all repetitions. Average CPU percentage is total CPU seconds divided by summed wall-clock seconds times 100, so multicore results can exceed 100%.",
+            "- Read and written totals use operating-system device I/O counters where available, summed across repetitions. They are not logical or cache-served reads. Read/write timeline speeds use counter deltas averaged into 100 ms buckets; unavailable counters and unsampled short operations show —.",
             "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
             "",
         ]
@@ -1359,6 +2060,47 @@ def _result_row(result: Result, highlights: set[str] | None = None) -> str:
         return f"| {result.archive_format} | {result.tool} | {size} | {memory} | {low} | {median} | {high} | {result.status}{(': ' + detail) if detail else ''} |"
     verified = "yes" if result.status == "ok" else "—"
     return f"| {result.archive_format} | {result.tool} | {memory} | {low} | {median} | {high} | {verified} | {result.status}{(': ' + detail) if detail else ''} |"
+
+
+def write_benchmark_reports(
+    report: Path,
+    archive: Path,
+    source: Path,
+    source_manifest: dict[str, int],
+    create_results: list[Result],
+    extract_results: list[Result],
+    tools: dict[str, str],
+    repetitions: int,
+) -> tuple[Path, Path]:
+    """Write the Markdown, SVG, and standalone interactive HTML reports."""
+    chart_path = report.with_suffix(".svg")
+    web_path = report.with_suffix(".html")
+    report.parent.mkdir(parents=True, exist_ok=True)
+    chart_path.write_text(
+        svg_chart(create_results, extract_results, sum(source_manifest.values())),
+        encoding="utf-8",
+    )
+    web_path.write_text(
+        interactive_web_report(
+            create_results, extract_results, sum(source_manifest.values())
+        ),
+        encoding="utf-8",
+    )
+    report.write_text(
+        markdown_report(
+            archive,
+            source,
+            source_manifest,
+            create_results,
+            extract_results,
+            tools,
+            repetitions,
+            chart_path=chart_path,
+            web_path=web_path,
+        ),
+        encoding="utf-8",
+    )
+    return chart_path, web_path
 
 
 def benchmark_temporary_directory(
@@ -1564,17 +2306,25 @@ def benchmark(
                     )
                     print("Run command:", " ".join(command), flush=True)
                     start = time.perf_counter()
-                    iteration_memory: list[tuple[float, int]] = []
+                    iteration_memory: list[MonitorSample | tuple[float, int]] = []
+                    iteration_totals = ProcessTotals()
                     peak_rss_bytes = run(
                         command,
                         cwd=cwd,
                         timeout=timeout,
                         task=f"creating {fmt} with {tool_name} ({iteration + 1}/{repetitions})",
                         memory_samples=iteration_memory,
+                        resource_totals=iteration_totals,
                     )
                     elapsed = time.perf_counter() - start
                     result.seconds.append(elapsed)
-                    _record_memory(result, iteration, peak_rss_bytes, iteration_memory)
+                    _record_memory(
+                        result,
+                        iteration,
+                        peak_rss_bytes,
+                        iteration_memory,
+                        iteration_totals,
+                    )
                     report_progress(
                         "create",
                         create_index,
@@ -1692,7 +2442,8 @@ def benchmark(
                         print("Run command:", " ".join(command), flush=True)
                         start = time.perf_counter()
                         task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
-                        iteration_memory: list[tuple[float, int]] = []
+                        iteration_memory: list[MonitorSample | tuple[float, int]] = []
+                        iteration_totals = ProcessTotals()
                         if fmt == "7z" and label == "7z":
                             peak_rss_bytes = run_7z_extract(
                                 command,
@@ -1700,6 +2451,7 @@ def benchmark(
                                 task=task,
                                 timeout=timeout,
                                 memory_samples=iteration_memory,
+                                resource_totals=iteration_totals,
                             )
                         else:
                             peak_rss_bytes = run(
@@ -1708,10 +2460,17 @@ def benchmark(
                                 timeout=timeout,
                                 task=task,
                                 memory_samples=iteration_memory,
+                                resource_totals=iteration_totals,
                             )
                         elapsed = time.perf_counter() - start
                         result.seconds.append(elapsed)
-                        _record_memory(result, iteration, peak_rss_bytes, iteration_memory)
+                        _record_memory(
+                            result,
+                            iteration,
+                            peak_rss_bytes,
+                            iteration_memory,
+                            iteration_totals,
+                        )
                         report_progress(
                             "extract",
                             extraction_index,
@@ -1774,28 +2533,22 @@ def benchmark(
                 "rar: SKIPPED (RAR utility unavailable)",
             )
 
-        chart_path = report.with_suffix(".svg")
-        report_progress("report", 1, 1, f"write results and chart to {report}")
-        report.parent.mkdir(parents=True, exist_ok=True)
-        chart_path.write_text(
-            svg_chart(create_results, extract_results, sum(expected.values())),
-            encoding="utf-8",
+        report_progress(
+            "report", 1, 1, f"write results, SVG, and web report to {report}"
         )
-        report.write_text(
-            markdown_report(
-                archive,
-                source,
-                expected,
-                create_results,
-                extract_results,
-                tools,
-                repetitions,
-                chart_path=chart_path,
-            ),
-            encoding="utf-8",
+        chart_path, web_path = write_benchmark_reports(
+            report,
+            archive,
+            source,
+            expected,
+            create_results,
+            extract_results,
+            tools,
+            repetitions,
         )
         finish_result_cache(cache, keep=keep_cache)
         print(f"Chart written to {chart_path}", flush=True)
+        print(f"Web report written to {web_path}", flush=True)
     failures = sum(
         result.status == "failed" for result in create_results + extract_results
     )

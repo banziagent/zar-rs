@@ -83,23 +83,41 @@ validates regular-file paths and sizes after each extraction, supports
 `--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
 `--format FORMAT`, `--keep-cache`, `--cache-base PATH`, `--extract-base PATH`,
 and `--export-base PATH`, and marks unavailable format/tool combinations as
-skipped in the report. It also
-writes an SVG beside the report with archive-size, creation-time, extraction-time,
-and RAM time-series panels in the same format as the main archiver comparison.
-This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
-process-tree RSS. Tables show maximum RSS and bold the best native/`zarc` result
-within each archive format for archive size, timing columns, and maximum RSS.
-Extraction winners are grouped by input format and producer. All ties are
-highlighted, while failed, skipped, and missing measurements are excluded. RAM
-charts average samples into 100 ms buckets across repetitions, while table maxima use
-the unaveraged peak. Short operations may not produce an RSS sample.
+skipped in the report. It also writes an SVG and a standalone interactive HTML
+page beside the report. The HTML page provides an archive-type combobox, bar graphs
+for archive sizes and creation/extraction times, timelines for CPU load, RAM usage,
+read speed, and write speed, and an exact resource-totals table. It works offline
+without external JavaScript libraries and supports light/dark themes and keyboard
+navigation. Use its `?format=zip` (or another format) URL query to link directly to
+a selected archive type.
 
-Open the interactive chart directly from the report link, or through the embedded
-SVG object where supported. Hovering over or keyboard-focusing a bar highlights
-other results for the same tool and dims unrelated results; leaving or blurring
-the bar clears the highlight. RAM lines have wrapped, keyboard-focusable legends;
-hovering or focusing either a line or its legend entry highlights that series in
-both places. A static Markdown image does not execute the SVG's JavaScript.
+This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
+process-tree RSS, user/system CPU time, and operating-system device I/O counters
+where supported. Tables show maximum RSS and bold the best native/`zarc` result
+within each archive format for archive size, timing columns, and maximum RSS. A
+resource-totals table records summed CPU seconds, average CPU percentage, bytes
+read, and bytes written. Extraction winners are grouped by input format and
+producer. All ties are highlighted, while failed, skipped, and missing measurements
+are excluded. RAM charts average samples into 100 ms buckets across repetitions,
+while table maxima use the unaveraged peak. Short operations may not produce a
+sample.
+
+CPU totals include user and system time across each process tree and all
+repetitions. Average CPU percentage is CPU seconds divided by summed wall-clock
+seconds times 100, so multicore results can exceed 100%. Read/write totals use
+device I/O counters, not logical or cache-served reads; timeline speeds are derived
+from counter deltas and averaged into 100 ms buckets. Counters are best-effort
+samples: unavailable counters show —, and short-lived processes or updates between
+samples can be missed.
+
+Open the interactive SVG chart directly from the report link, or through the
+embedded SVG object where supported. Hovering over or keyboard-focusing a bar
+highlights other results for the same tool and dims unrelated results; leaving or
+blurring the bar clears the highlight. RAM lines have wrapped, keyboard-focusable
+legends; hovering or focusing either a line or its legend entry highlights that
+series in both places. A static Markdown image does not execute the SVG's
+JavaScript. The separate HTML report additionally lets you change archive types
+and show or hide timeline series with its legend buttons.
 
 Before preparing the source tree or running any benchmark, it checks the tools
 required by the selected formats: `zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`.
