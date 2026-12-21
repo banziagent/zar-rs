@@ -81,8 +81,9 @@ An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
 both producer outputs are also independently extracted and validated. The script
 validates regular-file paths and sizes after each extraction, supports
 `--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
-`--format FORMAT`, and `--keep-cache`, and marks unavailable format/tool
-combinations as skipped in the report. It also
+`--format FORMAT`, `--keep-cache`, `--cache-base PATH`, `--extract-base PATH`,
+and `--export-base PATH`, and marks unavailable format/tool combinations as
+skipped in the report. It also
 writes an SVG beside the report with archive-size, creation-time, extraction-time,
 and RAM time-series panels in the same format as the main archiver comparison.
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
@@ -109,9 +110,16 @@ Archiver commands receive closed stdin and the configured timeout; RAR extractio
 also uses `-y -o+` to prevent interactive prompts. Before each extraction, the
 script checks that the destination has enough free space for the expected tree
 plus a 64 MiB margin. Failed extraction directories are removed. Temporary files
-use a `tmp` directory below the current working directory, created automatically.
-Each case result is stored as readable JSON under `.benchmark_extract_create`,
-with its generated archives retained for dependent extraction cases. A valid
+use a `tmp` directory below the current working directory by default; pass
+`--extract-base PATH` (alias `--extract-dir`) to place them directly under a
+different parent. Each case result is stored as readable JSON under
+`.benchmark_extract_create` below the current working directory by default; pass
+`--cache-base PATH` (alias `--cache-dir`) to use a different parent, with
+generated archives retained for dependent extraction cases. Native and `zarc`
+export archives use the cache's `archives` directory by default; pass
+`--export-base PATH` (alias `--export-dir`) to place them directly under a
+different parent. Cleanup removes only generated files and preserves unrelated
+files in a custom export directory. A valid
 cache entry skips that test on the next run. The cache is kept after interruption
 or report failure and removed after the final report is written successfully by
 default. Pass `--keep-cache` to retain both the result JSON and generated archives
@@ -126,6 +134,9 @@ Options may be repeated or comma-separated and accept `zip`, `7z`, `rar`, `tar`,
 `tar.gz`, `tar.xz`, and `zar`. Only the selected formats and their required tools
 are benchmarked, and each selection uses a distinct resumable result cache.
 Add `--keep-cache` to preserve that cache and its generated data after success.
+Use `--cache-base /fast/cache --extract-base /fast/work --export-base /fast/export`
+to relocate resumable results, temporary extraction data, and generated archives
+independently.
 
 ### Test streaming bandwidth on Linux
 
