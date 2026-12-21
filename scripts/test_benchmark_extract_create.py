@@ -148,6 +148,44 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             cache.cleanup()
             self.assertFalse(cache.root.exists())
 
+    def test_result_cache_separates_format_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "source.zar"
+            archive.write_bytes(b"archive")
+            with (
+                patch.object(benchmark.Path, "cwd", return_value=root),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                zip_cache = benchmark.ResultCache.create(
+                    archive, 1, 10, {}, formats=["zip"]
+                )
+                tar_cache = benchmark.ResultCache.create(
+                    archive, 1, 10, {}, formats=["tar"]
+                )
+            self.assertNotEqual(zip_cache.root, tar_cache.root)
+            zip_cache.cleanup()
+            tar_cache.cleanup()
+
+    def test_finish_result_cache_keep_flag_preserves_results_and_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = benchmark.ResultCache(Path(temporary) / "caches" / "run")
+            result = benchmark.Result("create", "zip", "native: zip", status="ok")
+            cache.store(result)
+            archive = cache.archive("source.zip")
+            archive.write_bytes(b"generated archive")
+
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                benchmark.finish_result_cache(cache, keep=True)
+            self.assertTrue(cache.path(result).is_file())
+            self.assertTrue(archive.is_file())
+            self.assertIn("Result cache kept", output.getvalue())
+
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                benchmark.finish_result_cache(cache, keep=False)
+            self.assertFalse(cache.root.exists())
+            self.assertIn("Result cache removed", output.getvalue())
+
     def test_safe_path_components_and_disk_space_preflight(self) -> None:
         self.assertEqual(benchmark.safe_path_component("native: rar"), "native-rar")
         self.assertEqual(
@@ -352,6 +390,33 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertNotIn("txz", benchmark.SUPPORTED_FORMATS)
         self.assertEqual(len(exports), len({fmt for fmt, _, _, _ in exports}))
 
+    def test_format_filter_normalizes_and_validates(self) -> None:
+        self.assertEqual(benchmark.normalize_formats(None), benchmark.BENCHMARK_FORMATS)
+        self.assertEqual(
+            benchmark.normalize_formats([" ZIP, tar, tar.gz ", "7z", "zip"]),
+            ("zip", "7z", "tar", "tar.gz"),
+        )
+        self.assertEqual(benchmark.normalize_formats("zar"), ("zar",))
+        for values in ([], [""], ["zip,"], [","], ["tgz"], ["zip", "unknown"]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                benchmark.normalize_formats(values)
+
+    def test_creation_specs_and_required_tools_respect_format_filter(self) -> None:
+        specs = benchmark.creation_specs(["zip", "zar"])
+        self.assertEqual({fmt for fmt, _, _, _ in specs}, {"zip", "zar"})
+        self.assertEqual(sum(fmt == "zip" for fmt, _, _, _ in specs), 2)
+        self.assertEqual(sum(fmt == "zar" for fmt, _, _, _ in specs), 1)
+        self.assertEqual(
+            {fmt for fmt, _, _, _ in benchmark.creation_specs(["tar.gz"])},
+            {"tar.gz"},
+        )
+
+        tools = {"zarc": "/bin/zarc", "tar": "/bin/tar"}
+        self.assertEqual(benchmark.missing_tools(tools, ["tar", "zar"]), [])
+        self.assertEqual(benchmark.missing_tools(tools, ["zip"]), ["zip", "unzip"])
+        self.assertEqual(benchmark.missing_tools(tools, ["7z"]), ["7z"])
+        self.assertEqual(benchmark.missing_tools(tools, ["rar"]), ["rar"])
+
     def test_zarc_levels_match_native_creation_levels(self) -> None:
         self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["zip"], 6)
         self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["7z"], 5)
@@ -389,6 +454,53 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
              patch.object(benchmark, "benchmark") as run_benchmark:
             self.assertEqual(benchmark.main(["--check-tools"]), 1)
         run_benchmark.assert_not_called()
+
+    def test_main_forwards_format_filter_and_limits_preflight(self) -> None:
+        tools = {"zarc": "/bin/zarc", "tar": "/bin/tar"}
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(
+                benchmark.main(["--formats", "tar,zar", "--check-tools"]), 0
+            )
+            run_benchmark.assert_not_called()
+            self.assertNotIn("MISSING zip", output.getvalue())
+            self.assertNotIn("MISSING rar", output.getvalue())
+
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                benchmark.main(["--format", "tar,zar", "--format", "tar"]), 0
+            )
+            self.assertEqual(run_benchmark.call_args.kwargs["formats"], ("tar", "zar"))
+
+        with (
+            patch.object(benchmark, "locate_tools") as locate,
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            benchmark.main(["--format", "tgz"])
+        self.assertEqual(error.exception.code, 2)
+        locate.assert_not_called()
+
+    def test_main_forwards_keep_cache(self) -> None:
+        tools = {"zarc": "/bin/zarc"}
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                benchmark.main(["--format", "zar", "--keep-cache"]), 0
+            )
+            self.assertEqual(benchmark.main(["--format", "zar"]), 0)
+        self.assertTrue(run_benchmark.call_args_list[0].kwargs["keep_cache"])
+        self.assertFalse(run_benchmark.call_args_list[1].kwargs["keep_cache"])
 
     def test_timeout_is_validated_and_forwarded(self) -> None:
         with self.assertRaisesRegex(ValueError, "timeout must be greater than zero"):
@@ -703,11 +815,13 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("Max RSS", report)
             self.assertNotIn("Peak RSS", report)
             self.assertIn(
-                "Every supported foreign output format is also exported from the source ZAR "
+                "Every selected foreign output format is also exported from the source ZAR "
                 "with `zarc export --existing overwrite`",
                 report,
             )
             self.assertIn("Windows adds `--collision rename`", report)
+            self.assertIn("`(zarc)` marks `zarc export` output", report)
+            self.assertIn("The Tool column identifies the extractor", report)
             self.assertIn(
                 "![Archive size, creation time, extraction time, and RAM charts](./charts.svg)",
                 report,

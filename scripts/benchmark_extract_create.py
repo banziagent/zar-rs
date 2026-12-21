@@ -8,7 +8,8 @@ extraction and zarc's import/extraction path. TGZ and TXZ aliases are not benchm
 separately. An additional RAR archive is prepared outside the timed creation
 suite for extractor comparison. Extraction is checked against the source
 tree's regular-file paths and sizes after each timed run. Timings are wall-clock
-measurements; cache state is not forcibly changed.
+measurements; cache state is not forcibly changed. Use `--format` or `--formats`
+with repeated or comma-separated names to benchmark only selected archive formats.
 """
 
 from __future__ import annotations
@@ -28,10 +29,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 import psutil
 
@@ -47,6 +47,7 @@ DEFAULT_REPORT = (
 )
 MIB = 1024 * 1024
 SUPPORTED_FORMATS = ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz")
+BENCHMARK_FORMATS = (*SUPPORTED_FORMATS, "zar")
 ZARC_EXPORT_FORMATS = SUPPORTED_FORMATS
 # Match native benchmark settings: zip -6, 7z -mx=5, rar -m3, and gzip/xz preset 6.
 # ZAR's shared 0-9 level 6 maps to native RAR level 3. Uncompressed TAR has no level.
@@ -63,6 +64,31 @@ DEFAULT_TIMEOUT_SECONDS = 7200.0
 DISK_SPACE_MARGIN_BYTES = 64 * MIB
 RESULT_CACHE_SCHEMA = 1
 RESULT_CACHE_DIRECTORY = ".benchmark_extract_create"
+
+
+def normalize_formats(formats: Collection[str] | None) -> tuple[str, ...]:
+    """Return a canonical, deduplicated format selection or reject invalid names."""
+    if formats is None:
+        return BENCHMARK_FORMATS
+    values = (formats,) if isinstance(formats, str) else formats
+    requested: list[str] = []
+    for value in values:
+        for item in value.split(","):
+            fmt = item.strip().lower()
+            if not fmt:
+                raise ValueError("format filter contains an empty archive format")
+            requested.append(fmt)
+    if not requested:
+        raise ValueError("format filter must select at least one archive format")
+    unknown = sorted(set(requested) - set(BENCHMARK_FORMATS))
+    if unknown:
+        supported = ", ".join(BENCHMARK_FORMATS)
+        raise ValueError(
+            f"unsupported archive format(s): {', '.join(unknown)}; "
+            f"choose from: {supported}"
+        )
+    selected = set(requested)
+    return tuple(fmt for fmt in BENCHMARK_FORMATS if fmt in selected)
 
 
 @dataclass
@@ -328,6 +354,8 @@ class ResultCache:
         repetitions: int,
         timeout: float,
         tools: dict[str, str],
+        *,
+        formats: Collection[str] | None = None,
     ) -> ResultCache:
         archive = archive.resolve()
         metadata = {
@@ -337,7 +365,7 @@ class ResultCache:
             "archive_size": archive.stat().st_size,
             "repetitions": repetitions,
             "timeout": timeout,
-            "formats": SUPPORTED_FORMATS,
+            "formats": normalize_formats(formats),
             "compression_levels": ZARC_COMPRESSION_LEVELS,
             "platform": platform.platform(),
             "cpu": platform.processor() or platform.machine(),
@@ -442,6 +470,23 @@ class ResultCache:
         except OSError:
             # Other configurations may still have resumable state here.
             pass
+
+
+def finish_result_cache(cache: ResultCache, *, keep: bool) -> None:
+    """Keep or remove a completed run's results and generated archives."""
+    if keep:
+        print(f"Result cache kept: {cache.root}", file=sys.stderr, flush=True)
+        return
+    try:
+        cache.cleanup()
+    except OSError as error:
+        print(
+            f"Warning: could not remove result cache {cache.root}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(f"Result cache removed: {cache.root}", file=sys.stderr, flush=True)
 
 
 def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
@@ -588,7 +633,9 @@ def create_command(
     raise ValueError(f"unsupported creation format: {fmt}")
 
 
-def creation_specs() -> list[tuple[str, str, str, list[str]]]:
+def creation_specs(
+    formats: Collection[str] | None = None,
+) -> list[tuple[str, str, str, list[str]]]:
     """Return (format, creator label, command format, required tools) benchmark cases."""
     native = [
         ("zip", "native: zip", "zip", ["zip"]),
@@ -608,7 +655,8 @@ def creation_specs() -> list[tuple[str, str, str, list[str]]]:
             continue
     included = {fmt for fmt, creator, _, _ in native if creator == "zarc"}
     native.extend(spec for spec in direct if spec[0] not in included)
-    return native
+    selected = set(normalize_formats(formats))
+    return [spec for spec in native if spec[0] in selected]
 
 
 def rar_extraction_command(
@@ -723,12 +771,28 @@ def locate_tools(zarc: str | None = None) -> dict[str, str]:
     return tools
 
 
-def missing_tools(tools: dict[str, str]) -> list[str]:
+def required_tools(formats: Collection[str] | None = None) -> tuple[str, ...]:
+    """Return utilities needed by the selected formats, in preflight order."""
+    selected = normalize_formats(formats)
+    required = ["zarc"]
+    if "zip" in selected:
+        required.extend(("zip", "unzip"))
+    if "7z" in selected:
+        required.append("7z")
+    if any(fmt in selected for fmt in ("tar", "tar.gz", "tar.xz")):
+        required.append("tar")
+    # rar creates both the native case and the additional extraction fixture.
+    # Its `x` command also extracts, so a separate unrar executable is optional.
+    if "rar" in selected:
+        required.append("rar")
+    return tuple(required)
+
+
+def missing_tools(
+    tools: dict[str, str], formats: Collection[str] | None = None
+) -> list[str]:
     """Check all requested archiver utilities before touching the benchmark data."""
-    # rar is required to create the RAR fixture. Its `x` command also extracts
-    # archives, so a separate unrar executable is optional.
-    required = ("zarc", "zip", "unzip", "7z", "tar", "rar")
-    return [name for name in required if name not in tools]
+    return [name for name in required_tools(formats) if name not in tools]
 
 
 def tool_version(executable: str, args: Sequence[str]) -> str:
@@ -1249,9 +1313,10 @@ def markdown_report(
             "## Notes",
             "",
             "- RAR creation is timed with native `rar` and `zarc export`; an additional untimed RAR fixture supports extractor comparison.",
-            "- Every supported foreign output format is also exported from the source ZAR with `zarc export --existing overwrite`; Windows adds `--collision rename`. Those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
+            "- Every selected foreign output format is also exported from the source ZAR with `zarc export --existing overwrite`; Windows adds `--collision rename`. Those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
-            "- Extraction rows compare each format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
+            "- Extraction rows compare each selected format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
+            "- Input format names identify the archive producer: plain names are native-tool outputs, `(zarc)` marks `zarc export` output, and `(rar)` marks the additional native RAR fixture. The Tool column identifies the extractor.",
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
             "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
             "",
@@ -1302,23 +1367,33 @@ def benchmark(
     repetitions: int,
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    formats: Collection[str] | None = None,
+    keep_cache: bool = False,
 ) -> int:
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
+    selected_formats = normalize_formats(formats)
     tools = locate_tools(zarc)
-    absent = missing_tools(tools)
+    absent = missing_tools(tools, selected_formats)
     if absent:
         formatted = "\n".join(f"  - {name}" for name in absent)
-        raise RuntimeError(
+        message = (
             "Missing required benchmark tools (no benchmarks were started):\n"
             f"{formatted}\n"
-            "Install the missing tools and rerun. rar can also extract RAR archives; "
-            "unrar is an optional preferred extractor."
+            "Install the missing tools and rerun."
         )
+        if "rar" in selected_formats:
+            message += (
+                " rar can also extract RAR archives; "
+                "unrar is an optional preferred extractor."
+            )
+        raise RuntimeError(message)
     if not archive.is_file():
         raise FileNotFoundError(f"source ZAR does not exist: {archive}")
 
-    cache = ResultCache.create(archive, repetitions, timeout, tools)
+    cache = ResultCache.create(
+        archive, repetitions, timeout, tools, formats=selected_formats
+    )
 
     def record(results: list[Result], result: Result) -> None:
         cache.store(result)
@@ -1366,7 +1441,7 @@ def benchmark(
         archive_root = cache.archives
         rar_path = archive_root / "source.rar"
         rar_ready = False
-        if "rar" in tools:
+        if "rar" in selected_formats and "rar" in tools:
             report_progress("setup", 3, 3, "prepare untimed RAR fixture")
             try:
                 create_rar_fixture(source, rar_path, tools, timeout=timeout)
@@ -1390,11 +1465,13 @@ def benchmark(
                     file=sys.stderr,
                     flush=True,
                 )
-        else:
+        elif "rar" in selected_formats:
             report_progress("setup", 3, 3, "skip RAR fixture (rar utility unavailable)")
+        else:
+            report_progress("setup", 3, 3, "skip RAR fixture (format filtered out)")
 
         created_archives: dict[str, Path] = {}
-        create_specs = creation_specs()
+        create_specs = creation_specs(selected_formats)
         for create_index, (fmt, tool_name, command_format, required) in enumerate(
             create_specs, start=1
         ):
@@ -1657,8 +1734,10 @@ def benchmark(
                     total_extractors,
                     f"{fmt}/{label} result: {summary}",
                 )
-        if not rar_ready and not any(
-            item.archive_format == "rar" for item in extract_results
+        if (
+            "rar" in selected_formats
+            and not rar_ready
+            and not any(item.archive_format == "rar" for item in extract_results)
         ):
             record(
                 extract_results,
@@ -1697,16 +1776,7 @@ def benchmark(
             ),
             encoding="utf-8",
         )
-        try:
-            cache.cleanup()
-        except OSError as error:
-            print(
-                f"Warning: could not remove result cache {cache.root}: {error}",
-                file=sys.stderr,
-                flush=True,
-            )
-        else:
-            print(f"Result cache removed: {cache.root}", file=sys.stderr, flush=True)
+        finish_result_cache(cache, keep=keep_cache)
         print(f"Chart written to {chart_path}", flush=True)
     failures = sum(
         result.status == "failed" for result in create_results + extract_results
@@ -1754,6 +1824,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="maximum runtime per archiver command (default: %(default)s)",
     )
     parser.add_argument(
+        "--format",
+        "--formats",
+        dest="formats",
+        action="append",
+        metavar="FORMAT",
+        help=(
+            "benchmark only FORMAT; repeat the option or use comma-separated values "
+            f"({', '.join(BENCHMARK_FORMATS)}; default: all)"
+        ),
+    )
+    parser.add_argument(
+        "--keep-cache",
+        action="store_true",
+        help=(
+            "keep result JSON and generated archives after a successful report "
+            "(default: remove them; interrupted runs always keep them)"
+        ),
+    )
+    parser.add_argument(
         "--check-tools",
         action="store_true",
         help="only check required utilities, print any missing tools, and stop",
@@ -1763,10 +1852,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--iterations must be at least 1")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
+    try:
+        selected_formats = normalize_formats(args.formats)
+    except ValueError as error:
+        parser.error(str(error))
     tools = locate_tools(args.zarc)
-    absent = missing_tools(tools)
+    absent = missing_tools(tools, selected_formats)
     print("Benchmark tool preflight:", flush=True)
+    required = required_tools(selected_formats)
     for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar"):
+        if name == "unrar":
+            if "rar" not in selected_formats:
+                continue
+        elif name not in required:
+            continue
         if name in tools:
             print(f"  available {name}: {tools[name]}", flush=True)
         elif name == "unrar" and "rar" in tools:
@@ -1797,6 +1896,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.report.resolve(),
             args.iterations,
             timeout=args.timeout,
+            formats=selected_formats,
+            keep_cache=args.keep_cache,
         )
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"benchmark failed: {error}", file=sys.stderr, flush=True)

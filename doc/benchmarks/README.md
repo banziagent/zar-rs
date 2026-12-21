@@ -80,8 +80,9 @@ An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
 `zarc`. Create report rows identify native tools versus `zarc` so
 both producer outputs are also independently extracted and validated. The script
 validates regular-file paths and sizes after each extraction, supports
-`--iterations`, `--archive`, `--zarc`, `--report`, and `--timeout SECONDS`, and
-marks unavailable format/tool combinations as skipped in the report. It also
+`--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
+`--format FORMAT`, and `--keep-cache`, and marks unavailable format/tool
+combinations as skipped in the report. It also
 writes an SVG beside the report with archive-size, creation-time, extraction-time,
 and RAM time-series panels in the same format as the main archiver comparison.
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
@@ -99,10 +100,11 @@ the bar clears the highlight. RAM lines have wrapped, keyboard-focusable legends
 hovering or focusing either a line or its legend entry highlights that series in
 both places. A static Markdown image does not execute the SVG's JavaScript.
 
-Before preparing the source tree or running any benchmark, it checks for
-`zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`. If any are missing, it prints
-the complete missing-tool list and exits with an error. `unrar` is optional;
-when absent, the installed `rar` binary's `x` command is used for extraction.
+Before preparing the source tree or running any benchmark, it checks the tools
+required by the selected formats: `zarc`, `zip`, `unzip`, `7z`, `tar`, and `rar`.
+If any are missing, it prints the complete missing-tool list for that selection
+and exits with an error. `unrar` is optional for RAR selections; when absent, the
+installed `rar` binary's `x` command is used for extraction.
 Archiver commands receive closed stdin and the configured timeout; RAR extraction
 also uses `-y -o+` to prevent interactive prompts. Before each extraction, the
 script checks that the destination has enough free space for the expected tree
@@ -111,12 +113,19 @@ use a `tmp` directory below the current working directory, created automatically
 Each case result is stored as readable JSON under `.benchmark_extract_create`,
 with its generated archives retained for dependent extraction cases. A valid
 cache entry skips that test on the next run. The cache is kept after interruption
-or report failure and removed after the final report is written successfully.
+or report failure and removed after the final report is written successfully by
+default. Pass `--keep-cache` to retain both the result JSON and generated archives
+after a successful report; temporary extraction directories are still removed.
 Allow enough working-directory space for the source tree, all generated archives,
 and one extraction.
 
 For example, use `python scripts/benchmark_extract_create.py --iterations 3`
-to collect three wall-clock samples per case.
+to collect three wall-clock samples per case. To benchmark only selected formats,
+use `--format zip,tar.gz --format 7z` (the alias `--formats` is also accepted).
+Options may be repeated or comma-separated and accept `zip`, `7z`, `rar`, `tar`,
+`tar.gz`, `tar.xz`, and `zar`. Only the selected formats and their required tools
+are benchmarked, and each selection uses a distinct resumable result cache.
+Add `--keep-cache` to preserve that cache and its generated data after success.
 
 ### Test streaming bandwidth on Linux
 
