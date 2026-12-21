@@ -340,10 +340,11 @@ def tool_cache_metadata(tools: dict[str, str]) -> dict[str, object]:
 class ResultCache:
     """Resumable per-case results and archives for one benchmark configuration."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, export_base: Path | None = None) -> None:
         self.root = root
         self.results = root / "results"
-        self.archives = root / "archives"
+        self.archives = export_base if export_base is not None else root / "archives"
+        self._generated_archives: set[Path] = set()
         self.results.mkdir(parents=True, exist_ok=True)
         self.archives.mkdir(parents=True, exist_ok=True)
 
@@ -356,6 +357,8 @@ class ResultCache:
         tools: dict[str, str],
         *,
         formats: Collection[str] | None = None,
+        cache_base: Path | None = None,
+        export_base: Path | None = None,
     ) -> ResultCache:
         archive = archive.resolve()
         metadata = {
@@ -377,8 +380,9 @@ class ResultCache:
         ).encode()
         fingerprint = hashlib.sha256(encoded).hexdigest()[:16]
         name = f"{safe_path_component(archive.stem)}-{fingerprint}"
-        root = Path.cwd() / RESULT_CACHE_DIRECTORY / name
-        cache = cls(root)
+        base = cache_base if cache_base is not None else Path.cwd()
+        root = base / RESULT_CACHE_DIRECTORY / name
+        cache = cls(root, export_base=export_base)
         print(f"Result cache: {root}", file=sys.stderr, flush=True)
         return cache
 
@@ -390,7 +394,9 @@ class ResultCache:
         return self.results / f"{safe_path_component(self.identity(result))}.json"
 
     def archive(self, filename: str) -> Path:
-        return self.archives / filename
+        path = self.archives / filename
+        self._generated_archives.add(path)
+        return path
 
     def load(self, result: Result) -> Result | None:
         path = self.path(result)
@@ -465,6 +471,8 @@ class ResultCache:
 
     def cleanup(self) -> None:
         shutil.rmtree(self.root)
+        for path in self._generated_archives:
+            path.unlink(missing_ok=True)
         try:
             self.root.parent.rmdir()
         except OSError:
@@ -1353,9 +1361,11 @@ def _result_row(result: Result, highlights: set[str] | None = None) -> str:
     return f"| {result.archive_format} | {result.tool} | {memory} | {low} | {median} | {high} | {verified} | {result.status}{(': ' + detail) if detail else ''} |"
 
 
-def benchmark_temporary_directory() -> tempfile.TemporaryDirectory[str]:
-    """Create a benchmark-specific directory below the working directory's tmp."""
-    root = Path.cwd() / "tmp"
+def benchmark_temporary_directory(
+    extract_base: Path | None = None,
+) -> tempfile.TemporaryDirectory[str]:
+    """Create a benchmark-specific directory below the selected extract base."""
+    root = extract_base if extract_base is not None else Path.cwd() / "tmp"
     root.mkdir(parents=True, exist_ok=True)
     return tempfile.TemporaryDirectory(prefix="zar-archive-benchmark-", dir=root)
 
@@ -1369,6 +1379,9 @@ def benchmark(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     formats: Collection[str] | None = None,
     keep_cache: bool = False,
+    cache_base: Path | None = None,
+    extract_base: Path | None = None,
+    export_base: Path | None = None,
 ) -> int:
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
@@ -1392,7 +1405,13 @@ def benchmark(
         raise FileNotFoundError(f"source ZAR does not exist: {archive}")
 
     cache = ResultCache.create(
-        archive, repetitions, timeout, tools, formats=selected_formats
+        archive,
+        repetitions,
+        timeout,
+        tools,
+        formats=selected_formats,
+        cache_base=cache_base,
+        export_base=export_base,
     )
 
     def record(results: list[Result], result: Result) -> None:
@@ -1411,7 +1430,7 @@ def benchmark(
 
     create_results: list[Result] = []
     extract_results: list[Result] = []
-    with benchmark_temporary_directory() as temporary:
+    with benchmark_temporary_directory(extract_base) as temporary:
         work = Path(temporary)
         source_extract = work / "source"
         source_extract.mkdir()
@@ -1438,8 +1457,7 @@ def benchmark(
             flush=True,
         )
 
-        archive_root = cache.archives
-        rar_path = archive_root / "source.rar"
+        rar_path = cache.archive("source.rar")
         rar_ready = False
         if "rar" in selected_formats and "rar" in tools:
             report_progress("setup", 3, 3, "prepare untimed RAR fixture")
@@ -1489,7 +1507,7 @@ def benchmark(
                 )
                 continue
             creator_filename = "native" if tool_name.startswith("native:") else "zarc"
-            output = archive_root / f"source-{creator_filename}.{fmt}"
+            output = cache.archive(f"source-{creator_filename}.{fmt}")
             zarc_export = tool_name == "zarc" and fmt != "zar"
             cached = load_cached(result)
             if cached is not None:
@@ -1835,6 +1853,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--cache-base",
+        "--cache-dir",
+        dest="cache_base",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "base directory for .benchmark_extract_create "
+            "(default: current working directory)"
+        ),
+    )
+    parser.add_argument(
+        "--extract-base",
+        "--extract-dir",
+        dest="extract_base",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "parent directory for temporary source and extraction directories "
+            "(default: <current working directory>/tmp)"
+        ),
+    )
+    parser.add_argument(
+        "--export-base",
+        "--export-dir",
+        dest="export_base",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "parent directory for generated native and zarc export archives "
+            "(default: the result cache's archives directory)"
+        ),
+    )
+    parser.add_argument(
         "--keep-cache",
         action="store_true",
         help=(
@@ -1898,6 +1949,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=args.timeout,
             formats=selected_formats,
             keep_cache=args.keep_cache,
+            cache_base=(
+                args.cache_base.resolve() if args.cache_base is not None else None
+            ),
+            extract_base=(
+                args.extract_base.resolve() if args.extract_base is not None else None
+            ),
+            export_base=(
+                args.export_base.resolve() if args.export_base is not None else None
+            ),
         )
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"benchmark failed: {error}", file=sys.stderr, flush=True)

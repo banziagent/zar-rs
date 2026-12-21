@@ -105,6 +105,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertTrue((cwd / "tmp").is_dir())
 
+    def test_benchmark_temporary_directory_uses_custom_extract_base(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / "custom" / "extract"
+            with benchmark.benchmark_temporary_directory(base) as directory:
+                path = Path(directory)
+                self.assertEqual(path.parent, base)
+                self.assertTrue(path.is_dir())
+            self.assertFalse(path.exists())
+            self.assertTrue(base.is_dir())
+
     def test_result_cache_round_trip_filename_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             cache = benchmark.ResultCache(Path(temporary) / "run")
@@ -166,6 +176,51 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertNotEqual(zip_cache.root, tar_cache.root)
             zip_cache.cleanup()
             tar_cache.cleanup()
+
+    def test_result_cache_uses_custom_base(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "source.zar"
+            archive.write_bytes(b"archive")
+            base = root / "custom" / "cache"
+            with contextlib.redirect_stderr(io.StringIO()):
+                cache = benchmark.ResultCache.create(
+                    archive, 1, 10, {}, cache_base=base
+                )
+            self.assertEqual(
+                cache.root.parent, base / benchmark.RESULT_CACHE_DIRECTORY
+            )
+            self.assertTrue(cache.root.is_dir())
+            cache.cleanup()
+
+    def test_custom_export_base_cleanup_preserves_unrelated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            export = root / "custom" / "export"
+            archive = root / "source.zar"
+            archive.write_bytes(b"archive")
+            with contextlib.redirect_stderr(io.StringIO()):
+                cache = benchmark.ResultCache.create(
+                    archive,
+                    1,
+                    10,
+                    {},
+                    cache_base=root / "cache",
+                    export_base=export,
+                )
+            result = benchmark.Result("create", "tar", "native: tar", status="ok")
+            cache.store(result)
+            generated = cache.archive("source-native.tar")
+            generated.write_bytes(b"generated")
+            unrelated = export / "unrelated.txt"
+            unrelated.write_bytes(b"keep")
+
+            self.assertEqual(cache.archives, export)
+            cache.cleanup()
+            self.assertFalse(cache.root.exists())
+            self.assertFalse(generated.exists())
+            self.assertEqual(unrelated.read_bytes(), b"keep")
+            self.assertTrue(export.is_dir())
 
     def test_finish_result_cache_keep_flag_preserves_results_and_data(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -501,6 +556,52 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(benchmark.main(["--format", "zar"]), 0)
         self.assertTrue(run_benchmark.call_args_list[0].kwargs["keep_cache"])
         self.assertFalse(run_benchmark.call_args_list[1].kwargs["keep_cache"])
+
+    def test_main_forwards_base_paths_and_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = root / "cache"
+            extract = root / "extract"
+            export = root / "export"
+            tools = {"zarc": "/bin/zarc"}
+            with (
+                patch.object(benchmark, "locate_tools", return_value=tools),
+                patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                benchmark.main(
+                    [
+                        "--format",
+                        "zar",
+                        "--cache-base",
+                        str(cache),
+                        "--extract-base",
+                        str(extract),
+                        "--export-base",
+                        str(export),
+                    ]
+                )
+                benchmark.main(
+                    [
+                        "--format",
+                        "zar",
+                        "--cache-dir",
+                        str(cache),
+                        "--extract-dir",
+                        str(extract),
+                        "--export-dir",
+                        str(export),
+                    ]
+                )
+                benchmark.main(["--format", "zar"])
+
+            for call in run_benchmark.call_args_list[:2]:
+                self.assertEqual(call.kwargs["cache_base"], cache.resolve())
+                self.assertEqual(call.kwargs["extract_base"], extract.resolve())
+                self.assertEqual(call.kwargs["export_base"], export.resolve())
+            self.assertIsNone(run_benchmark.call_args_list[2].kwargs["cache_base"])
+            self.assertIsNone(run_benchmark.call_args_list[2].kwargs["extract_base"])
+            self.assertIsNone(run_benchmark.call_args_list[2].kwargs["export_base"])
 
     def test_timeout_is_validated_and_forwarded(self) -> None:
         with self.assertRaisesRegex(ValueError, "timeout must be greater than zero"):
