@@ -41,6 +41,9 @@ until a version is released.
   Export dialog. Supports error, rename/first/latest, skip, overwrite, and
   interactive ask behavior as applicable, with distinct skipped outcomes and
   policy-aware destination warnings. The legacy `--overwrite` flag remains supported.
+- Added interactive, keyboard-accessible legends to RAM charts in both benchmark
+  generators. Hovering or focusing a line or its legend entry highlights the pair
+  and dims unrelated series.
 
 ### Changed
 
@@ -50,6 +53,9 @@ until a version is released.
 - Moved the Flatpak manifest to `packaging/linux/io.github.brmmm3.Zarg.yml`
   with a root-level symlink and added `scripts/update_commit_hash.py` to refresh
   PKGBUILD and Flatpak source revisions from HEAD or a specified tag.
+- Table winner highlighting in both benchmark scripts is now calculated per
+  archive format. Extraction also groups by input producer, while archiver
+  comparisons group cache and encryption variants within each method.
 
 ### Optimized
 
@@ -79,6 +85,12 @@ until a version is released.
 - Fixed benchmark executable path resolution when creation commands use a
   different working directory and removed duplicate TGZ/TXZ benchmark cases by
   treating them as aliases of TAR.GZ and TAR.XZ.
+- Prevented benchmark hangs and disk exhaustion with closed subprocess stdin,
+  noninteractive RAR extraction, configurable `--timeout SECONDS`, free-space
+  checks, sanitized paths, immediate command logging, and failed-output cleanup.
+- Fixed Flatpak builds using a different commit from the requested tag. The
+  workflow now fetches the provided tag, peels annotated tags, and writes and
+  verifies the manifest tag and commit before building.
 
 ## 0.21.0 - 2026-12-12
 
