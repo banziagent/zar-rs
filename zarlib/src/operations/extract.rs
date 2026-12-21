@@ -1281,6 +1281,152 @@ pub fn extract_archive_with_source_passwords_progress_and_filters(
     )
 }
 
+struct DirectExtractionGuard {
+    destination: PathBuf,
+    existed: bool,
+    armed: bool,
+}
+
+impl DirectExtractionGuard {
+    fn new(destination: &Path, existed: bool) -> Self {
+        Self {
+            destination: destination.to_path_buf(),
+            existed,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DirectExtractionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.existed {
+            let _ = std::fs::remove_dir_all(&self.destination);
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.destination) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn direct_tar_destination(
+    destination: &Path,
+    options: ExtractionOptions<'_>,
+    filters: &FilterSet,
+    kind: ImportArchiveKind,
+) -> Result<Option<(PathBuf, bool)>, Box<dyn std::error::Error>> {
+    if !matches!(
+        kind,
+        ImportArchiveKind::Tar
+            | ImportArchiveKind::TarBzip2
+            | ImportArchiveKind::TarGz
+            | ImportArchiveKind::TarXz
+            | ImportArchiveKind::TarLzma
+            | ImportArchiveKind::TarZstd
+    ) || options.dry_run
+        || options.restore_metadata
+        || options.restore_symlinks
+        || options.restore_devices
+        || options.strip_top_level
+        || options.collision_policy != CollisionPolicy::Error
+        || !filters.is_unrestricted()
+    {
+        return Ok(None);
+    }
+    let existed = match std::fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || std::fs::read_dir(destination)?.next().is_some() {
+                return Ok(None);
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_destination_directory(destination)?;
+            false
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some((destination.canonicalize()?, existed)))
+}
+
+fn finish_direct_tar_extraction(
+    destination: &Path,
+    entries: Vec<super::pipeline::TreeEntry>,
+    progress: &ProgressReporter<'_>,
+    mut guard: Option<DirectExtractionGuard>,
+) -> Result<ExtractionPlan, Box<dyn std::error::Error>> {
+    let mut toc = Toc::default();
+    let mut changes = Vec::with_capacity(entries.len());
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0_u64;
+    for entry in entries {
+        progress.check_cancelled()?;
+        let super::pipeline::TreeEntry {
+            archive_path,
+            kind,
+            size,
+            ..
+        } = entry;
+        let path = ArchivePath::new(archive_path)?;
+        let target = path
+            .as_str()
+            .split('/')
+            .fold(destination.to_path_buf(), |path, component| {
+                path.join(component)
+            });
+        match kind {
+            TreeEntryKind::Directory => {
+                changes.push(crate::TocChange::PutDirectory { path });
+                directories.push(target);
+            }
+            TreeEntryKind::File => {
+                let entry = FileEntry::new(size, if size == 0 { Vec::new() } else { vec![1] })?;
+                total_bytes = total_bytes
+                    .checked_add(size)
+                    .ok_or("archive size overflow")?;
+                changes.push(crate::TocChange::PutFile {
+                    path,
+                    entry: entry.clone(),
+                });
+                files.push((target, entry, ExtractedKind::File));
+            }
+            _ => {}
+        }
+    }
+    toc.apply_commit(&changes)?;
+    let summary = InputSummary {
+        files: files.len() as u64,
+        directories: directories.len() as u64,
+        total_bytes,
+        ..InputSummary::default()
+    };
+    progress.extraction_summary(&summary);
+    if let Some(guard) = guard.as_mut() {
+        guard.disarm();
+    }
+    Ok(ExtractionPlan {
+        toc,
+        directories,
+        files,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_external_archive(
     archive: &Path,
@@ -1297,10 +1443,15 @@ fn extract_external_archive(
     }
     let progress = ProgressReporter::new(callback);
     progress.check_cancelled()?;
-    #[cfg(not(target_os = "wasi"))]
-    let temporary = tempfile::tempdir()?;
-    #[cfg(target_os = "wasi")]
-    let temporary = {
+    let direct = direct_tar_destination(destination, options, filters, kind)?;
+    let direct_tar = direct.is_some();
+    let (_temporary, temporary_root, direct_guard) = if let Some((root, existed)) = direct {
+        (
+            None,
+            root,
+            Some(DirectExtractionGuard::new(destination, existed)),
+        )
+    } else {
         let parent = destination
             .ancestors()
             .map(|path| {
@@ -1312,11 +1463,12 @@ fn extract_external_archive(
             })
             .find(|path| path.is_dir())
             .ok_or("no accessible directory for temporary extraction files")?;
-        tempfile::Builder::new()
+        let temporary = tempfile::Builder::new()
             .prefix(".zar-extract-")
-            .tempdir_in(parent)?
+            .tempdir_in(parent)?;
+        let root = temporary.path().canonicalize()?;
+        (Some(temporary), root, None)
     };
-    let temporary_root = temporary.path().canonicalize()?;
     progress.set_message("Unpacking archive");
     let mut special_entries = Vec::new();
     let tar_metadata = match kind {
@@ -1420,10 +1572,32 @@ fn extract_external_archive(
     };
 
     progress.check_cancelled()?;
-    let mut entries = scan_tree(&temporary_root, "")?;
-    entries.extend(special_entries);
-    if let Some(tar_metadata) = tar_metadata {
-        tar_metadata.apply_to_tree_entries(&mut entries);
+    let entries = if let Some(tar_metadata) = tar_metadata {
+        tar_metadata.into_tree_entries().0
+    } else {
+        let mut entries = scan_tree(&temporary_root, "")?;
+        entries.extend(special_entries);
+        entries
+    };
+    let entries = if direct_tar {
+        let mut retained = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if matches!(&entry.kind, TreeEntryKind::Symlink { .. }) {
+                match std::fs::remove_file(&entry.source_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                retained.push(entry);
+            }
+        }
+        retained
+    } else {
+        entries
+    };
+    if direct_tar {
+        return finish_direct_tar_extraction(destination, entries, &progress, direct_guard);
     }
     let entries = filter_tree_entries(entries, filters);
     progress.check_cancelled()?;
@@ -1661,6 +1835,20 @@ fn extract_external_archive(
     }
     let copy_file = |(_, target, source_path, size): &(ArchivePath, PathBuf, PathBuf, u64)|
      -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !target.exists() || options.existing_policy == ExistingPolicy::Overwrite {
+            if target.exists() {
+                std::fs::remove_file(target)?;
+            }
+            match std::fs::rename(source_path, target) {
+                Ok(()) => {
+                    progress.inc(*size);
+                    progress.inc(1);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let mut input = BufReader::new(File::open(source_path)?);
         let mut output =
             match create_extraction_file(destination, target, options.existing_policy) {
@@ -7637,5 +7825,172 @@ mod tests {
                 b"existing"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_tar_extraction_preserves_files_and_cleans_errors() {
+        fn append_file<W: Write>(archive: &mut tar::Builder<W>, path: &str, contents: &[u8]) {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(path).unwrap();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append(&header, contents).unwrap();
+        }
+
+        fn append_link<W: Write>(
+            archive: &mut tar::Builder<W>,
+            kind: tar::EntryType,
+            path: &str,
+            target: &str,
+        ) {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_path(path).unwrap();
+            header.set_link_name(target).unwrap();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            archive.append(&header, io::empty()).unwrap();
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("valid.tar");
+        let mut builder = tar::Builder::new(File::create(&valid).unwrap());
+        append_file(&mut builder, "nested/data.txt", b"payload");
+        append_link(
+            &mut builder,
+            tar::EntryType::Symlink,
+            "nested/link",
+            "data.txt",
+        );
+        append_link(
+            &mut builder,
+            tar::EntryType::Link,
+            "nested/hard",
+            "nested/data.txt",
+        );
+        builder.finish().unwrap();
+
+        let duplicate = directory.path().join("duplicate.tar");
+        let mut builder = tar::Builder::new(File::create(&duplicate).unwrap());
+        append_file(&mut builder, "duplicate.txt", b"first");
+        append_file(&mut builder, "duplicate.txt", b"second");
+        builder.finish().unwrap();
+
+        let options = || ExtractionOptions {
+            dry_run: false,
+            to: None,
+            collision_policy: CollisionPolicy::Error,
+            existing_policy: ExistingPolicy::Error,
+            restore_metadata: false,
+            restore_symlinks: false,
+            allow_external_link_targets: false,
+            restore_devices: false,
+            strip_top_level: false,
+        };
+        for (name, existing) in [("new", false), ("empty", true)] {
+            let destination = directory.path().join(name);
+            if existing {
+                std::fs::create_dir(&destination).unwrap();
+            }
+            let plan = extract_archive_with_progress_and_filters(
+                valid.to_str().unwrap(),
+                &destination,
+                options(),
+                None,
+                None,
+                &FilterSet::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(destination.join("nested/data.txt")).unwrap(),
+                b"payload"
+            );
+            assert_eq!(
+                std::fs::read(destination.join("nested/hard")).unwrap(),
+                b"payload"
+            );
+            assert!(!destination.join("nested/link").exists());
+            assert!(plan.directories.contains(&destination.join("nested")));
+        }
+
+        for (name, existing) in [("error-new", false), ("error-empty", true)] {
+            let destination = directory.path().join(name);
+            if existing {
+                std::fs::create_dir(&destination).unwrap();
+            }
+            assert!(
+                extract_archive_with_progress_and_filters(
+                    duplicate.to_str().unwrap(),
+                    &destination,
+                    options(),
+                    None,
+                    None,
+                    &FilterSet::default(),
+                )
+                .is_err()
+            );
+            if existing {
+                assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+            } else {
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tar_destination_rejects_nonempty_and_restored_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = ExtractionOptions {
+            dry_run: false,
+            to: None,
+            collision_policy: CollisionPolicy::Error,
+            existing_policy: ExistingPolicy::Error,
+            restore_metadata: false,
+            restore_symlinks: false,
+            allow_external_link_targets: false,
+            restore_devices: false,
+            strip_top_level: false,
+        };
+        let destination = directory.path().join("out");
+        assert!(
+            direct_tar_destination(
+                &destination,
+                options,
+                &FilterSet::default(),
+                ImportArchiveKind::Tar,
+            )
+            .unwrap()
+            .is_some()
+        );
+        std::fs::write(destination.join("keep"), b"existing").unwrap();
+        assert!(
+            direct_tar_destination(
+                &destination,
+                options,
+                &FilterSet::default(),
+                ImportArchiveKind::Tar,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let links = directory.path().join("links");
+        assert!(
+            direct_tar_destination(
+                &links,
+                ExtractionOptions {
+                    restore_symlinks: true,
+                    ..options
+                },
+                &FilterSet::default(),
+                ImportArchiveKind::Tar,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!links.exists());
     }
 }

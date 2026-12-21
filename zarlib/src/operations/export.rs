@@ -3048,16 +3048,22 @@ fn read_export_file_chunks(
 ) {
     let result = (|| {
         let mut source = File::open(path)?;
+        if size == 0 {
+            return Ok(());
+        }
         let mut reader = ProgressReader::new(&mut source, progress);
         let chunk_size = usize::try_from(size).map_or(EXPORT_READ_CHUNK_SIZE, |size| {
             size.clamp(1, EXPORT_READ_CHUNK_SIZE)
         });
-        loop {
-            let mut chunk = vec![0; chunk_size];
+        let mut remaining = size;
+        while remaining > 0 {
+            let request = remaining.min(chunk_size as u64) as usize;
+            let mut chunk = vec![0; request];
             let length = reader.read(&mut chunk)?;
             if length == 0 {
                 break;
             }
+            remaining -= length as u64;
             chunk.truncate(length);
             if sender.send(Ok(chunk)).is_err() {
                 return Ok(());
@@ -3106,7 +3112,7 @@ struct ExportReadJob<'a> {
 
 #[cfg(not(target_os = "wasi"))]
 struct ExportReaderPool<'a> {
-    jobs: SyncSender<ExportReadJob<'a>>,
+    jobs: crossbeam_channel::Sender<ExportReadJob<'a>>,
     progress: Option<&'a dyn Progress>,
     workers: usize,
 }
@@ -3140,19 +3146,12 @@ fn with_export_reader_pool<T>(
 ) -> Result<T, Box<dyn std::error::Error>> {
     let workers = workers.max(1);
     std::thread::scope(|scope| {
-        let (sender, receiver) = mpsc::sync_channel::<ExportReadJob<'_>>(EXPORT_READ_MAX_JOBS);
-        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        let (sender, receiver) =
+            crossbeam_channel::bounded::<ExportReadJob<'_>>(EXPORT_READ_MAX_JOBS);
         for _ in 0..workers {
-            let receiver = std::sync::Arc::clone(&receiver);
+            let receiver = receiver.clone();
             scope.spawn(move || {
-                loop {
-                    let job = receiver
-                        .lock()
-                        .ok()
-                        .and_then(|receiver| receiver.recv().ok());
-                    let Some(job) = job else {
-                        break;
-                    };
+                while let Ok(job) = receiver.recv() {
                     read_export_file_chunks(&job.path, job.size, job.progress, job.sender);
                 }
             });

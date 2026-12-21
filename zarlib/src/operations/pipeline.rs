@@ -240,6 +240,7 @@ pub fn scan_tree(
                 continue;
             }
             let source_path = source.join(&relative);
+            #[cfg(not(unix))]
             let metadata = std::fs::symlink_metadata(&source_path)?;
             let archive_path = if prefix.is_empty() {
                 relative
@@ -247,6 +248,9 @@ pub fn scan_tree(
                 format!("{prefix}/{relative}")
             };
 
+            #[cfg(unix)]
+            let kind = classify_scanned_unix_entry(&source_path, ext)?;
+            #[cfg(not(unix))]
             let kind = classify_scanned_entry(
                 &source_path,
                 &metadata,
@@ -254,15 +258,27 @@ pub fn scan_tree(
                 ext.is_dir,
                 ext.is_file,
             )?;
+            #[cfg(unix)]
+            let (modified, created, accessed) = (
+                ext.st_mtime.and_then(system_time_unix_millis),
+                ext.st_btime.and_then(system_time_unix_millis),
+                ext.st_atime.and_then(system_time_unix_millis),
+            );
+            #[cfg(not(unix))]
+            let (modified, created, accessed) = (
+                modified_unix_millis(&metadata),
+                created_unix_millis(&metadata),
+                accessed_unix_millis(&metadata),
+            );
 
             entries.push(TreeEntry {
                 archive_path,
                 source_path,
                 kind,
                 size: ext.st_size,
-                modified_unix_millis: modified_unix_millis(&metadata),
-                created_unix_millis: created_unix_millis(&metadata),
-                accessed_unix_millis: accessed_unix_millis(&metadata),
+                modified_unix_millis: modified,
+                created_unix_millis: created,
+                accessed_unix_millis: accessed,
                 archive_metadata: None,
             });
         }
@@ -468,6 +484,49 @@ fn classify_scanned_entry(
         {
             Ok(TreeEntryKind::Unsupported)
         }
+    }
+}
+
+#[cfg(unix)]
+fn classify_scanned_unix_entry(
+    source: &Path,
+    entry: &scandir::DirEntryExt,
+) -> Result<TreeEntryKind, Box<dyn std::error::Error>> {
+    if entry.is_symlink {
+        let target = std::fs::read_link(source)
+            .map_err(|error| format!("cannot read symlink {}: {error}", source.display()))?;
+        let target = target
+            .to_str()
+            .ok_or("symbolic-link target is not valid UTF-8")?
+            .to_owned();
+        if target.is_empty() || target.as_bytes().contains(&0) {
+            return Err("symbolic-link target is empty or contains NUL".into());
+        }
+        return Ok(TreeEntryKind::Symlink { target });
+    }
+    if entry.is_dir {
+        return Ok(TreeEntryKind::Directory);
+    }
+    if entry.is_file {
+        return Ok(TreeEntryKind::File);
+    }
+    match entry.st_mode & libc::S_IFMT {
+        libc::S_IFSOCK => Ok(TreeEntryKind::UnixSocket),
+        libc::S_IFIFO => Ok(TreeEntryKind::NamedPipe),
+        libc::S_IFCHR | libc::S_IFBLK => {
+            let kind = if entry.st_mode & libc::S_IFMT == libc::S_IFCHR {
+                DeviceKind::Character
+            } else {
+                DeviceKind::Block
+            };
+            let rdev = entry.st_rdev;
+            Ok(TreeEntryKind::Device {
+                kind,
+                major: libc::major(rdev) as u32,
+                minor: libc::minor(rdev) as u32,
+            })
+        }
+        _ => Ok(TreeEntryKind::Unsupported),
     }
 }
 

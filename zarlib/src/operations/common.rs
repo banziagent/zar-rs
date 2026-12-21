@@ -715,7 +715,7 @@ pub(crate) fn unix_millis_to_system_time(millis: i64) -> Option<std::time::Syste
     }
 }
 
-fn system_time_unix_millis(time: std::time::SystemTime) -> Option<i64> {
+pub(crate) fn system_time_unix_millis(time: std::time::SystemTime) -> Option<i64> {
     let millis = match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => i128::try_from(duration.as_millis()).ok()?,
         Err(error) => -(error.duration().as_millis() as i128),

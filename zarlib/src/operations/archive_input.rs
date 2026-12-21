@@ -7,13 +7,15 @@ use sevenz_turbo::{ArchiveReader, Password};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 use zip::ZipArchive;
 
 const MAX_IMPORTED_LINK_DATA: u64 = 16 * 1024;
+const TAR_READ_BUFFER_SIZE: usize = 1024 * 1024;
+const TAR_COPY_BUFFER_SIZE: u64 = 128 * 1024;
 
 /// Passwords for encrypted ZIP, 7z, and RAR source archives, keyed by input path.
 ///
@@ -57,6 +59,7 @@ pub(super) struct TarImportMetadata {
     entries: HashMap<String, EntryMetadata>,
     warnings: Vec<String>,
     special_entries: Vec<TreeEntry>,
+    tree_entries: Vec<TreeEntry>,
 }
 
 impl TarImportMetadata {
@@ -71,6 +74,12 @@ impl TarImportMetadata {
         }
         entries.extend(self.special_entries);
         self.warnings
+    }
+
+    pub(super) fn into_tree_entries(mut self) -> (Vec<TreeEntry>, Vec<String>) {
+        let mut entries = std::mem::take(&mut self.tree_entries);
+        let warnings = self.apply_to_tree_entries(&mut entries);
+        (entries, warnings)
     }
 }
 
@@ -254,11 +263,15 @@ pub(super) fn scan_input_paths_in_folder_with_passwords(
                 )
                 .map(|()| None)?,
             };
-            let mut scanned_entries = scan_tree(&temporary_root, "")?;
-            scanned_entries.extend(special_entries);
-            if let Some(tar_metadata) = tar_metadata {
-                warnings.extend(tar_metadata.apply_to_tree_entries(&mut scanned_entries));
-            }
+            let scanned_entries = if let Some(tar_metadata) = tar_metadata {
+                let (entries, metadata_warnings) = tar_metadata.into_tree_entries();
+                warnings.extend(metadata_warnings);
+                entries
+            } else {
+                let mut entries = scan_tree(&temporary_root, "")?;
+                entries.extend(special_entries);
+                entries
+            };
             progress.check_cancelled()?;
             entries.extend(scanned_entries);
             temporary_roots.push(temporary_root);
@@ -1262,18 +1275,40 @@ pub(super) fn extract_7z_with_password(
     Ok(special_entries)
 }
 
+fn copy_tar_entry<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    size: u64,
+    progress: &ProgressReporter<'_>,
+) -> io::Result<u64> {
+    let mut buffer = vec![0; size.clamp(1, TAR_COPY_BUFFER_SIZE) as usize];
+    let mut copied = 0_u64;
+    while copied < size {
+        progress.check_cancelled()?;
+        let request = (size - copied).min(buffer.len() as u64) as usize;
+        let count = reader.read(&mut buffer[..request])?;
+        if count == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..count])?;
+        copied += count as u64;
+    }
+    Ok(copied)
+}
+
 pub(super) fn extract_tar<R: Read>(
     source: R,
     destination: &Path,
     progress: &ProgressReporter<'_>,
 ) -> Result<TarImportMetadata, Box<dyn std::error::Error>> {
-    let mut archive = tar::Archive::new(source);
+    let mut archive = tar::Archive::new(BufReader::with_capacity(TAR_READ_BUFFER_SIZE, source));
     let mut symbolic_links = Vec::new();
     let mut hard_links = Vec::new();
     let mut created_directories = HashSet::new();
     let mut global_pax = HashMap::new();
     let mut metadata = HashMap::new();
     let mut special_entries = Vec::new();
+    let mut tree_entries = Vec::new();
     let mut unsupported_pax_fields = HashSet::new();
     for result in archive.entries()? {
         progress.check_cancelled()?;
@@ -1406,6 +1441,18 @@ pub(super) fn extract_tar<R: Read>(
             if target.is_empty() || target.as_bytes().contains(&0) {
                 return Err("TAR symbolic-link target is empty or contains NUL".into());
             }
+            tree_entries.push(TreeEntry {
+                archive_path: archive_path.as_str().to_owned(),
+                source_path: destination_path.clone(),
+                kind: TreeEntryKind::Symlink {
+                    target: target.clone(),
+                },
+                size: 0,
+                modified_unix_millis: entry_metadata.modified_unix_millis,
+                created_unix_millis: entry_metadata.created_unix_millis,
+                accessed_unix_millis: entry_metadata.accessed_unix_millis,
+                archive_metadata: None,
+            });
             symbolic_links.push((destination_path, target, entry_name));
             metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
@@ -1420,10 +1467,21 @@ pub(super) fn extract_tar<R: Read>(
             }
             let target_path =
                 tar_archive_path(&target, false)?.ok_or("TAR hard link has an empty target")?;
+            let tree_entry = TreeEntry {
+                archive_path: archive_path.as_str().to_owned(),
+                source_path: destination_path.clone(),
+                kind: TreeEntryKind::File,
+                size: 0,
+                modified_unix_millis: entry_metadata.modified_unix_millis,
+                created_unix_millis: entry_metadata.created_unix_millis,
+                accessed_unix_millis: entry_metadata.accessed_unix_millis,
+                archive_metadata: None,
+            };
             hard_links.push((
                 destination_path,
                 destination.join(target_path.as_str()),
                 entry_name,
+                tree_entry,
             ));
             metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
@@ -1457,6 +1515,16 @@ pub(super) fn extract_tar<R: Read>(
 
         if is_directory {
             ensure_cached_directory(&destination_path, &mut created_directories)?;
+            tree_entries.push(TreeEntry {
+                archive_path: archive_path.as_str().to_owned(),
+                source_path: destination_path.clone(),
+                kind: TreeEntryKind::Directory,
+                size: 0,
+                modified_unix_millis: entry_metadata.modified_unix_millis,
+                created_unix_millis: entry_metadata.created_unix_millis,
+                accessed_unix_millis: entry_metadata.accessed_unix_millis,
+                archive_metadata: None,
+            });
             metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
             continue;
         }
@@ -1474,14 +1542,25 @@ pub(super) fn extract_tar<R: Read>(
                     "cannot create TAR entry {entry_name:?} without overwriting another entry: {error}"
                 )
             })?;
-        let copied = copy_interruptibly(&mut entry, &mut output, progress)?;
-        if copied != entry.size() {
+        let entry_size = entry.size();
+        let copied = copy_tar_entry(&mut entry, &mut output, entry_size, progress)?;
+        if copied != entry_size {
             return Err(format!(
                 "TAR entry {entry_name:?} contained {copied} bytes, expected {}",
-                entry.size()
+                entry_size
             )
             .into());
         }
+        tree_entries.push(TreeEntry {
+            archive_path: archive_path.as_str().to_owned(),
+            source_path: destination_path.clone(),
+            kind: TreeEntryKind::File,
+            size: entry_size,
+            modified_unix_millis: entry_metadata.modified_unix_millis,
+            created_unix_millis: entry_metadata.created_unix_millis,
+            accessed_unix_millis: entry_metadata.accessed_unix_millis,
+            archive_metadata: None,
+        });
         metadata.insert(archive_path.as_str().to_owned(), entry_metadata);
     }
 
@@ -1489,7 +1568,7 @@ pub(super) fn extract_tar<R: Read>(
         progress.check_cancelled()?;
         let mut unresolved = Vec::new();
         let mut linked_any = false;
-        for (link_path, target_path, entry_name) in hard_links {
+        for (link_path, target_path, entry_name, mut tree_entry) in hard_links {
             match std::fs::symlink_metadata(&target_path) {
                 Ok(metadata) if metadata.file_type().is_file() => {
                     ensure_tar_parent_directories(destination, &link_path)?;
@@ -1498,6 +1577,8 @@ pub(super) fn extract_tar<R: Read>(
                             "cannot create TAR hard link {entry_name:?} without overwriting another entry: {error}"
                         )
                     })?;
+                    tree_entry.size = metadata.len();
+                    tree_entries.push(tree_entry);
                     linked_any = true;
                 }
                 Ok(_) => {
@@ -1508,13 +1589,13 @@ pub(super) fn extract_tar<R: Read>(
                     .into());
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    unresolved.push((link_path, target_path, entry_name));
+                    unresolved.push((link_path, target_path, entry_name, tree_entry));
                 }
                 Err(error) => return Err(error.into()),
             }
         }
         if !unresolved.is_empty() && !linked_any {
-            let (_, target_path, entry_name) = &unresolved[0];
+            let (_, target_path, entry_name, _) = &unresolved[0];
             return Err(format!(
                 "TAR hard link {entry_name:?} has no regular-file target: {}",
                 target_path.display()
@@ -1539,11 +1620,44 @@ pub(super) fn extract_tar<R: Read>(
         })
         .collect::<Vec<_>>();
     warnings.sort();
+    let tree_entries = complete_tar_tree_entries(destination, tree_entries, &special_entries);
     Ok(TarImportMetadata {
         entries: metadata,
         warnings,
         special_entries,
+        tree_entries,
     })
+}
+
+fn complete_tar_tree_entries(
+    destination: &Path,
+    entries: Vec<TreeEntry>,
+    special_entries: &[TreeEntry],
+) -> Vec<TreeEntry> {
+    let mut by_path = std::collections::BTreeMap::new();
+    for entry in entries.iter().chain(special_entries) {
+        let mut parent = entry
+            .archive_path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent);
+        while let Some(path) = parent {
+            by_path.entry(path.to_owned()).or_insert_with(|| TreeEntry {
+                archive_path: path.to_owned(),
+                source_path: destination.join(path),
+                kind: TreeEntryKind::Directory,
+                size: 0,
+                modified_unix_millis: None,
+                created_unix_millis: None,
+                accessed_unix_millis: None,
+                archive_metadata: None,
+            });
+            parent = path.rsplit_once('/').map(|(parent, _)| parent);
+        }
+    }
+    for entry in entries {
+        by_path.insert(entry.archive_path.clone(), entry);
+    }
+    by_path.into_values().collect()
 }
 
 fn read_pax_records<R: Read>(
@@ -3406,6 +3520,7 @@ mod helper_coverage_tests {
             entries: HashMap::from([("file".to_owned(), metadata)]),
             warnings: vec!["warning".to_owned()],
             special_entries: vec![extra],
+            tree_entries: Vec::new(),
         };
         let mut entries = vec![TreeEntry {
             archive_path: "file".to_owned(),
