@@ -10,9 +10,10 @@ suite for extractor comparison. Extraction is checked against the source
 tree's regular-file paths and sizes after each timed run. Timings are wall-clock
 measurements; cache state is not forcibly changed. Process-tree RSS, CPU time,
 and device I/O counters are sampled where supported. In addition to Markdown and
-SVG reports, the script writes a standalone interactive HTML report with archive
-filtering and resource timelines. Use `--format` or `--formats` with repeated or
-comma-separated names to benchmark only selected archive formats.
+SVG reports, the script writes a mergeable interactive HTML report with machine,
+testdata and archive filters, system/tool details, and resource timelines. Use
+`--format` or `--formats` with repeated or comma-separated names to benchmark only
+selected archive formats.
 """
 
 from __future__ import annotations
@@ -76,6 +77,8 @@ DEFAULT_TIMEOUT_SECONDS = 7200.0
 DISK_SPACE_MARGIN_BYTES = 64 * MIB
 RESULT_CACHE_SCHEMA = 2
 RESULT_CACHE_DIRECTORY = ".benchmark_extract_create"
+WEB_REPORT_SCHEMA = 1
+WEB_REPORT_FILENAME = "benchmark-extract-create.html"
 
 
 def normalize_formats(formats: Collection[str] | None) -> tuple[str, ...]:
@@ -529,6 +532,7 @@ class ResultCache:
         self.results = root / "results"
         self.archives = export_base if export_base is not None else root / "archives"
         self._generated_archives: set[Path] = set()
+        self.archive_sha256: str | None = None
         self.results.mkdir(parents=True, exist_ok=True)
         self.archives.mkdir(parents=True, exist_ok=True)
 
@@ -545,10 +549,11 @@ class ResultCache:
         export_base: Path | None = None,
     ) -> ResultCache:
         archive = archive.resolve()
+        archive_sha256 = file_sha256(archive)
         metadata = {
             "schema": RESULT_CACHE_SCHEMA,
             "script_sha256": file_sha256(Path(__file__).resolve()),
-            "archive_sha256": file_sha256(archive),
+            "archive_sha256": archive_sha256,
             "archive_size": archive.stat().st_size,
             "repetitions": repetitions,
             "timeout": timeout,
@@ -567,6 +572,7 @@ class ResultCache:
         base = cache_base if cache_base is not None else Path.cwd()
         root = base / RESULT_CACHE_DIRECTORY / name
         cache = cls(root, export_base=export_base)
+        cache.archive_sha256 = archive_sha256
         print(f"Result cache: {root}", file=sys.stderr, flush=True)
         return cache
 
@@ -1043,6 +1049,256 @@ def tool_version(executable: str, args: Sequence[str]) -> str:
     return lines[0] if lines else f"exit {result.returncode}"
 
 
+def _read_key_value_file(path: Path) -> dict[str, str]:
+    """Read colon- or equals-separated system information when available."""
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        separator = "=" if "=" in line else ":" if ":" in line else None
+        if separator is None:
+            continue
+        key, value = line.split(separator, 1)
+        key = key.strip()
+        if key and key not in values:
+            values[key] = value.strip().strip("\"'")
+    return values
+
+
+def operating_system_information() -> dict[str, object]:
+    """Return portable OS name, version, and detailed kernel information."""
+    system = platform.system() or "Unknown"
+    information: dict[str, object] = {
+        "family": system,
+        "name": system,
+        "version": platform.release(),
+        "pretty_name": platform.platform(),
+        "kernel_name": system,
+        "kernel": platform.release(),
+        "kernel_version": platform.version(),
+        "architecture": platform.machine(),
+        "platform": platform.platform(),
+    }
+    if system == "Linux":
+        release = _read_key_value_file(Path("/etc/os-release"))
+        information.update(
+            {
+                "name": release.get("NAME", system),
+                "version": release.get(
+                    "VERSION_ID", release.get("VERSION", platform.release())
+                ),
+                "pretty_name": release.get("PRETTY_NAME", platform.platform()),
+                "kernel_name": "Linux",
+            }
+        )
+    elif system == "Windows":
+        release, version, _service_pack, _edition = platform.win32_ver()
+        information.update(
+            {
+                "name": "Windows",
+                "version": version or release,
+                "pretty_name": " ".join(
+                    part for part in ("Windows", release, version) if part
+                ),
+                "kernel_name": "Windows NT",
+                "edition": platform.win32_edition(),
+            }
+        )
+    elif system == "Darwin":
+        release, version_info, _machine = platform.mac_ver()
+        information.update(
+            {
+                "name": "macOS",
+                "version": release,
+                "pretty_name": f"macOS {release} {version_info}".strip(),
+                "kernel_name": "Darwin",
+            }
+        )
+    return information
+
+
+def cpu_information() -> dict[str, object]:
+    """Return CPU model, topology, frequency, and virtualization details."""
+    proc = _read_key_value_file(Path("/proc/cpuinfo"))
+    frequency: dict[str, float] | None = None
+    try:
+        current = psutil.cpu_freq()
+        if current is not None:
+            frequency = {
+                "current_mhz": current.current,
+                "min_mhz": current.min,
+                "max_mhz": current.max,
+            }
+    except (OSError, AttributeError, NotImplementedError):
+        pass
+    flags = set(proc.get("flags", "").split())
+    if "vmx" in flags:
+        virtualization = "Intel VT-x"
+    elif "svm" in flags:
+        virtualization = "AMD-V"
+    else:
+        virtualization = "None detected" if flags else "Unknown"
+    return {
+        "model": proc.get("model name")
+        or platform.processor()
+        or platform.machine()
+        or "Unknown CPU",
+        "vendor": proc.get("vendor_id", "Unknown"),
+        "architecture": platform.machine() or "Unknown",
+        "logical_cpus": os.cpu_count(),
+        "physical_cores": psutil.cpu_count(logical=False),
+        "frequency": frequency,
+        "cache": proc.get("cache size"),
+        "family": proc.get("cpu family"),
+        "model_id": proc.get("model"),
+        "stepping": proc.get("stepping"),
+        "microcode": proc.get("microcode"),
+        "virtualization": virtualization,
+    }
+
+
+def _existing_path(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    while not resolved.exists() and resolved.parent != resolved:
+        resolved = resolved.parent
+    return resolved
+
+
+def filesystem_information(paths: Sequence[Path]) -> list[dict[str, object]]:
+    """Describe the filesystems containing the supplied benchmark paths."""
+    try:
+        partitions = psutil.disk_partitions(all=False)
+    except OSError:
+        partitions = []
+    grouped: dict[tuple[str, str, str], dict[str, object]] = {}
+    for supplied in paths or (Path.cwd(),):
+        path = _existing_path(supplied)
+        match = None
+        match_mountpoint = None
+        for partition in partitions:
+            mountpoint = Path(partition.mountpoint).resolve()
+            try:
+                path.relative_to(mountpoint)
+            except ValueError:
+                continue
+            if match_mountpoint is None or len(str(mountpoint)) > len(
+                str(match_mountpoint)
+            ):
+                match = partition
+                match_mountpoint = mountpoint
+        if match is not None:
+            key = (match.mountpoint, match.fstype, match.device)
+            mountpoint = match.mountpoint
+            filesystem_type = match.fstype or "unknown"
+            device = match.device
+        else:
+            mountpoint = str(path.anchor or path.parent)
+            filesystem_type = "unknown"
+            device = ""
+            key = (mountpoint, filesystem_type, device)
+        entry = grouped.setdefault(
+            key,
+            {
+                "mountpoint": mountpoint,
+                "type": filesystem_type,
+                "device": device,
+                "paths": [],
+            },
+        )
+        paths_value = entry["paths"]
+        assert isinstance(paths_value, list)
+        paths_value.append(str(path))
+    filesystems = sorted(grouped.values(), key=lambda entry: str(entry["mountpoint"]))
+    for entry in filesystems:
+        paths_value = entry["paths"]
+        assert isinstance(paths_value, list)
+        entry["paths"] = sorted(set(paths_value))
+        try:
+            usage = shutil.disk_usage(paths_value[0])
+            entry["total_bytes"] = usage.total
+            entry["free_bytes"] = usage.free
+        except OSError:
+            entry["total_bytes"] = None
+            entry["free_bytes"] = None
+    return filesystems
+
+
+def machine_information(paths: Sequence[Path]) -> dict[str, object]:
+    """Return a stable machine type defined by CPU, OS, and filesystem type."""
+    cpu = cpu_information()
+    os_info = operating_system_information()
+    filesystems = filesystem_information(paths)
+    identity = {
+        "cpu": {
+            key: cpu.get(key)
+            for key in (
+                "model",
+                "vendor",
+                "architecture",
+                "logical_cpus",
+                "physical_cores",
+            )
+        },
+        "os": {
+            key: os_info.get(key)
+            for key in (
+                "family",
+                "name",
+                "version",
+                "kernel_name",
+                "kernel",
+                "kernel_version",
+                "architecture",
+            )
+        },
+        "filesystems": sorted({str(entry["type"]) for entry in filesystems}),
+    }
+    encoded = json.dumps(identity, sort_keys=True, default=str).encode()
+    machine_id = hashlib.sha256(encoded).hexdigest()[:16]
+    filesystem_types = ", ".join(identity["filesystems"]) or "unknown"
+    label = f"{cpu['model']} · {os_info['pretty_name']} · {filesystem_types}"
+    return {
+        "id": machine_id,
+        "label": label,
+        "cpu": cpu,
+        "os": os_info,
+        "filesystems": filesystems,
+    }
+
+
+def testdata_information(
+    archive: Path,
+    source_manifest: dict[str, int],
+    archive_sha256: str | None = None,
+) -> dict[str, object]:
+    """Return a content-addressed identity and details for the used testdata."""
+    archive = archive.resolve()
+    digest = archive_sha256 or file_sha256(archive)
+    return {
+        "id": digest[:16],
+        "name": archive.name,
+        "archive": str(archive),
+        "archiveBytes": archive.stat().st_size,
+        "sha256": digest,
+        "sourceFiles": len(source_manifest),
+    }
+
+
+def used_tool_information(
+    tools: dict[str, str], formats: Collection[str] | None
+) -> dict[str, object]:
+    """Return paths and versions for tools used by the selected formats."""
+    selected = normalize_formats(formats)
+    names = set(required_tools(selected))
+    if "rar" in selected and "unrar" in tools:
+        names.add("unrar")
+    return tool_cache_metadata(
+        {name: executable for name, executable in tools.items() if name in names}
+    )
+
+
 def create_rar_fixture(
     source: Path,
     output: Path,
@@ -1471,12 +1727,56 @@ def _web_result_data(result: Result) -> dict[str, object]:
     }
 
 
+def _load_web_payload(
+    path: Path | None, script_hash: str
+) -> tuple[dict[str, object], str] | None:
+    """Load mergeable data only when the existing file has the same script hash."""
+    if path is None or not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+        meta = re.search(
+            r'<meta name="benchmark-script-sha256" content="([0-9a-f]{64})">',
+            text,
+        )
+        if meta is None or meta.group(1) != script_hash:
+            return None
+        match = re.search(
+            r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+            text,
+            re.DOTALL,
+        )
+        if match is None:
+            return None
+        payload = json.loads(match.group(1))
+        if (
+            payload.get("schema") != WEB_REPORT_SCHEMA
+            or not isinstance(payload.get("machines"), list)
+        ):
+            return None
+        for machine in payload["machines"]:
+            if not isinstance(machine, dict) or not isinstance(
+                machine.get("testdata"), list
+            ):
+                return None
+            if any(not isinstance(entry, dict) for entry in machine["testdata"]):
+                return None
+        return payload, text
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def interactive_web_report(
     create_results: list[Result],
     extract_results: list[Result],
     source_bytes: int,
+    *,
+    output_path: Path | None = None,
+    machine: dict[str, object] | None = None,
+    testdata: dict[str, object] | None = None,
+    tools: dict[str, object] | None = None,
 ) -> str:
-    """Return a responsive, offline interactive HTML benchmark report."""
+    """Return an interactive report, merging matching machine/testdata data."""
     results = [_web_result_data(result) for result in create_results + extract_results]
     palette = (
         "#2563eb",
@@ -1493,89 +1793,241 @@ def interactive_web_report(
     for index, result in enumerate(results):
         result["color"] = palette[index % len(palette)]
     present = {result.format_id for result in create_results + extract_results}
-    payload = {
-        "sourceBytes": source_bytes,
-        "platform": platform.platform(),
-        "formats": [fmt for fmt in BENCHMARK_FORMATS if fmt in present],
-        "results": results,
+    formats = [fmt for fmt in BENCHMARK_FORMATS if fmt in present]
+    script_hash = file_sha256(Path(__file__).resolve())
+    current_testdata = dict(
+        testdata or {"id": "default", "name": "Current benchmark"}
+    )
+    current_testdata.update(
+        {
+            "sourceBytes": source_bytes,
+            "formats": formats,
+            "results": results,
+            "tools": tools or {},
+        }
+    )
+    current_testdata.setdefault("sourceFiles", None)
+    testdata_id = str(current_testdata.get("id", "default"))
+    current_machine = dict(machine or machine_information((Path.cwd(),)))
+    machine_id = str(current_machine.get("id", "default"))
+    current_machine["testdata"] = [current_testdata]
+
+    loaded = _load_web_payload(output_path, script_hash)
+    payload = loaded[0] if loaded is not None else {
+        "schema": WEB_REPORT_SCHEMA,
+        "machines": [],
     }
+    existing_text = loaded[1] if loaded is not None else None
+    machines = payload["machines"]
+    assert isinstance(machines, list)
+    existing_machine = next(
+        (
+            entry
+            for entry in machines
+            if isinstance(entry, dict) and entry.get("id") == machine_id
+        ),
+        None,
+    )
+    if existing_machine is None:
+        machines.append(current_machine)
+        target_machine = current_machine
+    else:
+        for key, value in current_machine.items():
+            if key != "testdata":
+                existing_machine[key] = value
+        target_machine = existing_machine
+    entries = target_machine.setdefault("testdata", [])
+    assert isinstance(entries, list)
+    for index, entry in enumerate(entries):
+        if isinstance(entry, dict) and entry.get("id") == testdata_id:
+            entries[index] = current_testdata
+            break
+    else:
+        entries.append(current_testdata)
+    payload["schema"] = WEB_REPORT_SCHEMA
+    payload["currentMachineId"] = machine_id
+    payload["currentTestdataId"] = testdata_id
+    payload["updatedAt"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     encoded = (
         json.dumps(payload, separators=(",", ":"))
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
     )
+    if existing_text is not None:
+        updated, replacements = re.subn(
+            r'(<script type="application/json" id="benchmark-data">).*?(</script>)',
+            lambda match: match.group(1) + encoded + match.group(2),
+            existing_text,
+            count=1,
+            flags=re.DOTALL,
+        )
+        if replacements:
+            return updated
     template = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="benchmark-script-sha256" content="__SCRIPT_HASH__">
 <title>Archive creation and extraction benchmark</title>
 <style>
 :root {
   color-scheme: light dark;
-  --window: #efefef; --panel: #f8f8f8; --input: #ffffff; --text: #172033;
-  --muted: #475569; --border: #c8c8c8; --track: #dbe3ee; --grid: #dbe3ee;
-  --accent: #2563eb; --error: #b42318;
+  --window: #f2f5fa; --panel: rgba(255, 255, 255, 0.84); --panel-solid: #ffffff;
+  --glass: rgba(255, 255, 255, 0.76); --input: rgba(255, 255, 255, 0.92);
+  --nested: rgba(241, 245, 249, 0.78); --text: #172033; --muted: #64748b;
+  --border: rgba(148, 163, 184, 0.30); --track: #e2e8f0; --grid: rgba(148, 163, 184, 0.24);
+  --accent: #4f46e5; --accent-2: #0891b2; --accent-soft: rgba(79, 70, 229, 0.10);
+  --focus: rgba(79, 70, 229, 0.22); --row-hover: rgba(79, 70, 229, 0.055);
+  --summary-bg: rgba(79, 70, 229, 0.09); --error: #b42318;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.07); --shadow-hover: 0 16px 38px rgba(15, 23, 42, 0.12);
+  --radius: 16px; --radius-small: 10px;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--window); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
-main { max-width: 1500px; margin: 0 auto; padding: 16px; }
-h1 { margin: 0 0 4px; font-size: 24px; } h2 { margin: 20px 0 8px; font-size: 19px; }
-h3 { margin: 0 0 4px; font-size: 16px; } p { margin: 4px 0 10px; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; color: var(--text); background-color: var(--window); background-image:
+    radial-gradient(circle at 8% 0%, var(--accent-soft), transparent 34rem),
+    radial-gradient(circle at 96% 12%, rgba(8, 145, 178, 0.08), transparent 30rem);
+  background-attachment: fixed;
+  font: 14px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+main { max-width: 1600px; margin: 0 auto; padding: clamp(16px, 2.4vw, 32px); }
+header {
+  position: relative; overflow: hidden; padding: clamp(20px, 3vw, 32px);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: linear-gradient(135deg, var(--panel), var(--panel-solid));
+  box-shadow: var(--shadow);
+}
+header::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 5px; background: linear-gradient(var(--accent), var(--accent-2)); }
+.header-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.eyebrow { margin: 0 0 6px; color: var(--accent); font-size: 11px; font-weight: 750; letter-spacing: 0.13em; text-transform: uppercase; }
+.report-badge { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border: 1px solid var(--border); border-radius: 999px; background: var(--input); color: var(--muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.13); animation: pulse 2.4s ease-in-out infinite; }
+h1 { margin: 0; max-width: 24ch; font-size: clamp(1.65rem, 3vw, 2.35rem); line-height: 1.12; letter-spacing: -0.035em; }
+h2 { margin: 26px 0 12px; font-size: 20px; line-height: 1.25; letter-spacing: -0.02em; }
+h3 { display: flex; align-items: center; gap: 9px; margin: 0 0 6px; font-size: 15px; line-height: 1.3; }
+h3::before { content: ""; flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 0 0 4px var(--accent-soft); }
+p { margin: 4px 0 10px; }
 .subtitle, .unit, .footnote { color: var(--muted); font-size: 12px; }
-.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 0; }
-.controls label { font-weight: 650; }
-select, .legend-button { border: 1px solid var(--border); border-radius: 2px; background: var(--input); color: var(--text); font: inherit; }
-select { min-width: 10rem; padding: 6px 8px; }
-#selection-summary { color: var(--muted); }
-.bar-grid, .timeline-grid { display: grid; gap: 12px; }
+#run-subtitle { margin: 12px 0 0; font-size: 13px; }
+.controls {
+  position: sticky; top: 12px; z-index: 30; display: grid;
+  grid-template-columns: minmax(15rem, 1.5fr) minmax(11rem, 1fr) minmax(10rem, 0.8fr);
+  gap: 12px; margin: 16px 0 22px; padding: 14px;
+  border: 1px solid var(--border); border-radius: 14px; background: var(--glass);
+  box-shadow: var(--shadow); backdrop-filter: blur(18px) saturate(140%);
+}
+.control { display: flex; min-width: 0; flex-direction: column; align-items: stretch; gap: 5px; }
+.control label { color: var(--muted); font-size: 10px; font-weight: 750; letter-spacing: 0.09em; text-transform: uppercase; }
+select, .legend-button { border: 1px solid var(--border); background: var(--input); color: var(--text); font: inherit; }
+select { width: 100%; min-width: 0; padding: 9px 11px; border-radius: var(--radius-small); outline: none; transition: border-color 160ms ease, box-shadow 160ms ease, background 160ms ease; }
+select option { background: var(--panel-solid); color: var(--text); }
+select:hover { border-color: var(--accent); }
+select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
+#machine-type, #testdata { min-width: 0; }
+#selection-summary { grid-column: 1 / -1; width: fit-content; max-width: 100%; padding: 6px 11px; border-radius: 999px; background: var(--summary-bg); color: var(--accent); font-size: 12px; font-weight: 650; }
+.bar-grid, .timeline-grid, .system-grid { display: grid; gap: 16px; container-type: inline-size; }
 .bar-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); }
-.timeline-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 36rem), 1fr)); }
-.panel { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 3px; background: var(--panel); }
-.bar-row { display: grid; grid-template-columns: minmax(9rem, 1.4fr) minmax(7rem, 2fr) auto; align-items: center; gap: 8px; padding: 5px 2px; border-radius: 2px; }
-.bar-label { overflow-wrap: anywhere; font-size: 12px; }
-.bar-track { height: 14px; overflow: hidden; border-radius: 2px; background: var(--track); }
-.bar-fill { height: 100%; min-width: 0; }
+.timeline-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 34rem), 1fr)); }
+.panel {
+  min-width: 0; padding: 18px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel); box-shadow: var(--shadow); backdrop-filter: blur(12px);
+  transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
+}
+.panel:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: var(--shadow-hover); }
+.bar-row { display: grid; grid-template-columns: minmax(9rem, 1.4fr) minmax(7rem, 2fr) auto; align-items: center; gap: 10px; padding: 8px; border-radius: var(--radius-small); transition: background 150ms ease, transform 150ms ease; }
+.bar-row:hover { background: var(--row-hover); transform: translateX(2px); }
+.bar-row.highlighted .bar-value { color: var(--accent); font-weight: 750; }
+.bar-label { overflow-wrap: anywhere; font-size: 12px; font-weight: 550; }
+.bar-track { height: 10px; overflow: hidden; border-radius: 999px; background: var(--track); box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08); }
+.bar-fill { height: 100%; min-width: 0; border-radius: inherit; box-shadow: inset 0 1px rgba(255, 255, 255, 0.24); transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease; }
 .bar-value { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 svg { display: block; width: 100%; height: auto; }
 .axis { fill: var(--muted); font-size: 10px; }
 .grid { stroke: var(--grid); stroke-width: 1; }
 .empty { fill: var(--muted); color: var(--muted); font-size: 12px; }
-.legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-.legend-button { padding: 4px 7px; font-size: 12px; cursor: pointer; }
-.legend-button[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
-.timeline-series { transition: opacity 120ms ease; }
+.legend { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+.legend-button { padding: 6px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 5px rgba(15, 23, 42, 0.05); transition: transform 150ms ease, box-shadow 150ms ease, opacity 150ms ease, filter 150ms ease; }
+.legend-button:hover { transform: translateY(-1px); box-shadow: var(--shadow); }
+.legend-button[aria-pressed="false"] { opacity: 0.48; filter: grayscale(0.8); }
+.legend-button[aria-pressed="false"]::after { content: " · hidden"; font-size: 10px; font-weight: 500; }
+.timeline-series { transform-box: fill-box; transform-origin: center; animation: series-in 320ms ease both; transition: opacity 160ms ease, stroke-width 160ms ease; }
 .timeline-series.highlighted { stroke-width: 4; }
-.dimmed { opacity: 0.18 !important; }
-.totals-panel { margin-top: 14px; }
-.table-wrapper { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.dimmed { opacity: 0.16 !important; }
+.panel.compact .axis { font-size: 12px; }
+.panel.compact .legend-button { padding: 5px 8px; font-size: 10px; }
+.totals-panel, .system-panel { margin-top: 16px; }
+.system-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
+.detail-section { padding: 12px; border-radius: var(--radius-small); background: var(--nested); }
+.details-list { display: grid; grid-template-columns: minmax(8rem, auto) 1fr; gap: 5px 10px; margin: 0; font-size: 12px; }
+.details-list dt { color: var(--muted); font-weight: 650; }
+.details-list dd { margin: 0; overflow-wrap: anywhere; }
+.table-wrapper { overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-small); }
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+th { position: sticky; top: 0; z-index: 2; background: var(--panel-solid); color: var(--muted); font-size: 10px; font-weight: 750; letter-spacing: 0.06em; text-transform: uppercase; }
 th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+tbody tr { transition: background 140ms ease; }
+tbody tr:hover { background: var(--row-hover); }
+tbody tr:last-child td { border-bottom: 0; }
+.footnote { margin-top: 16px; }
 .error { color: var(--error); font-weight: 650; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (prefers-color-scheme: dark) {
-  :root { --window: #353535; --panel: #3d3d3d; --input: #2d2d2d; --text: #f0f0f0;
-    --muted: #c8c8c8; --border: #666666; --track: #555555; --grid: #666666;
-    --accent: #8ab4ff; --error: #ff9b93; }
-}
-@media (max-width: 600px) {
-  main { padding: 10px; }
-  .bar-row { grid-template-columns: 1fr; gap: 3px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@keyframes series-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+@container (max-width: 42rem) {
+  .bar-row { grid-template-columns: 1fr; gap: 4px; }
   .bar-value { white-space: normal; }
+  .details-list { grid-template-columns: 1fr; }
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --window: #0f172a; --panel: rgba(30, 41, 59, 0.84); --panel-solid: #1e293b;
+    --glass: rgba(15, 23, 42, 0.82); --input: rgba(15, 23, 42, 0.90);
+    --nested: rgba(15, 23, 42, 0.45); --text: #e5edf7; --muted: #a8b3c4;
+    --border: rgba(148, 163, 184, 0.22); --track: #334155; --grid: rgba(148, 163, 184, 0.18);
+    --accent: #818cf8; --accent-2: #22d3ee; --accent-soft: rgba(129, 140, 248, 0.14);
+    --focus: rgba(129, 140, 248, 0.30); --row-hover: rgba(129, 140, 248, 0.08);
+    --summary-bg: rgba(129, 140, 248, 0.14); --error: #ff9b93;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.26); --shadow-hover: 0 18px 42px rgba(0, 0, 0, 0.36);
+  }
+}
+@media (max-width: 1100px) {
+  .controls { grid-template-columns: 1fr 1fr; }
+  .control:first-child { grid-column: 1 / -1; }
+}
+@media (max-width: 700px) {
+  main { padding: 12px; }
+  header { padding: 18px; }
+  .controls { position: static; grid-template-columns: 1fr; }
+  .control:first-child { grid-column: auto; }
+  .panel { padding: 14px; }
+  .bar-row { grid-template-columns: 1fr; gap: 4px; }
+  .bar-value { white-space: normal; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  .panel:hover, .bar-row:hover, .legend-button:hover { transform: none; }
 }
 </style>
 </head>
 <body>
 <main>
 <header>
-  <h1>Archive creation and extraction benchmark</h1>
-  <p class="subtitle">Source tree: __SOURCE_BYTES__ MiB · __PLATFORM__</p>
+  <div class="header-top">
+    <div><p class="eyebrow">Performance intelligence</p><h1>Archive creation and extraction benchmark</h1></div>
+    <span class="report-badge"><span class="live-dot" aria-hidden="true"></span>Interactive · offline</span>
+  </div>
+  <p id="run-subtitle" class="subtitle"></p>
 </header>
 <section class="controls" aria-label="Report controls">
-  <label for="archive-format">Archive type</label>
-  <select id="archive-format" name="archive-format"></select>
+  <div class="control"><label for="machine-type">Machine type</label><select id="machine-type" name="machine-type"></select></div>
+  <div class="control"><label for="testdata">Used testdata</label><select id="testdata" name="testdata"></select></div>
+  <div class="control"><label for="archive-format">Archive type</label><select id="archive-format" name="archive-format"></select></div>
   <span id="selection-summary" role="status" aria-live="polite"></span>
 </section>
 <noscript><p class="error">JavaScript is required for the interactive charts. The embedded JSON contains all measurements.</p></noscript>
@@ -1605,6 +2057,17 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
     <tbody id="totals-body"></tbody>
   </table></div>
 </section>
+<section class="panel system-panel" aria-labelledby="system-heading">
+  <h2 id="system-heading">System information</h2>
+  <div id="system-info" class="system-grid"></div>
+</section>
+<section class="panel system-panel" aria-labelledby="tools-heading">
+  <h2 id="tools-heading">Used tools and versions</h2>
+  <div class="table-wrapper"><table>
+    <thead><tr><th>Tool</th><th>Version</th><th>Executable</th><th>Size</th><th>Modified</th></tr></thead>
+    <tbody id="tools-body"></tbody>
+  </table></div>
+</section>
 <p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads.</p>
 </main>
 <script type="application/json" id="benchmark-data">__BENCHMARK_DATA__</script>
@@ -1612,15 +2075,55 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
 (() => {
   'use strict';
   const data = JSON.parse(document.getElementById('benchmark-data').textContent);
+  const machines = Array.isArray(data.machines) ? data.machines : [];
   const select = document.getElementById('archive-format');
+  const machineSelect = document.getElementById('machine-type');
+  const testdataSelect = document.getElementById('testdata');
   const summary = document.getElementById('selection-summary');
+  const runSubtitle = document.getElementById('run-subtitle');
   const svgNS = 'http://www.w3.org/2000/svg';
   const MIB = 1024 * 1024;
   const hidden = new Set();
   const metricNames = {cpu: 'CPU load', ram: 'RAM usage', read: 'Read speed', write: 'Write speed'};
   const metricUnits = {cpu: '%', ram: 'GiB', read: 'MiB/s', write: 'MiB/s'};
-  let currentFormat = '';
+  let currentMachineId = data.currentMachineId || '';
+  let currentTestdataId = data.currentTestdataId || '';
+  let currentFormat = 'all';
+  let renderFrame = 0;
+  let pendingContext = false;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const syncUrl = () => {
+    const url = new URL(window.location.href);
+    if (currentMachineId) url.searchParams.set('machine', currentMachineId);
+    else url.searchParams.delete('machine');
+    if (currentTestdataId) url.searchParams.set('testdata', currentTestdataId);
+    else url.searchParams.delete('testdata');
+    url.searchParams.set('format', currentFormat);
+    try { window.history.replaceState(null, '', url); } catch (_) { /* Some file URLs restrict history updates. */ }
+  };
+  const scheduleRender = (context = false) => {
+    pendingContext = pendingContext || context;
+    if (renderFrame) return;
+    document.documentElement.dataset.renderState = 'updating';
+    renderFrame = window.requestAnimationFrame(() => {
+      renderFrame = 0;
+      const fullContext = pendingContext;
+      pendingContext = false;
+      try {
+        if (fullContext) renderContext(); else renderAll();
+      } finally {
+        document.documentElement.dataset.renderState = 'ready';
+      }
+    });
+  };
   const byId = id => document.getElementById(id);
+  const currentMachine = () => machines.find(machine => machine.id === currentMachineId) || machines[0] || null;
+  const currentTestdata = () => {
+    const machine = currentMachine();
+    if (!machine) return null;
+    const entries = Array.isArray(machine.testdata) ? machine.testdata : [];
+    return entries.find(testdata => testdata.id === currentTestdataId) || entries[0] || null;
+  };
   const clearNode = node => { while (node.firstChild) node.removeChild(node.firstChild); };
   const element = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -1645,7 +2148,12 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
     return `${scaled.toFixed(unit === 0 ? 0 : 2)} ${units[unit]}`;
   };
   const resultLabel = result => `${result.label} / ${result.tool}`;
-  const selectedResults = () => data.results.filter(result => result.format === currentFormat);
+  const selectedResults = () => {
+    const testdata = currentTestdata();
+    if (!testdata) return [];
+    const results = Array.isArray(testdata.results) ? testdata.results : [];
+    return currentFormat === 'all' ? results : results.filter(result => result.format === currentFormat);
+  };
   const seriesKey = (metric, index) => `${metric}:${index}`;
   const clearHighlight = () => document.querySelectorAll('[data-tool-id]').forEach(node => {
     node.classList.remove('highlighted', 'dimmed');
@@ -1688,8 +2196,9 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
       const track = element('div', 'bar-track');
       track.setAttribute('aria-hidden', 'true');
       const fill = element('div', 'bar-fill');
-      fill.style.backgroundColor = result.color;
-      fill.style.width = value === null ? '0%' : `${Math.max(0.5, value / scale * 100)}%`;
+      const targetWidth = value === null ? '0%' : `${Math.max(0.5, value / scale * 100)}%`;
+      fill.style.background = `linear-gradient(90deg, ${result.color}, ${result.color}b3)`;
+      fill.style.width = '0%';
       track.append(fill);
       let valueText;
       if (value === null) {
@@ -1701,6 +2210,9 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
       }
       row.append(label, track, element('span', 'bar-value', valueText));
       container.append(row);
+      const setWidth = () => { fill.style.width = targetWidth; };
+      if (reducedMotion) setWidth();
+      else window.requestAnimationFrame(() => window.requestAnimationFrame(setWidth));
     });
   }
   function renderBars() {
@@ -1771,11 +2283,129 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
       button.title = `${label} — activate to show or hide this series`;
       button.addEventListener('click', () => {
         if (hidden.has(key)) hidden.delete(key); else hidden.add(key);
-        renderTimeline(metric);
+        scheduleRender(false);
       });
       bindHighlight(button, result.toolId);
       legend.append(button);
     });
+  }
+  function detailSection(title, entries) {
+    const section = element('section', 'detail-section');
+    section.append(element('h3', '', title));
+    const list = element('dl', 'details-list');
+    entries.forEach(([label, value]) => {
+      if (value === null || value === undefined || value === '') return;
+      list.append(element('dt', '', label), element('dd', '', String(value)));
+    });
+    section.append(list);
+    return section;
+  }
+  function renderSystemInfo() {
+    const container = byId('system-info');
+    clearNode(container);
+    const machine = currentMachine();
+    if (!machine) {
+      container.append(element('p', 'empty', 'No machine information recorded'));
+      return;
+    }
+    const cpu = machine.cpu || {};
+    const os = machine.os || {};
+    const frequency = cpu.frequency;
+    const frequencyText = frequency
+      ? `Current ${formatOptional(frequency.current_mhz, ' MHz', 0)}; min ${formatOptional(frequency.min_mhz, ' MHz', 0)}; max ${formatOptional(frequency.max_mhz, ' MHz', 0)}`
+      : null;
+    container.append(detailSection('CPU', [
+      ['Model', cpu.model], ['Vendor', cpu.vendor], ['Architecture', cpu.architecture],
+      ['Physical cores', cpu.physical_cores], ['Logical CPUs', cpu.logical_cpus],
+      ['Frequency', frequencyText], ['Cache', cpu.cache], ['Family', cpu.family],
+      ['Model ID', cpu.model_id], ['Stepping', cpu.stepping],
+      ['Microcode', cpu.microcode], ['Virtualization', cpu.virtualization],
+    ]));
+    container.append(detailSection(os.family === 'Linux' ? 'Operating system and Linux kernel' : 'Operating system and kernel', [
+      ['OS name', os.name], ['OS version', os.version], ['Full OS name', os.pretty_name],
+      ['Architecture', os.architecture], [`${os.kernel_name || 'Kernel'} version`, os.kernel],
+      ['Kernel build', os.kernel_version], ['Platform', os.platform], ['Edition', os.edition],
+    ]));
+    const filesystems = Array.isArray(machine.filesystems) ? machine.filesystems : [];
+    const filesystemEntries = filesystems.map(filesystem => [
+      filesystem.mountpoint || 'Unknown mountpoint',
+      `${filesystem.type || 'unknown'}${filesystem.device ? ` · ${filesystem.device}` : ''} · ${formatBytes(filesystem.total_bytes)} total · ${formatBytes(filesystem.free_bytes)} free · ${(filesystem.paths || []).join(', ')}`,
+    ]);
+    if (!filesystemEntries.length) filesystemEntries.push(['Filesystem', 'Unknown']);
+    container.append(detailSection('Filesystems', filesystemEntries));
+  }
+  function renderTools() {
+    const body = byId('tools-body');
+    clearNode(body);
+    const testdata = currentTestdata();
+    const tools = testdata && testdata.tools ? testdata.tools : {};
+    const entries = Object.entries(tools).sort(([left], [right]) => left.localeCompare(right));
+    if (!entries.length) {
+      const row = document.createElement('tr');
+      const cell = element('td', 'empty', 'No tool information recorded');
+      cell.colSpan = 5;
+      row.append(cell);
+      body.append(row);
+      return;
+    }
+    entries.forEach(([name, information]) => {
+      const details = information || {};
+      const row = document.createElement('tr');
+      const modified = details.mtime_ns ? new Date(details.mtime_ns / 1e6).toLocaleString() : '—';
+      [name, details.version || '—', details.path || '—', formatBytes(details.size), modified]
+        .forEach(value => row.append(element('td', '', value)));
+      body.append(row);
+    });
+  }
+  function renderMachineOptions() {
+    clearNode(machineSelect);
+    machines.forEach(machine => {
+      const option = element('option', '', machine.label || machine.id);
+      option.value = machine.id;
+      machineSelect.append(option);
+    });
+    if (machines.length && !machines.some(machine => machine.id === currentMachineId)) {
+      currentMachineId = machines[0].id;
+    }
+    machineSelect.value = currentMachineId;
+    machineSelect.disabled = machines.length === 0;
+  }
+  function renderTestdataOptions() {
+    clearNode(testdataSelect);
+    const machine = currentMachine();
+    const entries = machine && Array.isArray(machine.testdata) ? machine.testdata : [];
+    entries.forEach(testdata => {
+      const option = element('option', '', testdata.name || testdata.id);
+      option.value = testdata.id;
+      testdataSelect.append(option);
+    });
+    if (entries.length && !entries.some(testdata => testdata.id === currentTestdataId)) {
+      currentTestdataId = entries[0].id;
+    }
+    testdataSelect.value = currentTestdataId;
+    testdataSelect.disabled = entries.length === 0;
+  }
+  function renderArchiveOptions() {
+    clearNode(select);
+    const all = element('option', '', 'All');
+    all.value = 'all';
+    select.append(all);
+    const testdata = currentTestdata();
+    const formats = testdata && Array.isArray(testdata.formats) ? testdata.formats : [];
+    formats.forEach(format => {
+      const option = element('option', '', format);
+      option.value = format;
+      select.append(option);
+    });
+    if (currentFormat !== 'all' && !formats.includes(currentFormat)) currentFormat = 'all';
+    select.value = currentFormat;
+    select.disabled = !testdata;
+  }
+  function renderContext() {
+    renderSystemInfo();
+    renderTools();
+    renderArchiveOptions();
+    renderAll();
   }
   function renderTotals() {
     const body = byId('totals-body');
@@ -1809,34 +2439,86 @@ th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
     const items = selectedResults();
     const creations = items.filter(result => result.operation === 'create').length;
     const extractions = items.filter(result => result.operation === 'extract').length;
-    summary.textContent = currentFormat
-      ? `${currentFormat}: ${creations} creation and ${extractions} extraction results`
-      : 'No benchmark results recorded';
+    const testdata = currentTestdata();
+    const machine = currentMachine();
+    if (testdata && machine) {
+      const files = testdata.sourceFiles === null || testdata.sourceFiles === undefined
+        ? '' : ` · ${testdata.sourceFiles} files`;
+      const osName = machine.os && machine.os.pretty_name ? machine.os.pretty_name : machine.label;
+      runSubtitle.textContent = `${testdata.name || testdata.id} · ${formatBytes(testdata.sourceBytes)} source${files} · ${osName}`;
+      const formatLabel = currentFormat === 'all' ? 'All archive types' : currentFormat;
+      summary.textContent = `${testdata.name || testdata.id} · ${formatLabel}: ${creations} creation and ${extractions} extraction results`;
+    } else {
+      runSubtitle.textContent = 'No benchmark results recorded';
+      summary.textContent = 'No benchmark results recorded';
+    }
+    syncUrl();
   }
-  data.formats.forEach(format => {
-    const option = element('option', '', format);
-    option.value = format;
-    select.append(option);
+  const query = new URLSearchParams(window.location.search);
+  const requestedMachine = query.get('machine');
+  if (machines.some(machine => machine.id === requestedMachine)) currentMachineId = requestedMachine;
+  renderMachineOptions();
+  const initialMachine = currentMachine();
+  const initialEntries = initialMachine && Array.isArray(initialMachine.testdata) ? initialMachine.testdata : [];
+  const requestedTestdata = query.get('testdata');
+  if (initialEntries.some(testdata => testdata.id === requestedTestdata)) {
+    currentTestdataId = requestedTestdata;
+  } else if (!initialEntries.some(testdata => testdata.id === currentTestdataId)) {
+    currentTestdataId = initialEntries.length ? initialEntries[0].id : '';
+  }
+  renderTestdataOptions();
+  const requestedFormat = query.get('format');
+  const initialTestdata = currentTestdata();
+  const initialFormats = initialTestdata && Array.isArray(initialTestdata.formats) ? initialTestdata.formats : [];
+  currentFormat = requestedFormat === 'all' || initialFormats.includes(requestedFormat) ? requestedFormat : 'all';
+  machineSelect.addEventListener('change', () => {
+    currentMachineId = machineSelect.value;
+    const machine = currentMachine();
+    const entries = machine && Array.isArray(machine.testdata) ? machine.testdata : [];
+    const preferred = data.currentTestdataId;
+    currentTestdataId = entries.some(testdata => testdata.id === preferred)
+      ? preferred : (entries.length ? entries[0].id : '');
+    currentFormat = 'all';
+    hidden.clear();
+    renderTestdataOptions();
+    scheduleRender(true);
   });
-  const requested = new URLSearchParams(window.location.search).get('format');
-  currentFormat = data.formats.includes(requested) ? requested : (data.formats[0] || '');
-  select.value = currentFormat;
-  select.disabled = data.formats.length === 0;
+  testdataSelect.addEventListener('change', () => {
+    currentTestdataId = testdataSelect.value;
+    currentFormat = 'all';
+    hidden.clear();
+    scheduleRender(true);
+  });
   select.addEventListener('change', () => {
     currentFormat = select.value;
     hidden.clear();
-    renderAll();
+    scheduleRender(false);
   });
-  renderAll();
+  renderContext();
+  document.documentElement.dataset.renderState = 'ready';
+  if ('ResizeObserver' in window) {
+    const panelObserver = new ResizeObserver(entries => {
+      entries.forEach(entry => {
+        const compact = entry.contentRect.width < 480;
+        if (entry.target.classList.contains('compact') !== compact) {
+          entry.target.classList.toggle('compact', compact);
+          scheduleRender(false);
+        }
+      });
+    });
+    document.querySelectorAll('.panel').forEach(panel => panelObserver.observe(panel));
+  } else {
+    window.addEventListener('resize', () => scheduleRender(false));
+  }
 })();
 </script>
 </body>
 </html>
 """
     return (
-        template.replace("__BENCHMARK_DATA__", encoded)
-        .replace("__SOURCE_BYTES__", f"{source_bytes / MIB:.1f}")
-        .replace("__PLATFORM__", html.escape(platform.platform()))
+        template.replace("__BENCHMARK_DATA__", encoded).replace(
+            "__SCRIPT_HASH__", script_hash
+        )
     )
 
 
@@ -2071,18 +2753,31 @@ def write_benchmark_reports(
     extract_results: list[Result],
     tools: dict[str, str],
     repetitions: int,
+    *,
+    formats: Collection[str] | None = None,
+    archive_sha256: str | None = None,
+    machine_paths: Sequence[Path] | None = None,
 ) -> tuple[Path, Path]:
-    """Write the Markdown, SVG, and standalone interactive HTML reports."""
+    """Write Markdown/SVG and merge the fixed-name interactive HTML report."""
     chart_path = report.with_suffix(".svg")
-    web_path = report.with_suffix(".html")
+    web_path = report.parent / WEB_REPORT_FILENAME
     report.parent.mkdir(parents=True, exist_ok=True)
     chart_path.write_text(
         svg_chart(create_results, extract_results, sum(source_manifest.values())),
         encoding="utf-8",
     )
+    machine = machine_information([*(machine_paths or ()), archive, report.parent])
+    testdata = testdata_information(archive, source_manifest, archive_sha256)
+    tool_information = used_tool_information(tools, formats)
     web_path.write_text(
         interactive_web_report(
-            create_results, extract_results, sum(source_manifest.values())
+            create_results,
+            extract_results,
+            sum(source_manifest.values()),
+            output_path=web_path,
+            machine=machine,
+            testdata=testdata,
+            tools=tool_information,
         ),
         encoding="utf-8",
     )
@@ -2545,6 +3240,9 @@ def benchmark(
             extract_results,
             tools,
             repetitions,
+            formats=selected_formats,
+            archive_sha256=cache.archive_sha256,
+            machine_paths=(archive, report.parent, cache.root, cache.archives, work),
         )
         finish_result_cache(cache, keep=keep_cache)
         print(f"Chart written to {chart_path}", flush=True)

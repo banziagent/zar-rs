@@ -83,13 +83,29 @@ validates regular-file paths and sizes after each extraction, supports
 `--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
 `--format FORMAT`, `--keep-cache`, `--cache-base PATH`, `--extract-base PATH`,
 and `--export-base PATH`, and marks unavailable format/tool combinations as
-skipped in the report. It also writes an SVG and a standalone interactive HTML
-page beside the report. The HTML page provides an archive-type combobox, bar graphs
-for archive sizes and creation/extraction times, timelines for CPU load, RAM usage,
-read speed, and write speed, and an exact resource-totals table. It works offline
-without external JavaScript libraries and supports light/dark themes and keyboard
-navigation. Use its `?format=zip` (or another format) URL query to link directly to
-a selected archive type.
+skipped in the report. It also writes an SVG and the fixed-name standalone page
+`benchmark-extract-create.html` in the report directory. The HTML page provides
+**Machine type**, **Used testdata**, and **Archive type** comboboxes in that order.
+Archive type includes **All** (the default) as well as each measured format. Bar
+graphs cover archive sizes and creation/extraction times; timelines cover CPU load,
+RAM usage, read speed, and write speed; and an exact resource-totals table is
+included. System panels show detailed CPU model, topology, frequency and
+virtualization information, OS name and version, Linux kernel and build details,
+filesystems, and every used tool's executable and version. Modern responsive cards,
+sticky filters, animated transitions, container-aware compact layouts, and
+reduced-motion support are included. Filter renders are coalesced and URL state is
+synchronized. The page works offline without external JavaScript libraries and
+supports light/dark themes and keyboard navigation. URL queries such as
+`?machine=MACHINE_ID&testdata=DATA_ID&format=zip` link directly to a selection;
+`format=all` selects every archive type.
+
+The HTML embeds a hidden SHA-256 hash of `benchmark_extract_create.py`. When an
+existing page has the same hash, only its embedded JSON data is replaced: the
+current machine/testdata entry is updated, new machines or datasets are appended,
+and all other data and the HTML template are preserved. Machine identity uses CPU,
+OS/kernel, and filesystem types (not changing free-space values); testdata identity
+uses the source archive's content hash. A missing page, a different script hash, or
+invalid embedded data causes the page to be recreated.
 
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
 process-tree RSS, user/system CPU time, and operating-system device I/O counters

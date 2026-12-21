@@ -20,6 +20,41 @@ from xml.etree import ElementTree as ET
 from scripts import benchmark_extract_create as benchmark
 
 
+def _web_payload(page: str) -> dict[str, object]:
+    match = re.search(
+        r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+        page,
+        re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError("embedded benchmark data is missing")
+    return json.loads(match.group(1))
+
+
+def _web_machine(identifier: str) -> dict[str, object]:
+    return {
+        "id": identifier,
+        "label": identifier,
+        "cpu": {"model": identifier},
+        "os": {
+            "family": "Linux",
+            "name": identifier,
+            "version": "1",
+            "pretty_name": identifier,
+            "kernel_name": "Linux",
+            "kernel": "6.8.1",
+            "kernel_version": "build 42",
+        },
+        "filesystems": [],
+    }
+
+
+def _web_result(tool: str, seconds: float, fmt: str = "zip") -> benchmark.Result:
+    return benchmark.Result(
+        "create", fmt, tool, status="ok", seconds=[seconds], archive_bytes=1024
+    )
+
+
 class BenchmarkExtractCreateTests(unittest.TestCase):
     def test_progress_is_flushed_to_stderr(self) -> None:
         output = io.StringIO()
@@ -1048,6 +1083,116 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         )
         self.assertGreaterEqual(heading_top - legend_bottom, 8)
 
+    def test_used_tool_information_filters_formats_and_includes_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tools = {}
+            for name in ("zarc", "tar", "zip", "unzip", "rar", "unrar"):
+                executable = root / name
+                executable.write_text("tool", encoding="utf-8")
+                tools[name] = str(executable)
+            with patch.object(
+                benchmark,
+                "tool_version",
+                side_effect=lambda executable, args: f"{Path(executable).name} 1.2.3",
+            ):
+                tar_tools = benchmark.used_tool_information(tools, ["tar"])
+                rar_tools = benchmark.used_tool_information(tools, ["rar"])
+            self.assertEqual(set(tar_tools), {"zarc", "tar"})
+            self.assertEqual(tar_tools["tar"]["version"], "tar 1.2.3")
+            self.assertEqual(tar_tools["tar"]["path"], tools["tar"])
+            self.assertIn("size", tar_tools["tar"])
+            self.assertIn("mtime_ns", tar_tools["tar"])
+            self.assertEqual(set(rar_tools), {"zarc", "rar", "unrar"})
+
+    def test_system_information_includes_os_kernel_and_cpu_details(self) -> None:
+        def system_files(path: Path) -> dict[str, str]:
+            if path.name == "os-release":
+                return {
+                    "NAME": "Test Linux",
+                    "VERSION_ID": "42",
+                    "PRETTY_NAME": "Test Linux 42",
+                }
+            return {
+                "model name": "Test CPU",
+                "vendor_id": "Test Vendor",
+                "cpu family": "6",
+                "model": "42",
+                "stepping": "3",
+                "microcode": "0x1",
+                "cache size": "32768 KB",
+                "flags": "vmx sse",
+            }
+
+        with (
+            patch.object(benchmark, "_read_key_value_file", side_effect=system_files),
+            patch.object(benchmark.platform, "system", return_value="Linux"),
+            patch.object(benchmark.platform, "release", return_value="6.8.1"),
+            patch.object(benchmark.platform, "version", return_value="build 42"),
+            patch.object(benchmark.platform, "machine", return_value="x86_64"),
+            patch.object(benchmark.platform, "platform", return_value="Test Platform"),
+            patch.object(benchmark.os, "cpu_count", return_value=16),
+            patch.object(benchmark.psutil, "cpu_count", return_value=8),
+            patch.object(
+                benchmark.psutil,
+                "cpu_freq",
+                return_value=SimpleNamespace(current=2000.0, min=800.0, max=4000.0),
+            ),
+        ):
+            os_info = benchmark.operating_system_information()
+            cpu = benchmark.cpu_information()
+        self.assertEqual(os_info["name"], "Test Linux")
+        self.assertEqual(os_info["version"], "42")
+        self.assertEqual(os_info["pretty_name"], "Test Linux 42")
+        self.assertEqual(os_info["kernel_name"], "Linux")
+        self.assertEqual(os_info["kernel"], "6.8.1")
+        self.assertEqual(os_info["kernel_version"], "build 42")
+        self.assertEqual(cpu["model"], "Test CPU")
+        self.assertEqual(cpu["vendor"], "Test Vendor")
+        self.assertEqual(cpu["logical_cpus"], 16)
+        self.assertEqual(cpu["physical_cores"], 8)
+        self.assertEqual(cpu["frequency"]["max_mhz"], 4000.0)
+        self.assertEqual(cpu["virtualization"], "Intel VT-x")
+
+    def test_machine_id_uses_cpu_os_and_filesystem_not_free_space(self) -> None:
+        cpu = {
+            "model": "Test CPU",
+            "vendor": "Test Vendor",
+            "architecture": "x86_64",
+            "logical_cpus": 16,
+            "physical_cores": 8,
+        }
+        os_info = {
+            "family": "Linux",
+            "name": "Test Linux",
+            "version": "42",
+            "pretty_name": "Test Linux 42",
+            "kernel_name": "Linux",
+            "kernel": "6.8.1",
+            "kernel_version": "build 42",
+            "architecture": "x86_64",
+        }
+        filesystems = [
+            {"type": "ext4", "mountpoint": "/", "free_bytes": 1},
+            {"type": "ext4", "mountpoint": "/", "free_bytes": 2},
+        ]
+        with (
+            patch.object(benchmark, "cpu_information", return_value=cpu),
+            patch.object(benchmark, "operating_system_information", return_value=os_info),
+            patch.object(
+                benchmark,
+                "filesystem_information",
+                side_effect=[[filesystems[0]], [filesystems[1]]],
+            ),
+        ):
+            first = benchmark.machine_information([Path("/first")])
+            second = benchmark.machine_information([Path("/second")])
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(len(first["id"]), 16)
+        self.assertIn("Test CPU", first["label"])
+        self.assertIn("Test Linux 42", first["label"])
+        self.assertIn("ext4", first["label"])
+
     def test_interactive_web_report_has_controls_data_and_safe_json(self) -> None:
         tool = "native </script><script>alert(1)</script>"
         created = benchmark.Result(
@@ -1094,6 +1239,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertTrue(
             {
                 "archive-format",
+                "machine-type",
+                "testdata",
+                "system-info",
+                "tools-body",
                 "size-chart",
                 "create-chart",
                 "extract-chart",
@@ -1119,16 +1268,43 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         raw_json = match.group(1)
         self.assertNotIn("</script>", raw_json)
         payload = json.loads(raw_json)
-        self.assertEqual(payload["formats"], ["zip", "tar"])
-        zip_result = payload["results"][0]
+        machine = payload["machines"][0]
+        testdata = machine["testdata"][0]
+        self.assertEqual(testdata["formats"], ["zip", "tar"])
+        self.assertIn("model", machine["cpu"])
+        self.assertIn("kernel", machine["os"])
+        self.assertIsInstance(machine["filesystems"], list)
+        meta = re.search(
+            r'<meta name="benchmark-script-sha256" content="([0-9a-f]{64})">',
+            page,
+        )
+        self.assertIsNotNone(meta)
+        assert meta is not None
+        self.assertEqual(
+            meta.group(1), benchmark.file_sha256(Path(benchmark.__file__).resolve())
+        )
+        zip_result = testdata["results"][0]
         self.assertEqual(zip_result["tool"], tool)
         self.assertEqual(zip_result["totalCpuSeconds"], 1.5)
         self.assertEqual(zip_result["averageCpuPercent"], 75.0)
         self.assertEqual(zip_result["bytesRead"], 10 * benchmark.MIB)
         self.assertEqual(zip_result["bytesWritten"], 4 * benchmark.MIB)
         self.assertEqual(zip_result["series"]["cpu"], [[0.1, 50.0]])
-        self.assertNotEqual(zip_result["color"], payload["results"][1]["color"])
+        self.assertNotEqual(zip_result["color"], testdata["results"][1]["color"])
         for text in (
+            "const all = element('option', '', 'All')",
+            "const scheduleRender =",
+            "const syncUrl =",
+            "new ResizeObserver",
+            "window.requestAnimationFrame",
+            "window.history.replaceState",
+            "container-type: inline-size",
+            "@media (prefers-reduced-motion: reduce)",
+            'class="header-top"',
+            "machineSelect.addEventListener('change'",
+            "testdataSelect.addEventListener('change'",
+            "function renderSystemInfo()",
+            "function renderTools()",
             "select.addEventListener('change'",
             "button.setAttribute('aria-pressed'",
             "new URLSearchParams(window.location.search)",
@@ -1138,6 +1314,149 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         ):
             self.assertIn(text, page)
         self.assertNotIn("__WEB_", page)
+
+    def test_web_report_merges_matching_hash_and_preserves_template(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
+            with patch.object(benchmark, "file_sha256", return_value="a" * 64):
+                first = benchmark.interactive_web_report(
+                    [_web_result("old", 1.0)],
+                    [],
+                    1024,
+                    output_path=output,
+                    machine=_web_machine("machine-a"),
+                    testdata={"id": "data-a", "name": "Dataset A"},
+                    tools={"zip": {"version": "1"}},
+                )
+                customized = first.replace(
+                    "<main>", "<!-- preserve this template --><main>", 1
+                )
+                output.write_text(customized, encoding="utf-8")
+                second = benchmark.interactive_web_report(
+                    [_web_result("new", 2.0, "tar")],
+                    [],
+                    2048,
+                    output_path=output,
+                    machine=_web_machine("machine-a"),
+                    testdata={"id": "data-b", "name": "Dataset B"},
+                    tools={"tar": {"version": "2"}},
+                )
+                marker = '<script type="application/json" id="benchmark-data">'
+                self.assertEqual(
+                    second.split(marker, 1)[0], customized.split(marker, 1)[0]
+                )
+                self.assertEqual(
+                    second.split("</script>", 1)[1],
+                    customized.split("</script>", 1)[1],
+                )
+                output.write_text(second, encoding="utf-8")
+                payload = _web_payload(second)
+                self.assertEqual(len(payload["machines"]), 1)
+                entries = payload["machines"][0]["testdata"]
+                self.assertEqual([entry["id"] for entry in entries], ["data-a", "data-b"])
+                self.assertEqual(entries[0]["results"][0]["tool"], "old")
+                self.assertEqual(entries[1]["results"][0]["tool"], "new")
+
+                third = benchmark.interactive_web_report(
+                    [_web_result("updated", 3.0)],
+                    [],
+                    3072,
+                    output_path=output,
+                    machine=_web_machine("machine-a"),
+                    testdata={"id": "data-a", "name": "Dataset A"},
+                    tools={"zip": {"version": "3"}},
+                )
+                output.write_text(third, encoding="utf-8")
+                entries = _web_payload(third)["machines"][0]["testdata"]
+                self.assertEqual(len(entries), 2)
+                self.assertEqual(entries[0]["results"][0]["tool"], "updated")
+                self.assertEqual(entries[0]["results"][0]["seconds"], [3.0])
+                self.assertEqual(entries[0]["tools"]["zip"]["version"], "3")
+                self.assertEqual(entries[1]["results"][0]["tool"], "new")
+                self.assertEqual(entries[1]["sourceBytes"], 2048)
+                self.assertEqual(entries[1]["tools"]["tar"]["version"], "2")
+
+                fourth = benchmark.interactive_web_report(
+                    [_web_result("other-machine", 4.0)],
+                    [],
+                    4096,
+                    output_path=output,
+                    machine=_web_machine("machine-b"),
+                    testdata={"id": "data-c", "name": "Dataset C"},
+                    tools={},
+                )
+                payload = _web_payload(fourth)
+                self.assertEqual(len(payload["machines"]), 2)
+                self.assertEqual(payload["currentMachineId"], "machine-b")
+                self.assertEqual(len(payload["machines"][0]["testdata"]), 2)
+                self.assertEqual(len(payload["machines"][1]["testdata"]), 1)
+
+    def test_web_report_recreates_when_script_hash_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
+            with patch.object(benchmark, "file_sha256", return_value="a" * 64):
+                first = benchmark.interactive_web_report(
+                    [_web_result("old", 1.0)],
+                    [],
+                    1024,
+                    output_path=output,
+                    machine=_web_machine("machine-a"),
+                    testdata={"id": "data-a", "name": "Dataset A"},
+                    tools={},
+                )
+                output.write_text(
+                    first.replace("<main>", "<!-- old template --><main>", 1),
+                    encoding="utf-8",
+                )
+            with patch.object(benchmark, "file_sha256", return_value="b" * 64):
+                recreated = benchmark.interactive_web_report(
+                    [_web_result("fresh", 2.0)],
+                    [],
+                    2048,
+                    output_path=output,
+                    machine=_web_machine("machine-a"),
+                    testdata={"id": "data-a", "name": "Dataset A"},
+                    tools={},
+                )
+            payload = _web_payload(recreated)
+            self.assertEqual(len(payload["machines"]), 1)
+            entries = payload["machines"][0]["testdata"]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["results"][0]["tool"], "fresh")
+            self.assertNotIn("<!-- old template -->", recreated)
+            self.assertIn(f'content="{"b" * 64}"', recreated)
+
+    def test_web_report_recreates_invalid_embedded_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
+            script_hash = "a" * 64
+            invalid = {
+                "schema": benchmark.WEB_REPORT_SCHEMA,
+                "machines": [{"id": "broken", "testdata": {}}],
+            }
+            output.write_text(
+                f'<meta name="benchmark-script-sha256" content="{script_hash}">\n'
+                '<script type="application/json" id="benchmark-data">'
+                f'{json.dumps(invalid)}</script>',
+                encoding="utf-8",
+            )
+            with patch.object(benchmark, "file_sha256", return_value=script_hash):
+                page = benchmark.interactive_web_report(
+                    [_web_result("fresh", 1.0)],
+                    [],
+                    1024,
+                    output_path=output,
+                    machine=_web_machine("machine-a"),
+                    testdata={"id": "data-a", "name": "Dataset A"},
+                    tools={},
+                )
+            payload = _web_payload(page)
+            self.assertEqual(len(payload["machines"]), 1)
+            self.assertEqual(payload["machines"][0]["id"], "machine-a")
+            self.assertEqual(
+                payload["machines"][0]["testdata"][0]["results"][0]["tool"],
+                "fresh",
+            )
 
     def test_write_benchmark_reports_creates_markdown_svg_and_html(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1171,7 +1490,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 1,
             )
             self.assertEqual(chart, report.with_suffix(".svg"))
-            self.assertEqual(web, report.with_suffix(".html"))
+            self.assertEqual(web, report.parent / benchmark.WEB_REPORT_FILENAME)
             self.assertTrue(report.is_file())
             self.assertTrue(chart.is_file())
             self.assertTrue(web.is_file())
@@ -1182,13 +1501,34 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 markdown,
             )
             self.assertIn(
-                "[Open the interactive web report](./benchmark.html)", markdown
+                f"[Open the interactive web report](./{benchmark.WEB_REPORT_FILENAME})",
+                markdown,
             )
             page = web.read_text(encoding="utf-8")
             self.assertIn('id="archive-format"', page)
             self.assertIn('id="cpu-chart"', page)
             self.assertIn('id="read-chart"', page)
             self.assertIn('id="write-chart"', page)
+            payload = _web_payload(page)
+            testdata = payload["machines"][0]["testdata"][0]
+            self.assertEqual(testdata["sourceFiles"], 1)
+            self.assertEqual(testdata["sha256"], benchmark.file_sha256(archive))
+
+            result.seconds = [3.0]
+            benchmark.write_benchmark_reports(
+                report,
+                archive,
+                source,
+                benchmark.manifest(source),
+                [result],
+                [],
+                {},
+                1,
+            )
+            merged = _web_payload(web.read_text(encoding="utf-8"))
+            entries = merged["machines"][0]["testdata"]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["results"][0]["seconds"], [3.0])
 
     def test_markdown_reports_measurements_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
