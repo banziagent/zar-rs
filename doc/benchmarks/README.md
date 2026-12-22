@@ -68,18 +68,19 @@ python scripts/benchmark_extract_create.py
 
 The script uses `testdata/linux-6.18.67-built.zar` by default and writes
 `doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. It measures
-creation of ZIP, 7z, RAR, TAR, TAR.GZ, TAR.XZ, and ZAR with their native
-command-line tools. It also benchmarks `zarc export` from the source ZAR for each
-supported foreign output format: ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ. Export
-uses `--existing overwrite` for repeated iterations and `--collision rename` on
-Windows. TGZ and TXZ aliases are not benchmarked separately. Its compression
-levels match the native-tool cases where comparable: ZIP 6, 7z 5,
-RAR `-m3` (`zarc` level 6), and gzip/xz TAR variants 6; TAR is uncompressed.
-Extraction tests use native command-line tools plus `zarc`'s import/extract path.
-An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
-`zarc`. Create report rows identify native tools versus `zarc` so
-both producer outputs are also independently extracted and validated. The script
-validates regular-file paths and sizes after each extraction, supports
+creation of ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ with their native command-line
+tools, plus ZAR with `zarc create`. For each supported foreign output format, it
+also benchmarks two `zarc` creation paths: `zarc export` from the source ZAR and
+direct `zarc create` from the extracted tree. Export uses `--existing overwrite`
+for repeated iterations and `--collision rename` on Windows. TGZ and TXZ aliases
+are not benchmarked separately. Compression levels match the native-tool cases
+where comparable: ZIP 6, 7z 5, RAR `-m3` (`zarc` level 6), and gzip/xz TAR variants
+6; TAR is uncompressed. Extraction tests use native command-line tools plus
+`zarc`'s import/extract path. An additional untimed RAR fixture supports extraction
+with `unrar`/`rar` and `zarc`. Create report rows distinguish native tools,
+`zarc export`, and `zarc create` so each producer output is independently extracted
+and validated. The script validates regular-file paths and sizes after each
+extraction, supports
 `--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
 `--format FORMAT`, `--zarc-only`, `--keep-cache`, `--cache-base PATH`,
 `--extract-base PATH`, and `--export-base PATH`, and marks unavailable format/tool
@@ -95,7 +96,9 @@ filesystems, and every used tool's executable and version. Modern responsive car
 sticky filters, animated transitions, container-aware compact layouts, and
 reduced-motion support are included. Filter renders are coalesced and URL state is
 synchronized. The page works offline without external JavaScript libraries and
-supports light/dark themes and keyboard navigation. URL queries such as
+supports light/dark themes and keyboard navigation. Hovering over or focusing a
+failed table row opens a themed popup with its failure reason and command line;
+Escape dismisses the popup. URL queries such as
 `?machine=MACHINE_ID&testdata=DATA_ID&format=zip` link directly to a selection;
 `format=all` selects every archive type.
 
@@ -143,23 +146,26 @@ installed `rar` binary's `x` command is used for extraction.
 Archiver commands receive closed stdin and the configured timeout; RAR extraction
 also uses `-y -o+` to prevent interactive prompts. Before each extraction, the
 script checks that the destination has enough free space for the expected tree
-plus a 64 MiB margin. Failed extraction directories are removed. Temporary files
-use a `tmp` directory below the current working directory by default; pass
-`--extract-base PATH` (alias `--extract-dir`) to place them directly under a
-different parent. Each case result is stored as readable JSON under
-`.benchmark_extract_create` below the current working directory by default; pass
-`--cache-base PATH` (alias `--cache-dir`) to use a different parent, with
-generated archives retained for dependent extraction cases. Native and `zarc`
-export archives use the cache's `archives` directory by default; pass
-`--export-base PATH` (alias `--export-dir`) to place them directly under a
-different parent. Cleanup removes only generated files and preserves unrelated
-files in a custom export directory. A valid
-cache entry skips that test on the next run. The cache is kept after interruption
-or report failure and removed after the final report is written successfully by
-default. Pass `--keep-cache` to retain both the result JSON and generated archives
-after a successful report; temporary extraction directories are still removed.
-Allow enough working-directory space for the source tree, all generated archives,
-and one extraction.
+plus a 64 MiB margin. Extraction directories are removed immediately after each
+successful or failed iteration. Temporary files use a `tmp` directory below the
+current working directory by default; pass `--extract-base PATH` (alias
+`--extract-dir`) to place them directly under a different parent. Each case result
+is stored as readable JSON under `.benchmark_extract_create` below the current
+working directory by default, including its failure reason, archiver command line,
+and working directory. The cache's `run.json` records the full benchmark
+invocation, run status, and run-level failure reason. Pass `--cache-base PATH`
+(alias `--cache-dir`) to use a different parent. Generated archives use the cache's
+`archives` directory by default; pass `--export-base PATH` (alias `--export-dir`)
+to place them directly under a different parent. Each archive is deleted as soon
+as its final extractor finishes, and the extracted source tree is deleted before
+report generation. Cleanup removes only generated files and preserves unrelated
+files in a custom export directory. Cached results are reused when their required
+archive is still available; deleted archives are recreated. Result JSON is retained
+after case failures, interruptions, and report failures, while generated archives
+are always removed. A fully successful run removes its JSON cache by default. Pass
+`--keep-cache` to retain only the result JSON for inspection. Allow enough
+working-directory space for the source tree, archives awaiting extraction, and one
+extraction at a time.
 
 For example, use `python scripts/benchmark_extract_create.py --iterations 3`
 to collect three wall-clock samples per case. To benchmark only selected formats,
@@ -167,11 +173,14 @@ use `--format zip,tar.gz --format 7z` (the alias `--formats` is also accepted).
 Options may be repeated or comma-separated and accept `zip`, `7z`, `rar`, `tar`,
 `tar.gz`, `tar.xz`, and `zar`. Only the selected formats and their required tools
 are benchmarked, and each selection uses a distinct resumable result cache.
-Add `--zarc-only` to restrict creation/export and import/extraction to `zarc`
-across the selected formats. Native tools and native-only fixtures are excluded,
-so preflight requires only `zarc`. This filter has its own cache identity; normal
-cache rules still apply, so use a fresh `--cache-base` to force new measurements.
-Add `--keep-cache` to preserve that cache and its generated data after success.
+Add `--zarc-only` to restrict export/create and import/extraction to `zarc`
+across the selected formats. Both `zarc export` and direct `zarc create` creation
+paths are included for every selected foreign format. Native tools and fixtures
+are excluded, so preflight requires only `zarc`. This filter has its own cache
+identity; normal cache rules still apply, so use a fresh `--cache-base` to force new
+measurements.
+Add `--keep-cache` to preserve result JSON after success; generated archives are
+still deleted after their final use.
 Use `--cache-base /fast/cache --extract-base /fast/work --export-base /fast/export`
 to relocate resumable results, temporary extraction data, and generated archives
 independently.

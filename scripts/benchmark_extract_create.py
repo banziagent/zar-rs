@@ -2,8 +2,9 @@
 """Benchmark native archive creation and extraction tools against one ZAR dataset.
 
 The script extracts a source ZAR once, creates ZIP, 7z, RAR, TAR, TAR.GZ,
-TAR.XZ, and ZAR archives with their respective tools and exports every supported
-foreign output format from the source ZAR with `zarc export`, then times native
+TAR.XZ, and ZAR archives with their respective tools, exports every supported
+foreign format from the source ZAR with `zarc export`, and also creates each foreign
+format directly from the extracted tree with `zarc create`. It then times native
 extraction and zarc's import/extraction path. TGZ and TXZ aliases are not benchmarked
 separately. An additional RAR archive is prepared outside the timed creation
 suite for extractor comparison. Extraction is checked against the source
@@ -13,13 +14,14 @@ and device I/O counters are sampled where supported. In addition to Markdown and
 SVG reports, the script writes a mergeable interactive HTML report with machine,
 testdata and archive filters, system/tool details, and resource timelines. Use
 `--format` or `--formats` with repeated or comma-separated names to benchmark only
-selected archive formats. `--zarc-only` further limits creation/export and
+selected archive formats. `--zarc-only` further limits export/create and
 import/extraction to zarc and removes native tool requirements.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import html
@@ -27,6 +29,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -34,7 +37,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -151,6 +154,13 @@ class Result:
     total_cpu_seconds: float | None = None
     bytes_read: int | None = None
     bytes_written: int | None = None
+    commandline: str = ""
+    cwd: str | None = None
+
+    @property
+    def failure_reason(self) -> str:
+        """Return the recorded error only for failed cases."""
+        return self.detail if self.status == "failed" else ""
 
     @property
     def median(self) -> float | None:
@@ -177,6 +187,14 @@ class Result:
         if self.tool == "rar (extract fallback)":
             return "rar"
         return self.tool
+
+
+def _set_command(
+    result: Result, command: Sequence[str], cwd: Path | None
+) -> None:
+    """Record the exact command line for the current or failed iteration."""
+    result.commandline = shlex.join([str(part) for part in command])
+    result.cwd = str(cwd) if cwd is not None else None
 
 
 def _record_peak(result: Result, peak_rss_bytes: int | None) -> None:
@@ -531,9 +549,11 @@ class ResultCache:
     def __init__(self, root: Path, *, export_base: Path | None = None) -> None:
         self.root = root
         self.results = root / "results"
+        self.run_path = root / "run.json"
         self.archives = export_base if export_base is not None else root / "archives"
         self._generated_archives: set[Path] = set()
         self.archive_sha256: str | None = None
+        self.commandline = ""
         self.results.mkdir(parents=True, exist_ok=True)
         self.archives.mkdir(parents=True, exist_ok=True)
 
@@ -549,6 +569,7 @@ class ResultCache:
         cache_base: Path | None = None,
         export_base: Path | None = None,
         zarc_only: bool = False,
+        commandline: str = "",
     ) -> ResultCache:
         archive = archive.resolve()
         archive_sha256 = file_sha256(archive)
@@ -579,6 +600,7 @@ class ResultCache:
         root = base / RESULT_CACHE_DIRECTORY / name
         cache = cls(root, export_base=export_base)
         cache.archive_sha256 = archive_sha256
+        cache.start_run(commandline)
         print(f"Result cache: {root}", file=sys.stderr, flush=True)
         return cache
 
@@ -593,6 +615,55 @@ class ResultCache:
         path = self.archives / filename
         self._generated_archives.add(path)
         return path
+
+    def start_run(self, commandline: str) -> None:
+        """Record the full benchmark invocation before starting any work."""
+        self.commandline = commandline
+        self.store_run("running")
+
+    def store_run(self, status: str, failure_reason: str = "") -> None:
+        """Atomically store run-level status, invocation, and failure details."""
+        self._write_json(
+            self.run_path,
+            {
+                "schema": RESULT_CACHE_SCHEMA,
+                "status": status,
+                "commandline": self.commandline,
+                "cwd": str(Path.cwd()),
+                "failure_reason": failure_reason,
+                "updated_at": dt.datetime.now().astimezone().isoformat(
+                    timespec="seconds"
+                ),
+            },
+        )
+
+    def remove_archive(self, path: Path) -> None:
+        """Remove one generated archive as soon as its last consumer finishes."""
+        if path not in self._generated_archives:
+            return
+        path.unlink(missing_ok=True)
+        self._generated_archives.discard(path)
+
+    def remove_archives(self) -> None:
+        """Best-effort removal of all generated archives, preserving unrelated files."""
+        for path in sorted(self._generated_archives, key=str):
+            try:
+                self.remove_archive(path)
+            except OSError as error:
+                print(
+                    f"Warning: could not remove generated archive {path}: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    @staticmethod
+    def _write_json(path: Path, payload: dict[str, object]) -> None:
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(path)
 
     def load(self, result: Result) -> Result | None:
         path = self.path(result)
@@ -618,7 +689,7 @@ class ResultCache:
                 archive_bytes=(
                     int(archive_bytes) if archive_bytes is not None else None
                 ),
-                detail=data["detail"],
+                detail=str(data.get("detail") or data.get("failure_reason") or ""),
                 peak_rss_bytes=(
                     int(peak_rss_bytes) if peak_rss_bytes is not None else None
                 ),
@@ -650,6 +721,8 @@ class ResultCache:
                     if data.get("bytes_written") is not None
                     else None
                 ),
+                commandline=str(data.get("commandline") or ""),
+                cwd=str(data["cwd"]) if data.get("cwd") is not None else None,
             )
             if self.identity(cached) != identity:
                 return None
@@ -675,6 +748,9 @@ class ResultCache:
                 "seconds": result.seconds,
                 "archive_bytes": result.archive_bytes,
                 "detail": result.detail,
+                "failure_reason": result.failure_reason,
+                "commandline": result.commandline,
+                "cwd": result.cwd,
                 "peak_rss_bytes": result.peak_rss_bytes,
                 "total_cpu_seconds": result.total_cpu_seconds,
                 "average_cpu_percent": result.average_cpu_percent,
@@ -693,17 +769,11 @@ class ResultCache:
                 ],
             },
         }
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(path)
+        self._write_json(path, payload)
 
     def cleanup(self) -> None:
+        self.remove_archives()
         shutil.rmtree(self.root)
-        for path in self._generated_archives:
-            path.unlink(missing_ok=True)
         try:
             self.root.parent.rmdir()
         except OSError:
@@ -711,10 +781,36 @@ class ResultCache:
             pass
 
 
-def finish_result_cache(cache: ResultCache, *, keep: bool) -> None:
-    """Keep or remove a completed run's results and generated archives."""
+def _discard_archive(cache: ResultCache, path: Path) -> None:
+    """Remove a generated archive without hiding the benchmark's original result."""
+    try:
+        cache.remove_archive(path)
+    except OSError as error:
+        print(
+            f"Warning: could not remove generated archive {path}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def finish_result_cache(
+    cache: ResultCache, *, keep: bool, failed: bool = False
+) -> None:
+    """Remove generated archives and retain result JSON for failed runs."""
+    cache.remove_archives()
     if keep:
-        print(f"Result cache kept: {cache.root}", file=sys.stderr, flush=True)
+        print(
+            f"Result cache kept (JSON only; generated archives removed): {cache.root}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    if failed:
+        print(
+            f"Result cache kept after failure: {cache.root}",
+            file=sys.stderr,
+            flush=True,
+        )
         return
     try:
         cache.cleanup()
@@ -726,6 +822,31 @@ def finish_result_cache(cache: ResultCache, *, keep: bool) -> None:
         )
     else:
         print(f"Result cache removed: {cache.root}", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def _record_benchmark_failure(cache: ResultCache) -> Iterator[None]:
+    """Serialize failures and interruption before temporary data is discarded."""
+
+    def record_failure(reason: str) -> None:
+        try:
+            cache.store_run("failed", reason)
+        except OSError as store_error:
+            print(
+                f"Warning: could not record benchmark failure: {store_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        cache.remove_archives()
+
+    try:
+        yield
+    except KeyboardInterrupt:
+        record_failure("interrupted by user")
+        raise
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        record_failure(str(error))
+        raise
 
 
 def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
@@ -812,7 +933,11 @@ def create_command(
 ) -> tuple[list[str], Path | None]:
     parent = source.parent
     name = source.name
-    if creator == "zarc" and fmt in ZARC_EXPORT_FORMATS:
+    if creator == "zarc":
+        creator = "zarc export" if fmt in ZARC_EXPORT_FORMATS else "zarc create"
+    if creator == "zarc export":
+        if fmt not in ZARC_EXPORT_FORMATS:
+            raise ValueError("zarc export requires a foreign output format")
         if source_archive is None:
             raise ValueError("source_archive is required for zarc export benchmarks")
         command = [
@@ -830,6 +955,15 @@ def create_command(
             command.extend(["--compression-level", str(level)])
         command.extend([str(source_archive), str(archive)])
         return command, None
+    if creator == "zarc create":
+        if fmt not in BENCHMARK_FORMATS:
+            raise ValueError(f"unsupported creation format: {fmt}")
+        command = [tools["zarc"], "create", "--no-config", "--no-progress"]
+        level = zarc_compression_level(fmt)
+        if level is not None:
+            command.extend(["--compression-level", str(level)])
+        command.extend([str(archive), name])
+        return command, parent
     if fmt == "zip":
         return [tools["zip"], "-q", "-r", "-6", "-y", str(archive), name], parent
     if fmt == "7z":
@@ -877,29 +1011,38 @@ def creation_specs(
     *,
     zarc_only: bool = False,
 ) -> list[tuple[str, str, str, list[str]]]:
-    """Return (format, creator label, command format, required tools) benchmark cases."""
-    native = [
-        ("zip", "native: zip", "zip", ["zip"]),
-        ("7z", "native: 7z", "7z", ["7z"]),
-        ("rar", "native: rar", "rar", ["rar"]),
-        ("tar", "native: tar", "tar", ["tar"]),
-        ("tar.gz", "native: tar", "tar.gz", ["tar"]),
-        ("tar.xz", "native: tar", "tar.xz", ["tar"]),
-        ("zar", "zarc", "zar", ["zarc"]),
-    ]
-    direct = [(fmt, "zarc", fmt, ["zarc"]) for fmt in ZARC_EXPORT_FORMATS]
-    for i in reversed(range(len(native))):
-        try:
-            idx = ZARC_EXPORT_FORMATS.index(native[i][0])
-            native.insert(i + 1, direct[idx])
-        except ValueError:
+    """Return (format, creator label, command format, required tools) cases.
+
+    Foreign formats include separate `zarc export` and direct `zarc create` cases.
+    """
+    native_specs = {
+        "zip": ("zip", "native: zip", "zip", ["zip"]),
+        "7z": ("7z", "native: 7z", "7z", ["7z"]),
+        "rar": ("rar", "native: rar", "rar", ["rar"]),
+        "tar": ("tar", "native: tar", "tar", ["tar"]),
+        "tar.gz": ("tar.gz", "native: tar", "tar.gz", ["tar"]),
+        "tar.xz": ("tar.xz", "native: tar", "tar.xz", ["tar"]),
+    }
+    specs = []
+    for fmt in BENCHMARK_FORMATS:
+        if fmt == "zar":
+            specs.append(("zar", "zarc create", "zar", ["zarc"]))
             continue
-    included = {fmt for fmt, creator, _, _ in native if creator == "zarc"}
-    native.extend(spec for spec in direct if spec[0] not in included)
+        specs.extend(
+            [
+                native_specs[fmt],
+                (fmt, "zarc export", fmt, ["zarc"]),
+                (fmt, "zarc create", fmt, ["zarc"]),
+            ]
+        )
     selected = set(normalize_formats(formats))
-    specs = [spec for spec in native if spec[0] in selected]
+    specs = [spec for spec in specs if spec[0] in selected]
     if zarc_only:
-        return [spec for spec in specs if spec[1] == "zarc"]
+        return [
+            spec
+            for spec in specs
+            if spec[1] in ("zarc export", "zarc create")
+        ]
     return specs
 
 
@@ -1364,15 +1507,16 @@ def create_rar_fixture(
     tools: dict[str, str],
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    result: Result | None = None,
 ) -> None:
     rar = tools.get("rar")
     if not rar:
         raise RuntimeError("RAR fixture preparation requires the `rar` command")
-    run(
-        [rar, "a", "-r", "-idq", "-m3", "-ol", str(output), source.name],
-        cwd=source.parent,
-        timeout=timeout,
-    )
+    command = [rar, "a", "-r", "-idq", "-m3", "-ol", str(output), source.name]
+    cwd = source.parent
+    if result is not None:
+        _set_command(result, command, cwd)
+    run(command, cwd=cwd, timeout=timeout)
 
 
 def _average_series(
@@ -1771,6 +1915,10 @@ def _web_result_data(result: Result) -> dict[str, object]:
         "tool": result.tool,
         "toolId": result.tool_id,
         "status": result.status,
+        "detail": result.detail,
+        "failureReason": result.failure_reason,
+        "commandline": result.commandline,
+        "cwd": result.cwd,
         "seconds": result.seconds,
         "minimum": min(result.seconds) if result.seconds else None,
         "median": result.median,
@@ -2037,6 +2185,18 @@ tbody tr:hover { background: var(--row-hover); }
 tbody tr:last-child td { border-bottom: 0; }
 .footnote { margin-top: 16px; }
 .error { color: var(--error); font-weight: 650; }
+tbody tr.failure-row { cursor: help; }
+tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
+#failure-popover {
+  position: fixed; z-index: 100; max-width: min(36rem, calc(100vw - 24px));
+  max-height: min(20rem, calc(100vh - 24px)); overflow: auto; padding: 10px 12px;
+  border: 1px solid var(--error); border-radius: 6px; background: var(--panel-solid);
+  color: var(--text); box-shadow: var(--shadow-hover); pointer-events: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5;
+}
+#failure-popover[hidden] { display: none; }
+#failure-popover .popover-title { margin-bottom: 4px; color: var(--error); font-weight: 750; }
+#failure-popover .popover-command { display: block; margin-top: 8px; color: var(--muted); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @keyframes series-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
@@ -2114,7 +2274,7 @@ tbody tr:last-child td { border-bottom: 0; }
   <h2 id="totals-heading">Measured totals</h2>
   <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Average CPU is CPU seconds divided by wall-clock seconds. Read and written values are operating-system device I/O counters where available; — means unavailable.</p>
   <div class="table-wrapper"><table>
-    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Read</th><th>Written</th><th>Max RSS</th></tr></thead>
+    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Read</th><th>Written</th><th>Max RSS</th><th>Status</th></tr></thead>
     <tbody id="totals-body"></tbody>
   </table></div>
 </section>
@@ -2129,8 +2289,9 @@ tbody tr:last-child td { border-bottom: 0; }
     <tbody id="tools-body"></tbody>
   </table></div>
 </section>
-<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads.</p>
+<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads. Hover over or focus a failed row to see its failure reason and command; Escape dismisses the popup.</p>
 </main>
+<div id="failure-popover" role="tooltip" hidden></div>
 <script type="application/json" id="benchmark-data">__BENCHMARK_DATA__</script>
 <script>
 (() => {
@@ -2192,6 +2353,72 @@ tbody tr:last-child td { border-bottom: 0; }
     if (text !== undefined) node.textContent = text;
     return node;
   };
+  const failurePopover = byId('failure-popover');
+  let activeFailureRow = null;
+  let failureHideTimer = 0;
+  const cancelFailureHide = () => {
+    if (failureHideTimer) window.clearTimeout(failureHideTimer);
+    failureHideTimer = 0;
+  };
+  const hideFailure = row => {
+    if (row && activeFailureRow !== row) return;
+    cancelFailureHide();
+    activeFailureRow = null;
+    failurePopover.hidden = true;
+    failurePopover.style.visibility = '';
+  };
+  const scheduleFailureHide = row => {
+    cancelFailureHide();
+    failureHideTimer = window.setTimeout(() => {
+      failureHideTimer = 0;
+      hideFailure(row);
+    }, 150);
+  };
+  const positionFailure = () => {
+    if (!activeFailureRow) return;
+    const rect = activeFailureRow.getBoundingClientRect();
+    failurePopover.style.visibility = 'hidden';
+    failurePopover.hidden = false;
+    const width = failurePopover.offsetWidth;
+    const height = failurePopover.offsetHeight;
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+    const below = rect.bottom + 8;
+    const top = below + height <= window.innerHeight - 12
+      ? below : Math.max(12, rect.top - height - 8);
+    failurePopover.style.left = `${left}px`;
+    failurePopover.style.top = `${top}px`;
+    failurePopover.style.visibility = 'visible';
+  };
+  const showFailure = row => {
+    cancelFailureHide();
+    activeFailureRow = row;
+    clearNode(failurePopover);
+    failurePopover.append(element('div', 'popover-title', 'Failure reason'));
+    failurePopover.append(element('div', '',
+      row.dataset.failureReason || 'No failure reason was recorded.'));
+    if (row.dataset.commandline) {
+      const cwd = row.dataset.cwd ? `\nWorking directory: ${row.dataset.cwd}` : '';
+      failurePopover.append(element('div', 'popover-command',
+        `Command: ${row.dataset.commandline}${cwd}`));
+    }
+    failurePopover.hidden = false;
+    positionFailure();
+  };
+  const bindFailurePopup = row => {
+    row.tabIndex = 0;
+    row.setAttribute('aria-describedby', 'failure-popover');
+    row.addEventListener('mouseenter', () => showFailure(row));
+    row.addEventListener('mouseleave', () => scheduleFailureHide(row));
+    row.addEventListener('focus', () => showFailure(row));
+    row.addEventListener('blur', () => scheduleFailureHide(row));
+  };
+  failurePopover.addEventListener('mouseenter', cancelFailureHide);
+  failurePopover.addEventListener('mouseleave', () => scheduleFailureHide());
+  window.addEventListener('resize', positionFailure);
+  window.addEventListener('scroll', positionFailure, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') hideFailure();
+  });
   const svgElement = (tag, attributes = {}, text) => {
     const node = document.createElementNS(svgNS, tag);
     Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, value));
@@ -2470,24 +2697,33 @@ tbody tr:last-child td { border-bottom: 0; }
   }
   function renderTotals() {
     const body = byId('totals-body');
+    hideFailure();
     clearNode(body);
     const items = selectedResults();
     if (!items.length) {
       const row = document.createElement('tr');
       const cell = element('td', 'empty', 'No results for this archive type');
-      cell.colSpan = 8;
+      cell.colSpan = 9;
       row.append(cell);
       body.append(row);
       return;
     }
     items.forEach(result => {
       const row = document.createElement('tr');
+      if (result.status === 'failed') {
+        row.classList.add('failure-row');
+        row.dataset.failureReason = result.failureReason || result.detail ||
+          'No failure reason was recorded.';
+        if (result.commandline) row.dataset.commandline = result.commandline;
+        if (result.cwd) row.dataset.cwd = result.cwd;
+        bindFailurePopup(row);
+      }
       const values = [
         result.operation, result.label, result.tool,
         formatOptional(result.totalCpuSeconds, ' s', 3),
         formatOptional(result.averageCpuPercent, ' %', 1),
         formatBytes(result.bytesRead), formatBytes(result.bytesWritten),
-        formatBytes(result.peakRssBytes),
+        formatBytes(result.peakRssBytes), String(result.status || 'unknown').toUpperCase(),
       ];
       values.forEach(value => row.append(element('td', '', value)));
       body.append(row);
@@ -2666,7 +2902,7 @@ def markdown_report(
     ]
     if zarc_only:
         lines.append(
-            "- Filter: only zarc creation/export and import/extraction cases; native tools and fixtures were excluded."
+            "- Filter: only zarc export/create and import/extraction cases; native tools and fixtures were excluded."
         )
     if chart_path is not None:
         lines.extend(
@@ -2768,18 +3004,18 @@ def markdown_report(
             "## Notes",
             "",
             (
-                "- RAR creation uses only `zarc export`; the native RAR fixture is skipped."
+                "- RAR creation uses `zarc export` and `zarc create`; the native RAR fixture is skipped."
                 if zarc_only
-                else "- RAR creation is timed with native `rar` and `zarc export`; an additional untimed RAR fixture supports extractor comparison."
+                else "- RAR creation is timed with native `rar`, `zarc export`, and `zarc create`; an additional untimed RAR fixture supports extractor comparison."
             ),
-            "- Every selected foreign output format is also exported from the source ZAR with `zarc export --existing overwrite`; Windows adds `--collision rename`. Those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
+            "- Every selected foreign output format is measured through `zarc export --existing overwrite` from the source ZAR and through direct `zarc create` from the extracted tree; Windows export adds `--collision rename`. Those rows compare zarc's two creation paths for ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
             (
                 "- Extraction rows use only `zarc`'s importer; native extractors are excluded."
                 if zarc_only
                 else "- Extraction rows compare each selected format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command."
             ),
-            "- Input format names identify the archive producer: plain names are native-tool outputs, `(zarc)` marks `zarc export` output, and `(rar)` marks the additional native RAR fixture. The Tool column identifies the extractor.",
+            "- Input format names identify the archive producer: plain names are native-tool outputs, `(zarc export)` and `(zarc create)` identify zarc's two creation paths, and `(rar)` marks the additional native RAR fixture. The Tool column identifies the extractor.",
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
             "- CPU totals sum user and system CPU seconds across each process tree and all repetitions. Average CPU percentage is total CPU seconds divided by summed wall-clock seconds times 100, so multicore results can exceed 100%.",
             "- Read and written totals use operating-system device I/O counters where available, summed across repetitions. They are not logical or cache-served reads. Read/write timeline speeds use counter deltas averaged into 100 ms buckets; unavailable counters and unsampled short operations show —.",
@@ -2896,6 +3132,7 @@ def benchmark(
     extract_base: Path | None = None,
     export_base: Path | None = None,
     zarc_only: bool = False,
+    commandline: str | None = None,
 ) -> int:
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
@@ -2927,6 +3164,7 @@ def benchmark(
         cache_base=cache_base,
         export_base=export_base,
         zarc_only=zarc_only,
+        commandline=commandline or shlex.join([sys.executable, *sys.argv]),
     )
 
     def record(results: list[Result], result: Result) -> None:
@@ -2945,7 +3183,10 @@ def benchmark(
 
     create_results: list[Result] = []
     extract_results: list[Result] = []
-    with benchmark_temporary_directory(extract_base) as temporary:
+    with (
+        _record_benchmark_failure(cache),
+        benchmark_temporary_directory(extract_base) as temporary,
+    ):
         work = Path(temporary)
         source_extract = work / "source"
         source_extract.mkdir()
@@ -2976,23 +3217,21 @@ def benchmark(
         rar_ready = False
         if "rar" in selected_formats and not zarc_only and "rar" in tools:
             report_progress("setup", 3, 3, "prepare untimed RAR fixture")
+            fixture_result = Result("extract", "rar", "rar/unrar + zarc")
             try:
-                create_rar_fixture(source, rar_path, tools, timeout=timeout)
+                create_rar_fixture(
+                    source, rar_path, tools, timeout=timeout, result=fixture_result
+                )
                 rar_ready = True
                 print(
                     f"  RAR fixture ready: {rar_path.stat().st_size / MIB:.1f} MiB",
                     file=sys.stderr,
                     flush=True,
                 )
-            except (RuntimeError, subprocess.TimeoutExpired) as error:
-                result = Result(
-                    "extract",
-                    "rar",
-                    "rar/unrar + zarc",
-                    status="failed",
-                    detail=f"RAR fixture: {error}",
-                )
-                record(extract_results, result)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                fixture_result.status = "failed"
+                fixture_result.detail = f"RAR fixture: {error}"
+                record(extract_results, fixture_result)
                 print(
                     f"  result: RAR fixture FAILED: {error}",
                     file=sys.stderr,
@@ -3023,9 +3262,13 @@ def benchmark(
                     f"{fmt}/{tool_name}: SKIPPED ({result.detail})",
                 )
                 continue
-            creator_filename = "native" if tool_name.startswith("native:") else "zarc"
+            creator_filename = (
+                "native"
+                if tool_name.startswith("native:")
+                else safe_path_component(tool_name)
+            )
             output = cache.archive(f"source-{creator_filename}.{fmt}")
-            zarc_export = tool_name == "zarc" and fmt != "zar"
+            zarc_export = tool_name == "zarc export"
             cached = load_cached(result)
             if cached is not None:
                 archive_valid = False
@@ -3068,7 +3311,7 @@ def benchmark(
                         f"{fmt}/{tool_name} iteration {iteration + 1}/{repetitions}: running",
                     )
                     # Exercise export's overwrite policy on repeated runs. Native
-                    # tools and ZAR creation still require a clean output path.
+                    # tools and direct creation still require a clean output path.
                     if not zarc_export:
                         output.unlink(missing_ok=True)
                     command, cwd = create_command(
@@ -3076,9 +3319,10 @@ def benchmark(
                         output,
                         source,
                         tools,
-                        creator="zarc" if zarc_export else "native",
+                        creator=tool_name if tool_name.startswith("zarc") else "native",
                         source_archive=archive,
                     )
+                    _set_command(result, command, cwd)
                     print("Run command:", " ".join(command), flush=True)
                     start = time.perf_counter()
                     iteration_memory: list[MonitorSample | tuple[float, int]] = []
@@ -3110,7 +3354,7 @@ def benchmark(
                 result.archive_bytes = output.stat().st_size
                 created_archives[f"{fmt}/{tool_name}"] = output
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-                output.unlink(missing_ok=True)
+                _discard_archive(cache, output)
                 result.status = "failed"
                 result.detail = str(error)
             record(create_results, result)
@@ -3208,6 +3452,7 @@ def benchmark(
                         command, cwd = extraction_command_for_tool(
                             fmt, label, executable, input_archive, destination, tools
                         )
+                        _set_command(result, command, cwd)
                         print("Run command:", " ".join(command), flush=True)
                         start = time.perf_counter()
                         task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
@@ -3280,6 +3525,7 @@ def benchmark(
                     total_extractors,
                     f"{fmt}/{label} result: {summary}",
                 )
+            _discard_archive(cache, input_archive)
         if (
             "rar" in selected_formats
             and not zarc_only
@@ -3303,6 +3549,8 @@ def benchmark(
                 "rar: SKIPPED (RAR utility unavailable)",
             )
 
+        # The manifest is in memory now; the extracted source is no longer needed.
+        shutil.rmtree(source_extract)
         report_progress(
             "report", 1, 1, f"write results, SVG, and web report to {report}"
         )
@@ -3320,7 +3568,15 @@ def benchmark(
             archive_sha256=cache.archive_sha256,
             machine_paths=(archive, report.parent, cache.root, cache.archives, work),
         )
-        finish_result_cache(cache, keep=keep_cache)
+        failure_reason = "\n".join(
+            f"{cache.identity(result)}: {result.detail or 'No failure reason recorded.'}"
+            for result in create_results + extract_results
+            if result.status == "failed"
+        )
+        cache.store_run("failed" if failure_reason else "ok", failure_reason)
+        finish_result_cache(
+            cache, keep=keep_cache, failed=bool(failure_reason)
+        )
         print(f"Chart written to {chart_path}", flush=True)
         print(f"Web report written to {web_path}", flush=True)
     failures = sum(
@@ -3341,6 +3597,8 @@ def benchmark(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    invocation = shlex.join([sys.executable, sys.argv[0], *arguments])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--archive",
@@ -3383,7 +3641,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--zarc-only",
         action="store_true",
         help=(
-            "benchmark only zarc creation/export and import/extraction cases; "
+            "benchmark only zarc export/create and import/extraction cases; "
             "native tools and fixtures are excluded"
         ),
     )
@@ -3416,7 +3674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         metavar="PATH",
         help=(
-            "parent directory for generated native and zarc export archives "
+            "parent directory for generated native and zarc archives "
             "(default: the result cache's archives directory)"
         ),
     )
@@ -3424,8 +3682,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--keep-cache",
         action="store_true",
         help=(
-            "keep result JSON and generated archives after a successful report "
-            "(default: remove them; interrupted runs always keep them)"
+            "keep result JSON after the run (generated archives are always "
+            "deleted after use; failures retain JSON by default)"
         ),
     )
     parser.add_argument(
@@ -3433,7 +3691,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="only check required utilities, print any missing tools, and stop",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     if args.iterations < 1:
         parser.error("--iterations must be at least 1")
     if args.timeout <= 0:
@@ -3494,6 +3752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             export_base=(
                 args.export_base.resolve() if args.export_base is not None else None
             ),
+            commandline=invocation,
         )
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"benchmark failed: {error}", file=sys.stderr, flush=True)

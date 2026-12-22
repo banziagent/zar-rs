@@ -316,6 +316,77 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             cache.cleanup()
             self.assertFalse(cache.root.exists())
 
+    def test_failed_run_preserves_json_and_removes_generated_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = benchmark.ResultCache(Path(temporary) / "run")
+            invocation = "python benchmark_extract_create.py --format tar"
+            cache.start_run(invocation)
+            result = benchmark.Result(
+                "create",
+                "tar",
+                "zarc create",
+                status="failed",
+                detail="exit 42: intentional failure",
+                commandline="zarc create output.tar source",
+                cwd="/tmp/source parent",
+            )
+            cache.store(result)
+            cache.store_run("failed", result.failure_reason)
+            generated = cache.archive("source-zarc-create.tar")
+            generated.write_bytes(b"partial archive")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                benchmark.finish_result_cache(cache, keep=False, failed=True)
+
+            self.assertTrue(cache.root.is_dir())
+            self.assertFalse(generated.exists())
+            payload = json.loads(cache.path(result).read_text(encoding="utf-8"))
+            self.assertEqual(payload["result"]["failure_reason"], result.detail)
+            self.assertEqual(payload["result"]["commandline"], result.commandline)
+            self.assertEqual(payload["result"]["cwd"], result.cwd)
+            loaded = cache.load(benchmark.Result("create", "tar", "zarc create"))
+            assert loaded is not None
+            self.assertEqual(loaded.failure_reason, result.detail)
+            self.assertEqual(loaded.commandline, result.commandline)
+            self.assertEqual(loaded.cwd, result.cwd)
+            run = json.loads(cache.run_path.read_text(encoding="utf-8"))
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["commandline"], invocation)
+            self.assertEqual(run["cwd"], str(Path.cwd()))
+            self.assertEqual(run["failure_reason"], result.detail)
+
+    def test_unexpected_failure_records_invocation_and_cleans_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = benchmark.ResultCache(Path(temporary) / "run")
+            cache.start_run("python benchmark_extract_create.py --format zip")
+            generated = cache.archive("source.zip")
+            generated.write_bytes(b"archive")
+            with (
+                self.assertRaisesRegex(RuntimeError, "setup exploded"),
+                benchmark._record_benchmark_failure(cache),
+            ):
+                raise RuntimeError("setup exploded")
+            self.assertFalse(generated.exists())
+            self.assertTrue(cache.root.is_dir())
+            run = json.loads(cache.run_path.read_text(encoding="utf-8"))
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["failure_reason"], "setup exploded")
+            self.assertEqual(
+                run["commandline"], "python benchmark_extract_create.py --format zip"
+            )
+
+            interrupted = cache.archive("interrupted.zip")
+            interrupted.write_bytes(b"archive")
+            with (
+                self.assertRaises(KeyboardInterrupt),
+                benchmark._record_benchmark_failure(cache),
+            ):
+                raise KeyboardInterrupt
+            self.assertFalse(interrupted.exists())
+            run = json.loads(cache.run_path.read_text(encoding="utf-8"))
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["failure_reason"], "interrupted by user")
+
     def test_result_cache_separates_format_filters(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -397,7 +468,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(unrelated.read_bytes(), b"keep")
             self.assertTrue(export.is_dir())
 
-    def test_finish_result_cache_keep_flag_preserves_results_and_data(self) -> None:
+    def test_finish_result_cache_keep_flag_preserves_only_json(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             cache = benchmark.ResultCache(Path(temporary) / "caches" / "run")
             result = benchmark.Result("create", "zip", "native: zip", status="ok")
@@ -408,7 +479,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as output:
                 benchmark.finish_result_cache(cache, keep=True)
             self.assertTrue(cache.path(result).is_file())
-            self.assertTrue(archive.is_file())
+            self.assertFalse(archive.exists())
             self.assertIn("Result cache kept", output.getvalue())
 
             with contextlib.redirect_stderr(io.StringIO()) as output:
@@ -457,7 +528,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 Path("/tmp/out/a.7z"),
                 source,
                 tools,
-                creator="zarc",
+                creator="zarc export",
                 source_archive=source_archive,
             )
         self.assertEqual(
@@ -476,6 +547,50 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             ],
         )
         self.assertIsNone(cwd)
+
+        with patch.object(benchmark.os, "name", "posix"):
+            command, cwd = benchmark.create_command(
+                "7z",
+                Path("/tmp/out/a.7z"),
+                source,
+                tools,
+                creator="zarc create",
+            )
+        self.assertEqual(
+            command,
+            [
+                "/usr/bin/zarc",
+                "create",
+                "--no-config",
+                "--no-progress",
+                "--compression-level",
+                "5",
+                "/tmp/out/a.7z",
+                "source",
+            ],
+        )
+        self.assertEqual(cwd, source.parent)
+
+        command, cwd = benchmark.create_command(
+            "zar",
+            Path("/tmp/out/a.zar"),
+            source,
+            tools,
+            creator="zarc create",
+        )
+        self.assertEqual(command[:2], ["/usr/bin/zarc", "create"])
+        self.assertNotIn("--compression-level", command)
+        self.assertEqual(command[-2:], ["/tmp/out/a.zar", "source"])
+        self.assertEqual(cwd, source.parent)
+        with self.assertRaises(ValueError):
+            benchmark.create_command(
+                "zar",
+                Path("/tmp/out/a.zar"),
+                source,
+                tools,
+                creator="zarc export",
+                source_archive=source_archive,
+            )
 
         with patch.object(benchmark.os, "name", "posix"):
             command, cwd = benchmark.create_command(
@@ -635,22 +750,26 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 tools = benchmark.locate_tools(relative)
             self.assertEqual(Path(tools["zarc"]), executable.resolve())
 
-    def test_creation_specs_include_each_zarc_export_output_type(self) -> None:
+    def test_creation_specs_include_both_zarc_creation_paths(self) -> None:
         specs = benchmark.creation_specs()
-        exports = [
-            (fmt, creator, command_fmt, required)
-            for fmt, creator, command_fmt, required in specs
-            if creator == "zarc" and fmt != "zar"
-        ]
+        exports = [spec for spec in specs if spec[1] == "zarc export"]
+        creates = [spec for spec in specs if spec[1] == "zarc create"]
         self.assertEqual(
             {fmt for fmt, _, _, _ in exports}, set(benchmark.ZARC_EXPORT_FORMATS)
         )
+        self.assertEqual(
+            {fmt for fmt, _, _, _ in creates}, set(benchmark.BENCHMARK_FORMATS)
+        )
         self.assertTrue(all(required == ["zarc"] for _, _, _, required in exports))
+        self.assertTrue(all(required == ["zarc"] for _, _, _, required in creates))
         self.assertIn(("rar", "native: rar", "rar", ["rar"]), specs)
-        self.assertIn(("rar", "zarc", "rar", ["zarc"]), specs)
+        self.assertIn(("rar", "zarc export", "rar", ["zarc"]), specs)
+        self.assertIn(("rar", "zarc create", "rar", ["zarc"]), specs)
+        self.assertIn(("zar", "zarc create", "zar", ["zarc"]), specs)
         self.assertNotIn("tgz", benchmark.SUPPORTED_FORMATS)
         self.assertNotIn("txz", benchmark.SUPPORTED_FORMATS)
-        self.assertEqual(len(exports), len({fmt for fmt, _, _, _ in exports}))
+        self.assertEqual(len(exports), len(benchmark.ZARC_EXPORT_FORMATS))
+        self.assertEqual(len(creates), len(benchmark.BENCHMARK_FORMATS))
 
     def test_format_filter_normalizes_and_validates(self) -> None:
         self.assertEqual(benchmark.normalize_formats(None), benchmark.BENCHMARK_FORMATS)
@@ -666,8 +785,12 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
     def test_creation_specs_and_required_tools_respect_format_filter(self) -> None:
         specs = benchmark.creation_specs(["zip", "zar"])
         self.assertEqual({fmt for fmt, _, _, _ in specs}, {"zip", "zar"})
-        self.assertEqual(sum(fmt == "zip" for fmt, _, _, _ in specs), 2)
+        self.assertEqual(sum(fmt == "zip" for fmt, _, _, _ in specs), 3)
         self.assertEqual(sum(fmt == "zar" for fmt, _, _, _ in specs), 1)
+        self.assertEqual(
+            {creator for fmt, creator, _, _ in specs if fmt == "zip"},
+            {"native: zip", "zarc export", "zarc create"},
+        )
         self.assertEqual(
             {fmt for fmt, _, _, _ in benchmark.creation_specs(["tar.gz"])},
             {"tar.gz"},
@@ -682,8 +805,22 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
     def test_zarc_only_filters_cases_and_native_preflight(self) -> None:
         specs = benchmark.creation_specs(["zip", "tar", "zar"], zarc_only=True)
         self.assertTrue(specs)
-        self.assertTrue(all(creator == "zarc" for _, creator, _, _ in specs))
+        self.assertTrue(
+            all(
+                creator in ("zarc export", "zarc create")
+                for _, creator, _, _ in specs
+            )
+        )
         self.assertEqual({fmt for fmt, _, _, _ in specs}, {"zip", "tar", "zar"})
+        for fmt in ("zip", "tar"):
+            self.assertEqual(
+                {creator for current, creator, _, _ in specs if current == fmt},
+                {"zarc export", "zarc create"},
+            )
+        self.assertEqual(
+            [creator for fmt, creator, _, _ in specs if fmt == "zar"],
+            ["zarc create"],
+        )
 
         tools = {
             name: f"/bin/{name}"
@@ -797,6 +934,15 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(benchmark.main(["--format", "zar"]), 0)
         self.assertTrue(run_benchmark.call_args_list[0].kwargs["keep_cache"])
         self.assertFalse(run_benchmark.call_args_list[1].kwargs["keep_cache"])
+        self.assertIn(
+            sys.executable, run_benchmark.call_args_list[0].kwargs["commandline"]
+        )
+        self.assertIn(
+            "--keep-cache", run_benchmark.call_args_list[0].kwargs["commandline"]
+        )
+        self.assertIn(
+            "--format", run_benchmark.call_args_list[1].kwargs["commandline"]
+        )
 
     def test_main_forwards_zarc_only_and_skips_native_preflight(self) -> None:
         tools = {"zarc": "/bin/zarc"}
@@ -1427,6 +1573,49 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn(text, page)
         self.assertNotIn("__WEB_", page)
 
+    def test_interactive_web_report_failure_popup_data_and_interactions(self) -> None:
+        failure = 'exit 42\n</script><script>alert("failure")</script>'
+        commandline = "zarc create 'output file.tar' source"
+        failed = benchmark.Result(
+            "create",
+            "tar",
+            "zarc create",
+            status="failed",
+            detail=failure,
+            commandline=commandline,
+            cwd="/tmp/source parent",
+        )
+        page = benchmark.interactive_web_report([failed], [], 1024)
+        match = re.search(
+            r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+            page,
+            re.DOTALL,
+        )
+        assert match is not None
+        self.assertNotIn("</script>", match.group(1))
+        result = json.loads(match.group(1))["machines"][0]["testdata"][0][
+            "results"
+        ][0]
+        self.assertEqual(result["failureReason"], failure)
+        self.assertEqual(result["commandline"], commandline)
+        self.assertEqual(result["cwd"], "/tmp/source parent")
+        for text in (
+            'id="failure-popover" role="tooltip" hidden',
+            "<th>Status</th>",
+            "if (result.status === 'failed')",
+            "row.classList.add('failure-row')",
+            "row.dataset.failureReason = result.failureReason",
+            "row.addEventListener('mouseenter', () => showFailure(row))",
+            "row.addEventListener('focus', () => showFailure(row))",
+            "failurePopover.addEventListener('mouseenter', cancelFailureHide)",
+            "failurePopover.addEventListener('mouseleave', () => scheduleFailureHide())",
+            "if (event.key === 'Escape') hideFailure();",
+            "const positionFailure = () =>",
+            "window.innerWidth - width - 12",
+            "window.innerHeight - 12",
+        ):
+            self.assertIn(text, page)
+
     def test_web_report_merges_matching_hash_and_preserves_template(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
@@ -1672,12 +1861,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("Max RSS", report)
             self.assertNotIn("Peak RSS", report)
             self.assertIn(
-                "Every selected foreign output format is also exported from the source ZAR "
-                "with `zarc export --existing overwrite`",
+                "Every selected foreign output format is measured through "
+                "`zarc export --existing overwrite` from the source ZAR and through "
+                "direct `zarc create` from the extracted tree",
                 report,
             )
-            self.assertIn("Windows adds `--collision rename`", report)
-            self.assertIn("`(zarc)` marks `zarc export` output", report)
+            self.assertIn("Windows export adds `--collision rename`", report)
+            self.assertIn(
+                "`(zarc export)` and `(zarc create)` identify zarc's two creation paths",
+                report,
+            )
             self.assertIn("The Tool column identifies the extractor", report)
             self.assertIn(
                 "![Archive size, creation time, extraction time, and RAM charts](./charts.svg)",
@@ -1702,9 +1895,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 1,
                 zarc_only=True,
             )
-            self.assertIn("Filter: only zarc creation/export", report)
+            self.assertIn("Filter: only zarc export/create", report)
             self.assertIn("native tools and fixtures were excluded", report)
-            self.assertIn("RAR creation uses only `zarc export`", report)
+            self.assertIn("RAR creation uses `zarc export` and `zarc create`", report)
             self.assertIn("Extraction rows use only `zarc`'s importer", report)
             self.assertNotIn("RAR creation is timed with native `rar`", report)
             self.assertNotIn("Extraction rows compare each selected format", report)
