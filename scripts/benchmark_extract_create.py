@@ -193,9 +193,7 @@ class Result:
         return f"{self.operation}:{self.format_id}"
 
 
-def _set_command(
-    result: Result, command: Sequence[str], cwd: Path | None
-) -> None:
+def _set_command(result: Result, command: Sequence[str], cwd: Path | None) -> None:
     """Record the exact command line for the current or failed iteration."""
     result.commandline = shlex.join([str(part) for part in command])
     result.cwd = str(cwd) if cwd is not None else None
@@ -635,9 +633,9 @@ class ResultCache:
                 "commandline": self.commandline,
                 "cwd": str(Path.cwd()),
                 "failure_reason": failure_reason,
-                "updated_at": dt.datetime.now().astimezone().isoformat(
-                    timespec="seconds"
-                ),
+                "updated_at": dt.datetime.now()
+                .astimezone()
+                .isoformat(timespec="seconds"),
             },
         )
 
@@ -1042,11 +1040,7 @@ def creation_specs(
     selected = set(normalize_formats(formats))
     specs = [spec for spec in specs if spec[0] in selected]
     if zarc_only:
-        return [
-            spec
-            for spec in specs
-            if spec[1] in ("zarc export", "zarc create")
-        ]
+        return [spec for spec in specs if spec[1] in ("zarc export", "zarc create")]
     return specs
 
 
@@ -3556,9 +3550,7 @@ def benchmark(
                     summary += f", archive {result.archive_bytes / MIB:.1f} MiB"
             if result.detail:
                 summary += f": {result.detail.splitlines()[0]}"
-            report_progress(
-                phase, index, total, f"{fmt}/{tool_name} result: {summary}"
-            )
+            report_progress(phase, index, total, f"{fmt}/{tool_name} result: {summary}")
             return result, output, result.status == "ok"
 
         def run_extraction(
@@ -3688,9 +3680,7 @@ def benchmark(
                 summary += f", median {result.median:.3f} s"
             if result.detail:
                 summary += f": {result.detail.splitlines()[0]}"
-            report_progress(
-                "extract", index, total, f"{fmt}/{label} result: {summary}"
-            )
+            report_progress("extract", index, total, f"{fmt}/{label} result: {summary}")
 
         # Extract the testdata ZAR first. One tree is retained for all creation
         # cases; additional measured repetitions are verified and removed at once.
@@ -3909,12 +3899,9 @@ def benchmark(
             if result.status == "failed"
         )
         cache.store_run("failed" if failure_reason else "ok", failure_reason)
-        finish_result_cache(
-            cache, keep=keep_cache, failed=bool(failure_reason)
-        )
+        finish_result_cache(cache, keep=keep_cache, failed=bool(failure_reason))
         print(f"Chart written to {chart_path}", flush=True)
         print(f"Web report written to {web_path}", flush=True)
-
 
     failures = sum(
         result.status == "failed" for result in create_results + extract_results
@@ -4071,7 +4058,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     try:
-        return benchmark(
+        started = time.monotonic()
+        rc = benchmark(
             args.archive.resolve(),
             args.zarc,
             args.report.resolve(),
@@ -4091,6 +4079,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             commandline=invocation,
         )
+        elapsed = time.monotonic() - started
+        print(f"Benchmark finished after (rc={rc}): {elapsed:.2f} seconds", flush=True)
+        return rc
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"benchmark failed: {error}", file=sys.stderr, flush=True)
         return 1
