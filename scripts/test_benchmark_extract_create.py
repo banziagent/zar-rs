@@ -335,6 +335,23 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             zip_cache.cleanup()
             tar_cache.cleanup()
 
+    def test_result_cache_separates_zarc_only_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "source.zar"
+            archive.write_bytes(b"archive")
+            with (
+                patch.object(benchmark.Path, "cwd", return_value=root),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                full_cache = benchmark.ResultCache.create(archive, 1, 10, {})
+                zarc_cache = benchmark.ResultCache.create(
+                    archive, 1, 10, {}, zarc_only=True
+                )
+            self.assertNotEqual(full_cache.root, zarc_cache.root)
+            full_cache.cleanup()
+            zarc_cache.cleanup()
+
     def test_result_cache_uses_custom_base(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -576,6 +593,38 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             )
         self.assertNotIn("--collision", extract)
 
+    def test_extraction_command_for_tool_matches_label(self) -> None:
+        tools = {
+            name: f"/bin/{name}"
+            for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar")
+        }
+        archive = Path("/tmp/input.archive")
+        destination = Path("/tmp/output")
+        for fmt in ("zip", "7z", "tar", "tar.gz", "tar.xz", "rar", "zar"):
+            with self.subTest(fmt=fmt):
+                command, _ = benchmark.extraction_command_for_tool(
+                    fmt, "zarc", tools["zarc"], archive, destination, tools
+                )
+                self.assertEqual(command[:2], [tools["zarc"], "extract"])
+
+        command, _ = benchmark.extraction_command_for_tool(
+            "zip", "unzip", tools["unzip"], archive, destination, tools
+        )
+        self.assertEqual(command[0], tools["unzip"])
+        command, _ = benchmark.extraction_command_for_tool(
+            "rar", "unrar", tools["unrar"], archive, destination, tools
+        )
+        self.assertEqual(command[:2], [tools["unrar"], "x"])
+        command, _ = benchmark.extraction_command_for_tool(
+            "zip",
+            "unzip (zip fallback)",
+            "/custom/unzip",
+            archive,
+            destination,
+            tools,
+        )
+        self.assertEqual(command[0], "/custom/unzip")
+
     def test_locate_tools_resolves_relative_zarc_for_subprocess_cwds(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             executable = Path(temporary) / "zarc"
@@ -629,6 +678,40 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(benchmark.missing_tools(tools, ["zip"]), ["zip", "unzip"])
         self.assertEqual(benchmark.missing_tools(tools, ["7z"]), ["7z"])
         self.assertEqual(benchmark.missing_tools(tools, ["rar"]), ["rar"])
+
+    def test_zarc_only_filters_cases_and_native_preflight(self) -> None:
+        specs = benchmark.creation_specs(["zip", "tar", "zar"], zarc_only=True)
+        self.assertTrue(specs)
+        self.assertTrue(all(creator == "zarc" for _, creator, _, _ in specs))
+        self.assertEqual({fmt for fmt, _, _, _ in specs}, {"zip", "tar", "zar"})
+
+        tools = {
+            name: f"/bin/{name}"
+            for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar")
+        }
+        for fmt in ("zip", "7z", "tar", "tar.gz", "tar.xz", "rar", "zar"):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(
+                    benchmark.extraction_tools(fmt, tools, zarc_only=True),
+                    [(tools["zarc"], "zarc")],
+                )
+        self.assertEqual(
+            benchmark.extraction_tools(
+                "rar", {"zarc": "/bin/zarc"}, zarc_only=True
+            ),
+            [("/bin/zarc", "zarc")],
+        )
+        selected = ["zip", "7z", "tar", "rar"]
+        self.assertEqual(
+            benchmark.required_tools(selected, zarc_only=True), ("zarc",)
+        )
+        self.assertEqual(
+            benchmark.missing_tools({"zarc": "/bin/zarc"}, selected, zarc_only=True),
+            [],
+        )
+        self.assertEqual(
+            benchmark.missing_tools({}, selected, zarc_only=True), ["zarc"]
+        )
 
     def test_zarc_levels_match_native_creation_levels(self) -> None:
         self.assertEqual(benchmark.ZARC_COMPRESSION_LEVELS["zip"], 6)
@@ -714,6 +797,31 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(benchmark.main(["--format", "zar"]), 0)
         self.assertTrue(run_benchmark.call_args_list[0].kwargs["keep_cache"])
         self.assertFalse(run_benchmark.call_args_list[1].kwargs["keep_cache"])
+
+    def test_main_forwards_zarc_only_and_skips_native_preflight(self) -> None:
+        tools = {"zarc": "/bin/zarc"}
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(
+                benchmark.main(["--format", "zip,rar", "--zarc-only"]), 0
+            )
+        self.assertTrue(run_benchmark.call_args.kwargs["zarc_only"])
+        self.assertNotIn("MISSING", output.getvalue())
+        self.assertNotIn("optional unrar", output.getvalue())
+
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark") as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                benchmark.main(["--format", "zip", "--zarc-only", "--check-tools"]),
+                0,
+            )
+        run_benchmark.assert_not_called()
 
     def test_main_forwards_base_paths_and_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1098,12 +1206,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             ):
                 tar_tools = benchmark.used_tool_information(tools, ["tar"])
                 rar_tools = benchmark.used_tool_information(tools, ["rar"])
+                zarc_tools = benchmark.used_tool_information(
+                    tools, ["rar"], zarc_only=True
+                )
             self.assertEqual(set(tar_tools), {"zarc", "tar"})
             self.assertEqual(tar_tools["tar"]["version"], "tar 1.2.3")
             self.assertEqual(tar_tools["tar"]["path"], tools["tar"])
             self.assertIn("size", tar_tools["tar"])
             self.assertIn("mtime_ns", tar_tools["tar"])
             self.assertEqual(set(rar_tools), {"zarc", "rar", "unrar"})
+            self.assertEqual(set(zarc_tools), {"zarc"})
 
     def test_system_information_includes_os_kernel_and_cpu_details(self) -> None:
         def system_files(path: Path) -> dict[str, str]:
@@ -1572,6 +1684,30 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 report,
             )
             self.assertIn("[Open the interactive chart directly](./charts.svg)", report)
+
+    def test_markdown_reports_zarc_only_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "input.zar"
+            archive.write_bytes(b"archive")
+            source = Path(temporary) / "source"
+            source.mkdir()
+            (source / "file").write_bytes(b"data")
+            report = benchmark.markdown_report(
+                archive,
+                source,
+                benchmark.manifest(source),
+                [],
+                [],
+                {},
+                1,
+                zarc_only=True,
+            )
+            self.assertIn("Filter: only zarc creation/export", report)
+            self.assertIn("native tools and fixtures were excluded", report)
+            self.assertIn("RAR creation uses only `zarc export`", report)
+            self.assertIn("Extraction rows use only `zarc`'s importer", report)
+            self.assertNotIn("RAR creation is timed with native `rar`", report)
+            self.assertNotIn("Extraction rows compare each selected format", report)
 
 
 

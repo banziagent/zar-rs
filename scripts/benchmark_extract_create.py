@@ -13,7 +13,8 @@ and device I/O counters are sampled where supported. In addition to Markdown and
 SVG reports, the script writes a mergeable interactive HTML report with machine,
 testdata and archive filters, system/tool details, and resource timelines. Use
 `--format` or `--formats` with repeated or comma-separated names to benchmark only
-selected archive formats.
+selected archive formats. `--zarc-only` further limits creation/export and
+import/extraction to zarc and removes native tool requirements.
 """
 
 from __future__ import annotations
@@ -209,8 +210,8 @@ def _record_memory(
     if totals is not None:
         if totals.total_cpu_seconds is not None:
             result.total_cpu_seconds = (
-                (result.total_cpu_seconds or 0.0) + totals.total_cpu_seconds
-            )
+                result.total_cpu_seconds or 0.0
+            ) + totals.total_cpu_seconds
         if totals.bytes_read is not None:
             result.bytes_read = (result.bytes_read or 0) + totals.bytes_read
         if totals.bytes_written is not None:
@@ -266,9 +267,7 @@ class PeakRSSMonitor:
         self._last_sample_time = 0.0
         self._error: Exception | None = None
         self._cpu_times: dict[psutil.Process, float] = {}
-        self._io_counters: dict[
-            psutil.Process, tuple[int | None, int | None]
-        ] = {}
+        self._io_counters: dict[psutil.Process, tuple[int | None, int | None]] = {}
         self._total_cpu_seconds = 0.0
         self._total_bytes_read = 0
         self._total_bytes_written = 0
@@ -302,7 +301,9 @@ class PeakRSSMonitor:
             self._thread = None
         self._sample()
         if self._error is not None:
-            raise RuntimeError(f"Memory monitoring failed: {self._error}") from self._error
+            raise RuntimeError(
+                f"Memory monitoring failed: {self._error}"
+            ) from self._error
         return self._peak_rss_bytes or None
 
     @property
@@ -509,7 +510,7 @@ def tool_cache_metadata(tools: dict[str, str]) -> dict[str, object]:
     version_args = {
         "zip": ["-v"],
         "unzip": ["-v"],
-        "7z": ["--help"],
+        "7z": [],
     }
     metadata: dict[str, object] = {}
     for name, executable in sorted(tools.items()):
@@ -547,9 +548,15 @@ class ResultCache:
         formats: Collection[str] | None = None,
         cache_base: Path | None = None,
         export_base: Path | None = None,
+        zarc_only: bool = False,
     ) -> ResultCache:
         archive = archive.resolve()
         archive_sha256 = file_sha256(archive)
+        cache_tools = {
+            name: executable
+            for name, executable in tools.items()
+            if not zarc_only or name == "zarc"
+        }
         metadata = {
             "schema": RESULT_CACHE_SCHEMA,
             "script_sha256": file_sha256(Path(__file__).resolve()),
@@ -558,15 +565,14 @@ class ResultCache:
             "repetitions": repetitions,
             "timeout": timeout,
             "formats": normalize_formats(formats),
+            "zarc_only": zarc_only,
             "compression_levels": ZARC_COMPRESSION_LEVELS,
             "platform": platform.platform(),
             "cpu": platform.processor() or platform.machine(),
             "cpu_count": os.cpu_count(),
-            "tools": tool_cache_metadata(tools),
+            "tools": tool_cache_metadata(cache_tools),
         }
-        encoded = json.dumps(
-            metadata, sort_keys=True, separators=(",", ":")
-        ).encode()
+        encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
         fingerprint = hashlib.sha256(encoded).hexdigest()[:16]
         name = f"{safe_path_component(archive.stem)}-{fingerprint}"
         base = cache_base if cache_base is not None else Path.cwd()
@@ -625,8 +631,9 @@ class ResultCache:
                         int(bytes_read) if bytes_read is not None else None,
                         int(bytes_written) if bytes_written is not None else None,
                     )
-                    for run, elapsed, rss_bytes, cpu_percent, bytes_read, bytes_written
-                    in data["memory_samples"]
+                    for run, elapsed, rss_bytes, cpu_percent, bytes_read, bytes_written in data[
+                        "memory_samples"
+                    ]
                 ],
                 total_cpu_seconds=(
                     float(data["total_cpu_seconds"])
@@ -867,6 +874,8 @@ def create_command(
 
 def creation_specs(
     formats: Collection[str] | None = None,
+    *,
+    zarc_only: bool = False,
 ) -> list[tuple[str, str, str, list[str]]]:
     """Return (format, creator label, command format, required tools) benchmark cases."""
     native = [
@@ -888,7 +897,10 @@ def creation_specs(
     included = {fmt for fmt, creator, _, _ in native if creator == "zarc"}
     native.extend(spec for spec in direct if spec[0] not in included)
     selected = set(normalize_formats(formats))
-    return [spec for spec in native if spec[0] in selected]
+    specs = [spec for spec in native if spec[0] in selected]
+    if zarc_only:
+        return [spec for spec in specs if spec[1] == "zarc"]
+    return specs
 
 
 def rar_extraction_command(
@@ -928,7 +940,35 @@ def extraction_command(
     raise ValueError(f"unsupported extraction format: {fmt}")
 
 
-def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
+def extraction_command_for_tool(
+    fmt: str,
+    label: str,
+    executable: str,
+    archive: Path,
+    destination: Path,
+    tools: dict[str, str],
+) -> tuple[list[str], Path | None]:
+    """Build an extraction command that matches the displayed tool label."""
+    if label == "zarc":
+        return extraction_command("zar", archive, destination, tools)
+    if label == "unzip (zip fallback)":
+        return [
+            executable,
+            "-q",
+            "-o",
+            str(archive),
+            "-d",
+            str(destination),
+        ], None
+    command, cwd = extraction_command(fmt, archive, destination, tools)
+    if fmt == "rar":
+        command = rar_extraction_command(executable, archive, destination)
+    return command, cwd
+
+
+def extraction_tools(
+    fmt: str, tools: dict[str, str], *, zarc_only: bool = False
+) -> list[tuple[str, str]]:
     """Select native extractor plus zarc's importer, without duplicate cases."""
     native = {
         "zip": ("unzip", "unzip"),
@@ -938,14 +978,19 @@ def extraction_tools(fmt: str, tools: dict[str, str]) -> list[tuple[str, str]]:
         "tar.xz": ("tar", "tar"),
         "zar": ("zarc", "zarc"),
     }
+    if fmt == "rar" and zarc_only:
+        return [(tools["zarc"], "zarc")]
     if fmt == "rar":
         extractor = tools.get("unrar", tools["rar"])
         label = "unrar" if "unrar" in tools else "rar (extract fallback)"
-        return [(extractor, label), (tools["zarc"], "zarc")]
-    native_name, label = native[fmt]
-    selected = [(tools[native_name], label)] if native_name in tools else []
-    if fmt != "zar":
-        selected.append((tools["zarc"], "zarc"))
+        selected = [(extractor, label), (tools["zarc"], "zarc")]
+    else:
+        native_name, label = native[fmt]
+        selected = [(tools[native_name], label)] if native_name in tools else []
+        if fmt != "zar":
+            selected.append((tools["zarc"], "zarc"))
+    if zarc_only:
+        return [case for case in selected if case[1] == "zarc"]
     return selected
 
 
@@ -1008,10 +1053,14 @@ def locate_tools(zarc: str | None = None) -> dict[str, str]:
     return tools
 
 
-def required_tools(formats: Collection[str] | None = None) -> tuple[str, ...]:
+def required_tools(
+    formats: Collection[str] | None = None, *, zarc_only: bool = False
+) -> tuple[str, ...]:
     """Return utilities needed by the selected formats, in preflight order."""
     selected = normalize_formats(formats)
     required = ["zarc"]
+    if zarc_only:
+        return tuple(required)
     if "zip" in selected:
         required.extend(("zip", "unzip"))
     if "7z" in selected:
@@ -1026,10 +1075,17 @@ def required_tools(formats: Collection[str] | None = None) -> tuple[str, ...]:
 
 
 def missing_tools(
-    tools: dict[str, str], formats: Collection[str] | None = None
+    tools: dict[str, str],
+    formats: Collection[str] | None = None,
+    *,
+    zarc_only: bool = False,
 ) -> list[str]:
     """Check all requested archiver utilities before touching the benchmark data."""
-    return [name for name in required_tools(formats) if name not in tools]
+    return [
+        name
+        for name in required_tools(formats, zarc_only=zarc_only)
+        if name not in tools
+    ]
 
 
 def tool_version(executable: str, args: Sequence[str]) -> str:
@@ -1287,12 +1343,15 @@ def testdata_information(
 
 
 def used_tool_information(
-    tools: dict[str, str], formats: Collection[str] | None
+    tools: dict[str, str],
+    formats: Collection[str] | None,
+    *,
+    zarc_only: bool = False,
 ) -> dict[str, object]:
     """Return paths and versions for tools used by the selected formats."""
     selected = normalize_formats(formats)
-    names = set(required_tools(selected))
-    if "rar" in selected and "unrar" in tools:
+    names = set(required_tools(selected, zarc_only=zarc_only))
+    if not zarc_only and "rar" in selected and "unrar" in tools:
         names.add("unrar")
     return tool_cache_metadata(
         {name: executable for name, executable in tools.items() if name in names}
@@ -1332,19 +1391,23 @@ def _average_series(
 
 def _memory_series(result: Result) -> list[tuple[float, float]]:
     """Average RSS samples into 100 ms buckets and return GiB values."""
-    return _average_series([
-        (sample.elapsed, sample.rss_bytes / (1024**3))
-        for sample in result.memory_samples
-    ])
+    return _average_series(
+        [
+            (sample.elapsed, sample.rss_bytes / (1024**3))
+            for sample in result.memory_samples
+        ]
+    )
 
 
 def _cpu_series(result: Result) -> list[tuple[float, float]]:
     """Return interval process-tree CPU percentages in 100 ms buckets."""
-    return _average_series([
-        (sample.elapsed, sample.cpu_percent)
-        for sample in result.memory_samples
-        if sample.cpu_percent is not None
-    ])
+    return _average_series(
+        [
+            (sample.elapsed, sample.cpu_percent)
+            for sample in result.memory_samples
+            if sample.cpu_percent is not None
+        ]
+    )
 
 
 def _io_speed_series(result: Result, counter: str) -> list[tuple[float, float]]:
@@ -1483,9 +1546,7 @@ def svg_chart(
                 samples = _memory_series(item)
                 if samples:
                     series.append((item, samples))
-        all_values = [
-            value for _, samples in series for _, value in samples
-        ]
+        all_values = [value for _, samples in series for _, value in samples]
         parts = [f'<text x="24" y="{y}" class="heading">{html.escape(title)}</text>']
         plot_x = label_width
         chart_top = y + 34
@@ -1498,9 +1559,7 @@ def svg_chart(
             )
             return "\n".join(parts), 250
 
-        max_time = max(
-            elapsed for _, samples in series for elapsed, _ in samples
-        )
+        max_time = max(elapsed for _, samples in series for elapsed, _ in samples)
         max_time = max(max_time, 1.0)
         value_max = max(max(all_values), 0.1)
         for tick in range(5):
@@ -1558,7 +1617,9 @@ def svg_chart(
         legend_columns = 3
         legend_column_width = (width - plot_x - 24) // legend_columns
         legend_row_height = 24
-        parts.append(f'<g class="ram-legend" role="group" aria-label="{html.escape(title)} legend">')
+        parts.append(
+            f'<g class="ram-legend" role="group" aria-label="{html.escape(title)} legend">'
+        )
         for index, (item, _) in enumerate(series):
             row, column = divmod(index, legend_columns)
             entry_x = plot_x + column * legend_column_width
@@ -1749,9 +1810,8 @@ def _load_web_payload(
         if match is None:
             return None
         payload = json.loads(match.group(1))
-        if (
-            payload.get("schema") != WEB_REPORT_SCHEMA
-            or not isinstance(payload.get("machines"), list)
+        if payload.get("schema") != WEB_REPORT_SCHEMA or not isinstance(
+            payload.get("machines"), list
         ):
             return None
         for machine in payload["machines"]:
@@ -1795,9 +1855,7 @@ def interactive_web_report(
     present = {result.format_id for result in create_results + extract_results}
     formats = [fmt for fmt in BENCHMARK_FORMATS if fmt in present]
     script_hash = file_sha256(Path(__file__).resolve())
-    current_testdata = dict(
-        testdata or {"id": "default", "name": "Current benchmark"}
-    )
+    current_testdata = dict(testdata or {"id": "default", "name": "Current benchmark"})
     current_testdata.update(
         {
             "sourceBytes": source_bytes,
@@ -1813,10 +1871,14 @@ def interactive_web_report(
     current_machine["testdata"] = [current_testdata]
 
     loaded = _load_web_payload(output_path, script_hash)
-    payload = loaded[0] if loaded is not None else {
-        "schema": WEB_REPORT_SCHEMA,
-        "machines": [],
-    }
+    payload = (
+        loaded[0]
+        if loaded is not None
+        else {
+            "schema": WEB_REPORT_SCHEMA,
+            "machines": [],
+        }
+    )
     existing_text = loaded[1] if loaded is not None else None
     machines = payload["machines"]
     assert isinstance(machines, list)
@@ -2019,8 +2081,7 @@ tbody tr:last-child td { border-bottom: 0; }
 <main>
 <header>
   <div class="header-top">
-    <div><p class="eyebrow">Performance intelligence</p><h1>Archive creation and extraction benchmark</h1></div>
-    <span class="report-badge"><span class="live-dot" aria-hidden="true"></span>Interactive · offline</span>
+    <div><h1>Archive creation and extraction benchmark</h1></div>
   </div>
   <p id="run-subtitle" class="subtitle"></p>
 </header>
@@ -2329,7 +2390,7 @@ tbody tr:last-child td { border-bottom: 0; }
     const filesystems = Array.isArray(machine.filesystems) ? machine.filesystems : [];
     const filesystemEntries = filesystems.map(filesystem => [
       filesystem.mountpoint || 'Unknown mountpoint',
-      `${filesystem.type || 'unknown'}${filesystem.device ? ` · ${filesystem.device}` : ''} · ${formatBytes(filesystem.total_bytes)} total · ${formatBytes(filesystem.free_bytes)} free · ${(filesystem.paths || []).join(', ')}`,
+      `${filesystem.type || 'unknown'}${filesystem.device ? ` · ${filesystem.device}` : ''} · ${formatBytes(filesystem.total_bytes)} total · ${formatBytes(filesystem.free_bytes)} free`,
     ]);
     if (!filesystemEntries.length) filesystemEntries.push(['Filesystem', 'Unknown']);
     container.append(detailSection('Filesystems', filesystemEntries));
@@ -2515,10 +2576,8 @@ tbody tr:last-child td { border-bottom: 0; }
 </body>
 </html>
 """
-    return (
-        template.replace("__BENCHMARK_DATA__", encoded).replace(
-            "__SCRIPT_HASH__", script_hash
-        )
+    return template.replace("__BENCHMARK_DATA__", encoded).replace(
+        "__SCRIPT_HASH__", script_hash
     )
 
 
@@ -2589,6 +2648,7 @@ def markdown_report(
     repetitions: int,
     chart_path: Path | None = None,
     web_path: Path | None = None,
+    zarc_only: bool = False,
 ) -> str:
     total_bytes = sum(source_manifest.values())
     lines = [
@@ -2604,6 +2664,10 @@ def markdown_report(
         "- Timing: wall-clock process time; cache is not dropped, and source trees are reused between runs.",
         "- Symlinks and special files are excluded from verification; extraction of archive bytes is timed, verification is not.",
     ]
+    if zarc_only:
+        lines.append(
+            "- Filter: only zarc creation/export and import/extraction cases; native tools and fixtures were excluded."
+        )
     if chart_path is not None:
         lines.extend(
             [
@@ -2633,6 +2697,8 @@ def markdown_report(
         "unrar": [],
     }
     for name in version_specs:
+        if zarc_only and name != "zarc":
+            continue
         if name in tools:
             lines.append(
                 f"- `{name}`: {tool_version(tools[name], version_specs[name])}"
@@ -2701,10 +2767,18 @@ def markdown_report(
             "",
             "## Notes",
             "",
-            "- RAR creation is timed with native `rar` and `zarc export`; an additional untimed RAR fixture supports extractor comparison.",
+            (
+                "- RAR creation uses only `zarc export`; the native RAR fixture is skipped."
+                if zarc_only
+                else "- RAR creation is timed with native `rar` and `zarc export`; an additional untimed RAR fixture supports extractor comparison."
+            ),
             "- Every selected foreign output format is also exported from the source ZAR with `zarc export --existing overwrite`; Windows adds `--collision rename`. Those rows measure zarc's native ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ writers. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
-            "- Extraction rows compare each selected format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command.",
+            (
+                "- Extraction rows use only `zarc`'s importer; native extractors are excluded."
+                if zarc_only
+                else "- Extraction rows compare each selected format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command."
+            ),
             "- Input format names identify the archive producer: plain names are native-tool outputs, `(zarc)` marks `zarc export` output, and `(rar)` marks the additional native RAR fixture. The Tool column identifies the extractor.",
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
             "- CPU totals sum user and system CPU seconds across each process tree and all repetitions. Average CPU percentage is total CPU seconds divided by summed wall-clock seconds times 100, so multicore results can exceed 100%.",
@@ -2755,6 +2829,7 @@ def write_benchmark_reports(
     repetitions: int,
     *,
     formats: Collection[str] | None = None,
+    zarc_only: bool = False,
     archive_sha256: str | None = None,
     machine_paths: Sequence[Path] | None = None,
 ) -> tuple[Path, Path]:
@@ -2768,7 +2843,7 @@ def write_benchmark_reports(
     )
     machine = machine_information([*(machine_paths or ()), archive, report.parent])
     testdata = testdata_information(archive, source_manifest, archive_sha256)
-    tool_information = used_tool_information(tools, formats)
+    tool_information = used_tool_information(tools, formats, zarc_only=zarc_only)
     web_path.write_text(
         interactive_web_report(
             create_results,
@@ -2792,6 +2867,7 @@ def write_benchmark_reports(
             repetitions,
             chart_path=chart_path,
             web_path=web_path,
+            zarc_only=zarc_only,
         ),
         encoding="utf-8",
     )
@@ -2819,12 +2895,13 @@ def benchmark(
     cache_base: Path | None = None,
     extract_base: Path | None = None,
     export_base: Path | None = None,
+    zarc_only: bool = False,
 ) -> int:
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
     selected_formats = normalize_formats(formats)
     tools = locate_tools(zarc)
-    absent = missing_tools(tools, selected_formats)
+    absent = missing_tools(tools, selected_formats, zarc_only=zarc_only)
     if absent:
         formatted = "\n".join(f"  - {name}" for name in absent)
         message = (
@@ -2832,7 +2909,7 @@ def benchmark(
             f"{formatted}\n"
             "Install the missing tools and rerun."
         )
-        if "rar" in selected_formats:
+        if "rar" in selected_formats and not zarc_only:
             message += (
                 " rar can also extract RAR archives; "
                 "unrar is an optional preferred extractor."
@@ -2849,6 +2926,7 @@ def benchmark(
         formats=selected_formats,
         cache_base=cache_base,
         export_base=export_base,
+        zarc_only=zarc_only,
     )
 
     def record(results: list[Result], result: Result) -> None:
@@ -2896,7 +2974,7 @@ def benchmark(
 
         rar_path = cache.archive("source.rar")
         rar_ready = False
-        if "rar" in selected_formats and "rar" in tools:
+        if "rar" in selected_formats and not zarc_only and "rar" in tools:
             report_progress("setup", 3, 3, "prepare untimed RAR fixture")
             try:
                 create_rar_fixture(source, rar_path, tools, timeout=timeout)
@@ -2920,13 +2998,15 @@ def benchmark(
                     file=sys.stderr,
                     flush=True,
                 )
+        elif "rar" in selected_formats and zarc_only:
+            report_progress("setup", 3, 3, "skip native RAR fixture (zarc-only filter)")
         elif "rar" in selected_formats:
             report_progress("setup", 3, 3, "skip RAR fixture (rar utility unavailable)")
         else:
             report_progress("setup", 3, 3, "skip RAR fixture (format filtered out)")
 
         created_archives: dict[str, Path] = {}
-        create_specs = creation_specs(selected_formats)
+        create_specs = creation_specs(selected_formats, zarc_only=zarc_only)
         for create_index, (fmt, tool_name, command_format, required) in enumerate(
             create_specs, start=1
         ):
@@ -3050,11 +3130,21 @@ def benchmark(
         for archive_key, output in created_archives.items():
             fmt, creator = archive_key.split("/", 1)
             extraction_inputs.append(
-                (fmt, creator, output, extraction_tools(fmt, tools))
+                (
+                    fmt,
+                    creator,
+                    output,
+                    extraction_tools(fmt, tools, zarc_only=zarc_only),
+                )
             )
         if rar_ready:
             extraction_inputs.append(
-                ("rar", "rar", rar_path, extraction_tools("rar", tools))
+                (
+                    "rar",
+                    "rar",
+                    rar_path,
+                    extraction_tools("rar", tools, zarc_only=zarc_only),
+                )
             )
 
         total_extractors = sum(
@@ -3115,25 +3205,9 @@ def benchmark(
                             sum(expected.values()) + DISK_SPACE_MARGIN_BYTES,
                             f"{fmt}/{label} extraction",
                         )
-                        actual_fmt = "rar" if fmt == "rar" else fmt
-                        if label == "unzip (zip fallback)":
-                            command = [
-                                executable,
-                                "-q",
-                                "-o",
-                                str(input_archive),
-                                "-d",
-                                str(destination),
-                            ]
-                            cwd = None
-                        else:
-                            command, cwd = extraction_command(
-                                actual_fmt, input_archive, destination, tools
-                            )
-                            if fmt == "rar" and label != "zarc":
-                                command = rar_extraction_command(
-                                    executable, input_archive, destination
-                                )
+                        command, cwd = extraction_command_for_tool(
+                            fmt, label, executable, input_archive, destination, tools
+                        )
                         print("Run command:", " ".join(command), flush=True)
                         start = time.perf_counter()
                         task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
@@ -3208,6 +3282,7 @@ def benchmark(
                 )
         if (
             "rar" in selected_formats
+            and not zarc_only
             and not rar_ready
             and not any(item.archive_format == "rar" for item in extract_results)
         ):
@@ -3241,6 +3316,7 @@ def benchmark(
             tools,
             repetitions,
             formats=selected_formats,
+            zarc_only=zarc_only,
             archive_sha256=cache.archive_sha256,
             machine_paths=(archive, report.parent, cache.root, cache.archives, work),
         )
@@ -3304,6 +3380,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--zarc-only",
+        action="store_true",
+        help=(
+            "benchmark only zarc creation/export and import/extraction cases; "
+            "native tools and fixtures are excluded"
+        ),
+    )
+    parser.add_argument(
         "--cache-base",
         "--cache-dir",
         dest="cache_base",
@@ -3359,12 +3443,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     tools = locate_tools(args.zarc)
-    absent = missing_tools(tools, selected_formats)
+    absent = missing_tools(tools, selected_formats, zarc_only=args.zarc_only)
     print("Benchmark tool preflight:", flush=True)
-    required = required_tools(selected_formats)
+    required = required_tools(selected_formats, zarc_only=args.zarc_only)
     for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar"):
         if name == "unrar":
-            if "rar" not in selected_formats:
+            if "rar" not in selected_formats or args.zarc_only:
                 continue
         elif name not in required:
             continue
@@ -3399,6 +3483,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.iterations,
             timeout=args.timeout,
             formats=selected_formats,
+            zarc_only=args.zarc_only,
             keep_cache=args.keep_cache,
             cache_base=(
                 args.cache_base.resolve() if args.cache_base is not None else None

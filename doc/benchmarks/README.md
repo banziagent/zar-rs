@@ -81,9 +81,9 @@ An additional untimed RAR fixture supports extraction with `unrar`/`rar` and
 both producer outputs are also independently extracted and validated. The script
 validates regular-file paths and sizes after each extraction, supports
 `--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
-`--format FORMAT`, `--keep-cache`, `--cache-base PATH`, `--extract-base PATH`,
-and `--export-base PATH`, and marks unavailable format/tool combinations as
-skipped in the report. It also writes an SVG and the fixed-name standalone page
+`--format FORMAT`, `--zarc-only`, `--keep-cache`, `--cache-base PATH`,
+`--extract-base PATH`, and `--export-base PATH`, and marks unavailable format/tool
+combinations as skipped in the report. It also writes an SVG and the fixed-name standalone page
 `benchmark-extract-create.html` in the report directory. The HTML page provides
 **Machine type**, **Used testdata**, and **Archive type** comboboxes in that order.
 Archive type includes **All** (the default) as well as each measured format. Bar
@@ -167,6 +167,10 @@ use `--format zip,tar.gz --format 7z` (the alias `--formats` is also accepted).
 Options may be repeated or comma-separated and accept `zip`, `7z`, `rar`, `tar`,
 `tar.gz`, `tar.xz`, and `zar`. Only the selected formats and their required tools
 are benchmarked, and each selection uses a distinct resumable result cache.
+Add `--zarc-only` to restrict creation/export and import/extraction to `zarc`
+across the selected formats. Native tools and native-only fixtures are excluded,
+so preflight requires only `zarc`. This filter has its own cache identity; normal
+cache rules still apply, so use a fresh `--cache-base` to force new measurements.
 Add `--keep-cache` to preserve that cache and its generated data after success.
 Use `--cache-base /fast/cache --extract-base /fast/work --export-base /fast/export`
 to relocate resumable results, temporary extraction data, and generated archives
