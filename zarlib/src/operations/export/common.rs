@@ -6,23 +6,25 @@ use crate::operations::common::{CREATE_BLOCK_SIZE, compression_worker_count};
 use crate::operations::common::{Progress, ProgressReader};
 use crate::operations::extract::{CollisionPolicy, ExistingPolicy};
 use crate::operations::pipeline::{TreeEntry, TreeEntryKind};
+#[cfg(not(target_os = "wasi"))]
+use crossbeam_channel::{Receiver, Sender};
 use sevenz_turbo::{EncoderConfiguration, EncoderMethod};
 use std::fs::{self, File};
 #[cfg(not(target_os = "wasi"))]
 use std::io::Cursor;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "wasi"))]
-use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::zip::zip_file_options;
 
 #[cfg(not(target_os = "wasi"))]
-/// Bounds each active file reader to two queued chunks plus its current chunk.
+/// Reads are split into bounded 256 KiB chunks.
 pub(super) const EXPORT_READ_CHUNK_SIZE: usize = 256 * 1024;
 #[cfg(not(target_os = "wasi"))]
-pub(super) const EXPORT_READ_QUEUE_CHUNKS: usize = 2;
+/// Queue eight chunks (2 MiB) per active reader, plus its current chunk.
+/// This absorbs consumer jitter while capping chunk data at about 144 MiB for 64 readers.
+pub(super) const EXPORT_READ_QUEUE_CHUNKS: usize = 8;
 /// Matches the largest 7z solid folder, whose readers are all opened up front.
 #[cfg(not(target_os = "wasi"))]
 pub(super) const EXPORT_READ_MAX_JOBS: usize = 65_536;
@@ -898,7 +900,7 @@ pub(super) fn read_export_file_chunks(
     path: &Path,
     size: u64,
     progress: Option<&dyn Progress>,
-    sender: SyncSender<io::Result<Vec<u8>>>,
+    sender: Sender<io::Result<Vec<u8>>>,
 ) {
     let result = (|| {
         let mut source = File::open(path)?;
@@ -961,12 +963,12 @@ pub(super) struct ExportReadJob<'a> {
     pub(super) path: PathBuf,
     pub(super) size: u64,
     pub(super) progress: Option<&'a dyn Progress>,
-    pub(super) sender: SyncSender<io::Result<Vec<u8>>>,
+    pub(super) sender: Sender<io::Result<Vec<u8>>>,
 }
 
 #[cfg(not(target_os = "wasi"))]
 pub(super) struct ExportReaderPool<'a> {
-    pub(super) jobs: crossbeam_channel::Sender<ExportReadJob<'a>>,
+    pub(super) jobs: Sender<ExportReadJob<'a>>,
     pub(super) progress: Option<&'a dyn Progress>,
     pub(super) workers: usize,
 }
@@ -974,7 +976,7 @@ pub(super) struct ExportReaderPool<'a> {
 #[cfg(not(target_os = "wasi"))]
 impl ExportReaderPool<'_> {
     pub(super) fn reader(&self, path: &Path, size: u64) -> io::Result<ExportChunkReader> {
-        let (sender, receiver) = mpsc::sync_channel(EXPORT_READ_QUEUE_CHUNKS);
+        let (sender, receiver) = crossbeam_channel::bounded(EXPORT_READ_QUEUE_CHUNKS);
         self.jobs
             .send(ExportReadJob {
                 path: path.to_path_buf(),

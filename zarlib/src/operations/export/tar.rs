@@ -1,5 +1,10 @@
 //! TAR archive writers and compression backends.
 
+use super::common::{
+    EXPORT_READ_QUEUE_CHUNKS, ExportChunkReader, ExportCompressionMethod, ExportEntry,
+    ExportEntryKind, ExportReaderPool, export_mode, export_mtime, export_worker_count,
+    read_export_file_chunks, with_export_reader_pool,
+};
 use crate::DeviceKind;
 use crate::operations::common::{
     Progress, ProgressReader, available_compression_workers, available_memory_bytes,
@@ -19,14 +24,6 @@ use std::io::{self, Read, Write};
 #[cfg(not(target_os = "wasi"))]
 use std::num::NonZeroU64;
 use std::path::Path;
-#[cfg(not(target_os = "wasi"))]
-use std::sync::mpsc;
-
-use super::common::{
-    ExportChunkReader, ExportCompressionMethod, ExportEntry, ExportEntryKind, ExportReaderPool,
-    export_mode, export_mtime, export_worker_count, read_export_file_chunks,
-    with_export_reader_pool,
-};
 
 #[cfg(feature = "archive-export")]
 // Smaller independent blocks improved worker utilization and reduced tail latency.
@@ -457,7 +454,7 @@ pub(super) fn append_tar_entries_parallel<W: Write + Send>(
                 if !entry.is_file() {
                     readers.push(None);
                 } else {
-                    let (sender, receiver) = mpsc::sync_channel(1);
+                    let (sender, receiver) = crossbeam_channel::bounded(EXPORT_READ_QUEUE_CHUNKS);
                     let source = &entry.source;
                     scope.spawn(move |_| {
                         read_export_file_chunks(source, entry.size, progress, sender)

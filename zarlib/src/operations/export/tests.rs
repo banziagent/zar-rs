@@ -14,6 +14,8 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+#[cfg(not(target_os = "wasi"))]
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -104,6 +106,37 @@ fn export_reader_pool_preserves_chunk_boundaries_and_errors() {
         let mut missing = pool.reader(&directory.path().join("missing"), 1)?;
         let error = missing.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn export_reader_pool_applies_bounded_chunk_backpressure() {
+    let directory = tempfile::tempdir().unwrap();
+    let size = (EXPORT_READ_QUEUE_CHUNKS * 3 + 2) * EXPORT_READ_CHUNK_SIZE + 17;
+    let contents = (0..size)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    let path = directory.path().join("large-file");
+    fs::write(&path, &contents).unwrap();
+
+    with_export_reader_pool(1, None, |pool| {
+        let mut reader = pool.reader(&path, contents.len() as u64)?;
+        assert_eq!(reader.receiver.capacity(), Some(EXPORT_READ_QUEUE_CHUNKS));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reader.receiver.is_full() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            reader.receiver.is_full(),
+            "chunk producer did not fill the bounded queue"
+        );
+
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual.as_slice(), contents.as_slice());
         Ok(())
     })
     .unwrap();
