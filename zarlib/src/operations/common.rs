@@ -293,16 +293,33 @@ impl<'a> ProgressReporter<'a> {
     }
 }
 
+pub(crate) const COPY_BUFFER_SIZE: usize = 128 * 1024;
+
 pub(crate) fn copy_interruptibly<R: Read + ?Sized, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
     progress: &ProgressReporter<'_>,
 ) -> io::Result<u64> {
-    let mut buffer = vec![0; 128 * 1024];
+    let mut buffer = vec![0; COPY_BUFFER_SIZE];
+    copy_interruptibly_with_buffer(reader, writer, progress, &mut buffer)
+}
+
+pub(crate) fn copy_interruptibly_with_buffer<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    progress: &ProgressReporter<'_>,
+    buffer: &mut [u8],
+) -> io::Result<u64> {
+    if buffer.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "copy buffer must not be empty",
+        ));
+    }
     let mut copied = 0_u64;
     loop {
         progress.check_cancelled()?;
-        let count = reader.read(&mut buffer)?;
+        let count = reader.read(buffer)?;
         if count == 0 {
             return Ok(copied);
         }
@@ -1438,5 +1455,30 @@ mod tests {
         });
 
         assert_eq!(copied.unwrap(), b"small worker stack");
+    }
+
+    #[test]
+    fn copy_with_reused_buffer_handles_small_buffers_and_rejects_empty_ones() {
+        let mut input = &b"abcdefgh"[..];
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 3];
+        let copied = copy_interruptibly_with_buffer(
+            &mut input,
+            &mut output,
+            &ProgressReporter(None),
+            &mut buffer,
+        )
+        .unwrap();
+        assert_eq!(copied, 8);
+        assert_eq!(output, b"abcdefgh");
+
+        let error = copy_interruptibly_with_buffer(
+            &mut input,
+            &mut output,
+            &ProgressReporter(None),
+            &mut [],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

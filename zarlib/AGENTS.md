@@ -44,7 +44,9 @@ The public application API sits in `zarlib::operations`:
   imports support per-file and header encryption with per-input passwords. ISO 9660 (`libmkiso`),
   and TAR /
   TAR.GZ / TGZ / TAR.BZ2 / TBZ2 / TAR.XZ / TXZ / TAR.ZST / TZST, plus standalone
-  GZ / BZ2 / XZ / ZST files (`tar`, `flate2`, `bzip2`, `lzma-rust2`, `zstd`).
+  GZ / BZ2 / XZ / ZST files (`tar`, `flate2`, `bzip2`, `lzma-turbo`, `zstd`).
+  XZ and 7z decoding use bounded parallel workers with streaming serial fallback;
+  unrestricted 7z extraction can write directly without a temporary-tree rescan.
 
 ## Design Guidelines & Conventions
 - **Microsoft Pragmatic Rust Guidelines**: All code must conform to Microsoft Rust guidelines (`M-*` rules for safety, error handling, naming, and performance).

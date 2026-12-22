@@ -89,10 +89,10 @@ standalone page `benchmark-extract-create.html` in the report directory. The HTM
 page provides **Machine type**, **Used testdata**, and **Archive type** comboboxes
 in that order.
 Archive type includes **All** (the default) as well as each measured format. Bar
-graphs cover archive sizes and creation/extraction times; timelines cover CPU load,
-RAM usage, read speed, and write speed; and an exact resource-totals table is
-included. System panels show detailed CPU model, topology, frequency and
-virtualization information, OS name and version, Linux kernel and build details,
+graphs cover archive sizes and creation/extraction times; timelines cover CPU load
+and RAM usage; and an exact resource-totals table is included. System panels show
+detailed CPU model, topology, frequency and virtualization information, OS name and
+version, Linux kernel and build details,
 filesystems, and every used tool's executable and version. Modern responsive cards,
 sticky filters, animated transitions, container-aware compact layouts, and
 reduced-motion support are included. Filter renders are coalesced and URL state is
@@ -115,23 +115,22 @@ uses the source archive's content hash. A missing page, a different script hash,
 invalid embedded data causes the page to be recreated.
 
 This quick benchmark requires `psutil` (`python -m pip install psutil`) to sample
-process-tree RSS, user/system CPU time, and operating-system device I/O counters
-where supported. Tables show maximum RSS and bold the best native/`zarc` result
-within each archive format for archive size, timing columns, and maximum RSS. A
-resource-totals table records summed CPU seconds, average CPU percentage, bytes
-read, and bytes written. Extraction winners are grouped by input format and
-producer. All ties are highlighted, while failed, skipped, and missing measurements
-are excluded. RAM charts average samples into 100 ms buckets across repetitions,
-while table maxima use the unaveraged peak. Short operations may not produce a
-sample.
+process-tree RSS and user/system CPU time where supported. Tables show maximum RSS
+and bold the best native/`zarc` result within each archive format for archive size,
+timing columns, and maximum RSS. The resource-totals table records summed CPU
+seconds, average CPU percentage, and maximum RSS. Extraction winners are grouped by
+input format and producer. All ties are highlighted, while failed, skipped, and
+missing measurements are excluded. RAM charts average samples into 100 ms buckets
+across repetitions, while table maxima use the unaveraged peak. Short operations
+may not produce a sample.
 
 CPU totals include user and system time across each process tree and all
 repetitions. Average CPU percentage is CPU seconds divided by summed wall-clock
-seconds times 100, so multicore results can exceed 100%. Read/write totals use
-device I/O counters, not logical or cache-served reads; timeline speeds are derived
-from counter deltas and averaged into 100 ms buckets. Counters are best-effort
-samples: unavailable counters show —, and short-lived processes or updates between
-samples can be missed.
+seconds times 100, so multicore results can exceed 100%. CPU and RAM counters are
+best-effort samples: unavailable counters show —, and short-lived processes or
+updates between samples can be missed. Device I/O read/write speeds are not
+measured because those counters do not reliably represent logical or cache-served
+I/O.
 
 Open the interactive SVG chart directly from the report link, or through the
 embedded SVG object where supported. Hovering over or keyboard-focusing a bar

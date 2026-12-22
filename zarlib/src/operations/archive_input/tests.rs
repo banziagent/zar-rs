@@ -352,6 +352,40 @@ mod import_tests {
         assert!(error.to_string().contains("CRC32"));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn xz_reader_parallel_and_memory_fallback_round_trip() {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("input.xz");
+        let data = (0..256 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let options = lzma_turbo::LzmaEncProps::xz_preset(1, false)
+            .unwrap()
+            .with_dict_size(64 * 1024);
+        let mut writer = lzma_turbo::XzWriter::new(Vec::new(), &options).unwrap();
+        writer.set_block_size(64 * 1024);
+        writer.set_threads(2);
+        writer.write_all(&data).unwrap();
+        let compressed = writer.finish().unwrap();
+        fs::write(&source, compressed).unwrap();
+
+        let inspector = lzma_turbo::XzParallelReader::with_options(
+            File::open(&source).unwrap(),
+            lzma_turbo::XzOptions::default().with_threads(2),
+        )
+        .unwrap();
+        assert!(inspector.block_count() > 1);
+        for memory_limit in [u64::MAX, 1] {
+            let mut reader = open_xz_reader_with_budget(&source, 4, memory_limit).unwrap();
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, data);
+        }
+    }
+
     #[test]
     fn seven_zip_import_handles_directories_and_reparse_points() {
         let directory = tempfile::tempdir().unwrap();

@@ -1773,7 +1773,7 @@ fn external_archive_skip_and_confirmation_decisions_preserve_files() {
 
 #[cfg(unix)]
 #[test]
-fn direct_tar_extraction_preserves_files_and_cleans_errors() {
+fn direct_external_extraction_preserves_files_and_cleans_errors() {
     fn append_file<W: Write>(archive: &mut tar::Builder<W>, path: &str, contents: &[u8]) {
         let mut header = tar::Header::new_gnu();
         header.set_path(path).unwrap();
@@ -1885,7 +1885,122 @@ fn direct_tar_extraction_preserves_files_and_cleans_errors() {
 }
 
 #[test]
-fn direct_tar_destination_rejects_nonempty_and_restored_links() {
+fn direct_7z_extraction_collects_entries_and_cleans_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let valid = directory.path().join("valid.7z");
+    let mut writer = sevenz_turbo::ArchiveWriter::new(File::create(&valid).unwrap()).unwrap();
+    let mut entry = sevenz_turbo::ArchiveEntry::new_file("nested/data.txt");
+    entry.last_modified_date = sevenz_turbo::NtTime::try_from(
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_123),
+    )
+    .unwrap();
+    entry.has_last_modified_date = true;
+    writer
+        .push_archive_entry(entry, Some(&b"payload"[..]))
+        .unwrap();
+    let mut link = sevenz_turbo::ArchiveEntry::new_file("nested/link");
+    link.has_windows_attributes = true;
+    link.windows_attributes = (0o120000 << 16) | 0x400;
+    writer
+        .push_archive_entry(link, Some(&b"data.txt"[..]))
+        .unwrap();
+    writer
+        .push_archive_entry(
+            sevenz_turbo::ArchiveEntry::new_file("nested/link"),
+            Some(&b"regular"[..]),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+
+    let collected_root = directory.path().join("collected");
+    std::fs::create_dir(&collected_root).unwrap();
+    let mut collected = Vec::new();
+    let special = extract_7z_with_password_and_entries(
+        &valid,
+        &collected_root,
+        &ProgressReporter(None),
+        None,
+        &mut collected,
+    )
+    .unwrap();
+    let data = collected
+        .iter()
+        .find(|entry| entry.archive_path == "nested/data.txt")
+        .unwrap();
+    assert_eq!(data.modified_unix_millis, Some(1_600_000_000_123));
+    assert_eq!(special.len(), 1);
+
+    let options = || ExtractionOptions {
+        dry_run: false,
+        to: None,
+        collision_policy: CollisionPolicy::Error,
+        existing_policy: ExistingPolicy::Error,
+        restore_metadata: false,
+        restore_symlinks: false,
+        allow_external_link_targets: false,
+        restore_devices: false,
+        strip_top_level: false,
+    };
+    let destination = directory.path().join("out");
+    let plan = extract_archive_with_progress_and_filters(
+        valid.to_str().unwrap(),
+        &destination,
+        options(),
+        None,
+        None,
+        &FilterSet::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("nested/data.txt")).unwrap(),
+        b"payload"
+    );
+    assert_eq!(
+        std::fs::read(destination.join("nested/link")).unwrap(),
+        b"regular"
+    );
+    assert!(plan.directories.contains(&destination.join("nested")));
+
+    let invalid = directory.path().join("invalid.7z");
+    let mut writer = sevenz_turbo::ArchiveWriter::new(File::create(&invalid).unwrap()).unwrap();
+    writer
+        .push_archive_entry(
+            sevenz_turbo::ArchiveEntry::new_file("partial.txt"),
+            Some(&b"partial"[..]),
+        )
+        .unwrap();
+    let mut anti = sevenz_turbo::ArchiveEntry::new_file("deleted");
+    anti.has_stream = false;
+    anti.is_anti_item = true;
+    writer.push_archive_entry(anti, None::<&[u8]>).unwrap();
+    writer.finish().unwrap();
+
+    for (name, existing) in [("error-new", false), ("error-empty", true)] {
+        let destination = directory.path().join(name);
+        if existing {
+            std::fs::create_dir(&destination).unwrap();
+        }
+        assert!(
+            extract_archive_with_progress_and_filters(
+                invalid.to_str().unwrap(),
+                &destination,
+                options(),
+                None,
+                None,
+                &FilterSet::default(),
+            )
+            .is_err()
+        );
+        if existing {
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        } else {
+            assert!(!destination.exists());
+        }
+    }
+}
+
+#[test]
+fn direct_external_destination_rejects_nonempty_and_restored_links() {
     let directory = tempfile::tempdir().unwrap();
     let options = ExtractionOptions {
         dry_run: false,
@@ -1898,42 +2013,37 @@ fn direct_tar_destination_rejects_nonempty_and_restored_links() {
         restore_devices: false,
         strip_top_level: false,
     };
-    let destination = directory.path().join("out");
-    assert!(
-        direct_tar_destination(
-            &destination,
-            options,
-            &FilterSet::default(),
-            ImportArchiveKind::Tar,
-        )
-        .unwrap()
-        .is_some()
-    );
-    std::fs::write(destination.join("keep"), b"existing").unwrap();
-    assert!(
-        direct_tar_destination(
-            &destination,
-            options,
-            &FilterSet::default(),
-            ImportArchiveKind::Tar,
-        )
-        .unwrap()
-        .is_none()
-    );
+    for (index, kind) in [ImportArchiveKind::Tar, ImportArchiveKind::SevenZip]
+        .into_iter()
+        .enumerate()
+    {
+        let destination = directory.path().join(format!("out-{index}"));
+        assert!(
+            direct_external_destination(&destination, options, &FilterSet::default(), kind)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::write(destination.join("keep"), b"existing").unwrap();
+        assert!(
+            direct_external_destination(&destination, options, &FilterSet::default(), kind)
+                .unwrap()
+                .is_none()
+        );
 
-    let links = directory.path().join("links");
-    assert!(
-        direct_tar_destination(
-            &links,
-            ExtractionOptions {
-                restore_symlinks: true,
-                ..options
-            },
-            &FilterSet::default(),
-            ImportArchiveKind::Tar,
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert!(!links.exists());
+        let links = directory.path().join(format!("links-{index}"));
+        assert!(
+            direct_external_destination(
+                &links,
+                ExtractionOptions {
+                    restore_symlinks: true,
+                    ..options
+                },
+                &FilterSet::default(),
+                kind,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!links.exists());
+    }
 }

@@ -2,9 +2,10 @@
 
 use super::InputArchivePasswords;
 use super::archive_input::{
-    ImportArchiveKind, extract_7z_with_password, extract_compressed_file, extract_iso,
-    extract_rar_with_password, extract_tar, extract_tar_gzip, extract_zip_parallel_with_password,
-    import_archive_kind,
+    ImportArchiveKind, complete_external_tree_entries, extract_7z_with_password,
+    extract_7z_with_password_and_entries, extract_compressed_file, extract_iso,
+    extract_rar_with_password, extract_tar, extract_tar_gzip, extract_tar_xz,
+    extract_zip_parallel_with_password, import_archive_kind, open_xz_reader,
 };
 use super::common::*;
 use super::filters::FilterSet;
@@ -1326,7 +1327,7 @@ impl Drop for DirectExtractionGuard {
     }
 }
 
-fn direct_tar_destination(
+fn direct_external_destination(
     destination: &Path,
     options: ExtractionOptions<'_>,
     filters: &FilterSet,
@@ -1334,7 +1335,8 @@ fn direct_tar_destination(
 ) -> Result<Option<(PathBuf, bool)>, Box<dyn std::error::Error>> {
     if !matches!(
         kind,
-        ImportArchiveKind::Tar
+        ImportArchiveKind::SevenZip
+            | ImportArchiveKind::Tar
             | ImportArchiveKind::TarBzip2
             | ImportArchiveKind::TarGz
             | ImportArchiveKind::TarXz
@@ -1366,7 +1368,7 @@ fn direct_tar_destination(
     Ok(Some((destination.canonicalize()?, existed)))
 }
 
-fn finish_direct_tar_extraction(
+fn finish_direct_external_extraction(
     destination: &Path,
     entries: Vec<super::pipeline::TreeEntry>,
     progress: &ProgressReporter<'_>,
@@ -1445,8 +1447,8 @@ fn extract_external_archive(
     }
     let progress = ProgressReporter::new(callback);
     progress.check_cancelled()?;
-    let direct = direct_tar_destination(destination, options, filters, kind)?;
-    let direct_tar = direct.is_some();
+    let direct = direct_external_destination(destination, options, filters, kind)?;
+    let direct_external = direct.is_some();
     let (_temporary, temporary_root, direct_guard) = if let Some((root, existed)) = direct {
         (
             None,
@@ -1473,6 +1475,7 @@ fn extract_external_archive(
     };
     progress.set_message("Unpacking archive");
     let mut special_entries = Vec::new();
+    let mut direct_entries = None;
     let tar_metadata = match kind {
         ImportArchiveKind::Zip => {
             special_entries = extract_zip_parallel_with_password(
@@ -1484,12 +1487,24 @@ fn extract_external_archive(
             None
         }
         ImportArchiveKind::SevenZip => {
-            special_entries = extract_7z_with_password(
-                archive,
-                &temporary_root,
-                &progress,
-                passwords.default_password(),
-            )?;
+            if direct_external {
+                let mut entries = Vec::new();
+                special_entries = extract_7z_with_password_and_entries(
+                    archive,
+                    &temporary_root,
+                    &progress,
+                    passwords.default_password(),
+                    &mut entries,
+                )?;
+                direct_entries = Some(entries);
+            } else {
+                special_entries = extract_7z_with_password(
+                    archive,
+                    &temporary_root,
+                    &progress,
+                    passwords.default_password(),
+                )?;
+            }
             None
         }
         ImportArchiveKind::Rar => {
@@ -1516,13 +1531,9 @@ fn extract_external_archive(
             &progress,
         )?),
         ImportArchiveKind::TarGz => Some(extract_tar_gzip(archive, &temporary_root, &progress)?),
-        ImportArchiveKind::TarXz => Some(extract_tar(
-            lzma_rust2::XzReader::new(File::open(archive)?, true),
-            &temporary_root,
-            &progress,
-        )?),
+        ImportArchiveKind::TarXz => Some(extract_tar_xz(archive, &temporary_root, &progress)?),
         ImportArchiveKind::TarLzma => Some(extract_tar(
-            lzma_rust2::LzmaReader::new_mem_limit(File::open(archive)?, u32::MAX, None)?,
+            lzma_turbo::LzmaReader::with_memory_limit(File::open(archive)?, u64::MAX)?,
             &temporary_root,
             &progress,
         )?),
@@ -1553,7 +1564,7 @@ fn extract_external_archive(
         }
         ImportArchiveKind::Xz => {
             extract_compressed_file(
-                lzma_rust2::XzReader::new(File::open(archive)?, true),
+                open_xz_reader(archive)?,
                 &temporary_root,
                 archive,
                 ".xz",
@@ -1574,14 +1585,19 @@ fn extract_external_archive(
     };
 
     progress.check_cancelled()?;
-    let entries = if let Some(tar_metadata) = tar_metadata {
+    let entries = if let Some(entries) = direct_entries {
+        let mut entries =
+            complete_external_tree_entries(&temporary_root, entries, &special_entries);
+        entries.extend(special_entries);
+        entries
+    } else if let Some(tar_metadata) = tar_metadata {
         tar_metadata.into_tree_entries().0
     } else {
         let mut entries = scan_tree(&temporary_root, "")?;
         entries.extend(special_entries);
         entries
     };
-    let entries = if direct_tar {
+    let entries = if direct_external && !matches!(kind, ImportArchiveKind::SevenZip) {
         let mut retained = Vec::with_capacity(entries.len());
         for entry in entries {
             if matches!(&entry.kind, TreeEntryKind::Symlink { .. }) {
@@ -1598,8 +1614,8 @@ fn extract_external_archive(
     } else {
         entries
     };
-    if direct_tar {
-        return finish_direct_tar_extraction(destination, entries, &progress, direct_guard);
+    if direct_external {
+        return finish_direct_external_extraction(destination, entries, &progress, direct_guard);
     }
     let entries = filter_tree_entries(entries, filters);
     progress.check_cancelled()?;

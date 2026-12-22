@@ -336,7 +336,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot 0.12.5",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb 0.13.2",
 ]
@@ -2173,7 +2173,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2227,6 +2227,17 @@ name = "fancy-regex"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -2682,7 +2693,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3646,28 +3657,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "lzma-rust2"
-version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "lzma-rust2"
-version = "0.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
-dependencies = [
- "sha2",
-]
-
-[[package]]
 name = "lzma-turbo"
 version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae1a6cf5bcd6d6c2f55053d7cf5ce039d9ca6f18a6c80d36416fa0f222fda38"
 dependencies = [
  "crc-turbo",
  "sha2",
@@ -5519,7 +5510,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6206,7 +6197,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7307,7 +7298,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8148,7 +8139,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "crossbeam-channel",
- "fancy-regex",
+ "fancy-regex 0.22.0",
  "flate2",
  "getrandom 0.4.4",
  "globset",
@@ -8157,7 +8148,7 @@ dependencies = [
  "jwalk-meta",
  "libc",
  "libmkiso",
- "lzma-rust2 0.26.1",
+ "lzma-turbo",
  "memmap2",
  "omnizip-codecs",
  "omnizip-deflate64",
@@ -8211,7 +8202,7 @@ dependencies = [
  "display-info",
  "drag",
  "eframe",
- "fancy-regex",
+ "fancy-regex 0.21.0",
  "globset",
  "image",
  "keyring",
@@ -8577,9 +8568,7 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+version = "9.10.1"
 dependencies = [
  "aes",
  "bzip2",
@@ -8591,14 +8580,14 @@ dependencies = [
  "hmac",
  "indexmap",
  "libc",
- "lzma-rust2 0.25.0",
+ "lzma-turbo",
  "memchr",
- "nix 0.32.0",
+ "nix 0.31.4",
  "pbkdf2",
  "ppmd-rust",
  "sha1",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zopfli",
  "zstd",

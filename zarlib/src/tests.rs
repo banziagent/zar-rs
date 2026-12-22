@@ -39,9 +39,9 @@ fn write_tar_bz2(path: &std::path::Path, entries: &[(&str, &[u8])]) {
 }
 
 fn write_tar_xz(path: &std::path::Path, entries: &[(&str, &[u8])]) {
-    let xz = lzma_rust2::XzWriter::new(
+    let xz = lzma_turbo::XzWriter::new(
         std::fs::File::create(path).unwrap(),
-        lzma_rust2::XzOptions::with_preset(1),
+        &lzma_turbo::LzmaEncProps::xz_preset(1, false).unwrap(),
     )
     .unwrap();
     let mut archive = tar::Builder::new(xz);
@@ -1018,9 +1018,9 @@ fn write_bzip2(path: &std::path::Path, contents: &[u8]) {
 }
 
 fn write_xz(path: &std::path::Path, contents: &[u8]) {
-    let mut encoder = lzma_rust2::XzWriter::new(
+    let mut encoder = lzma_turbo::XzWriter::new(
         std::fs::File::create(path).unwrap(),
-        lzma_rust2::XzOptions::with_preset(1),
+        &lzma_turbo::LzmaEncProps::xz_preset(1, false).unwrap(),
     )
     .unwrap();
     encoder.write_all(contents).unwrap();

@@ -20,13 +20,13 @@ pub use common::InputArchivePasswords;
 pub(super) use common::TarImportMetadata;
 pub(crate) use common::extract_rar_with_password;
 pub(super) use common::{
-    ImportArchiveKind, ScannedInputs, extract_compressed_file, extract_iso, extract_tar,
-    extract_tar_gzip,
+    ImportArchiveKind, ScannedInputs, complete_external_tree_entries, extract_compressed_file,
+    extract_iso, extract_tar, extract_tar_gzip, extract_tar_xz, open_xz_reader,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(super) use seven_zip::extract_7z;
-pub(super) use seven_zip::extract_7z_with_password;
+pub(super) use seven_zip::{extract_7z_with_password, extract_7z_with_password_and_entries};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(super) use zip::extract_zip;
@@ -143,13 +143,11 @@ pub(super) fn scan_input_paths_in_folder_with_passwords(
                 ImportArchiveKind::TarGz => {
                     Some(extract_tar_gzip(&source, &temporary_root, &progress)?)
                 }
-                ImportArchiveKind::TarXz => Some(extract_tar(
-                    lzma_rust2::XzReader::new(File::open(&source)?, true),
-                    &temporary_root,
-                    &progress,
-                )?),
+                ImportArchiveKind::TarXz => {
+                    Some(extract_tar_xz(&source, &temporary_root, &progress)?)
+                }
                 ImportArchiveKind::TarLzma => Some(extract_tar(
-                    lzma_rust2::LzmaReader::new_mem_limit(File::open(&source)?, u32::MAX, None)?,
+                    lzma_turbo::LzmaReader::with_memory_limit(File::open(&source)?, u64::MAX)?,
                     &temporary_root,
                     &progress,
                 )?),
@@ -175,7 +173,7 @@ pub(super) fn scan_input_paths_in_folder_with_passwords(
                 )
                 .map(|()| None)?,
                 ImportArchiveKind::Xz => extract_compressed_file(
-                    lzma_rust2::XzReader::new(File::open(&source)?, true),
+                    open_xz_reader(&source)?,
                     &temporary_root,
                     input,
                     ".xz",

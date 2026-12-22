@@ -21,8 +21,6 @@ use std::fs::File;
 #[cfg(not(target_os = "wasi"))]
 use std::io::Cursor;
 use std::io::{self, Read, Write};
-#[cfg(not(target_os = "wasi"))]
-use std::num::NonZeroU64;
 use std::path::Path;
 
 #[cfg(feature = "archive-export")]
@@ -88,13 +86,9 @@ pub(super) fn tar_gzip_writer(file: File, compression_level: u8) -> io::Result<T
     }
 }
 
-pub(super) fn tar_xz_options(
-    compression_level: u8,
-    block_size: Option<u64>,
-) -> lzma_rust2::XzOptions {
-    let mut options = lzma_rust2::XzOptions::with_preset(u32::from(compression_level));
-    options.set_block_size(block_size.and_then(NonZeroU64::new));
-    options
+pub(super) fn tar_xz_options(compression_level: u8) -> io::Result<lzma_turbo::LzmaEncProps> {
+    lzma_turbo::LzmaEncProps::xz_preset(u32::from(compression_level.min(9)), false)
+        .map_err(io::Error::other)
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -125,24 +119,22 @@ pub(super) fn tar_xz_worker_count_for(
 
 #[cfg(target_os = "wasi")]
 pub(super) fn tar_xz_writer(file: File, compression_level: u8) -> io::Result<TarWriter> {
-    let options = tar_xz_options(compression_level, None);
-    Ok(TarWriter::Xz(lzma_rust2::XzWriter::new(file, options)?))
+    let options = tar_xz_options(compression_level)?;
+    Ok(TarWriter::Xz(Box::new(lzma_turbo::XzWriter::new(
+        file, &options,
+    )?)))
 }
 
 #[cfg(not(target_os = "wasi"))]
 pub(super) fn tar_xz_writer(file: File, compression_level: u8) -> io::Result<TarWriter> {
     let workers = tar_xz_worker_count(compression_level);
+    let options = tar_xz_options(compression_level)?;
+    let mut writer = lzma_turbo::XzWriter::new(file, &options)?;
     if workers > 1 {
-        let options = tar_xz_options(compression_level, Some(TAR_XZ_BLOCK_SIZE));
-        Ok(TarWriter::XzMt(lzma_rust2::XzWriterMt::new(
-            file,
-            options,
-            u32::try_from(workers).unwrap_or(TAR_XZ_MAX_WORKERS as u32),
-        )?))
-    } else {
-        let options = tar_xz_options(compression_level, None);
-        Ok(TarWriter::Xz(lzma_rust2::XzWriter::new(file, options)?))
+        writer.set_block_size(TAR_XZ_BLOCK_SIZE);
+        writer.set_threads(workers);
     }
+    Ok(TarWriter::Xz(Box::new(writer)))
 }
 
 pub(super) enum TarWriter {
@@ -150,9 +142,7 @@ pub(super) enum TarWriter {
     #[cfg(not(target_os = "wasi"))]
     GzipMt(ParCompress<'static, Gzip, File>),
     Bzip2(bzip2::write::BzEncoder<File>),
-    Xz(lzma_rust2::XzWriter<File>),
-    #[cfg(not(target_os = "wasi"))]
-    XzMt(lzma_rust2::XzWriterMt<File>),
+    Xz(Box<lzma_turbo::XzWriter<File>>),
     Zstandard(zstd::stream::write::Encoder<'static, File>),
     Copy(File),
 }
@@ -165,8 +155,6 @@ impl Write for TarWriter {
             Self::GzipMt(writer) => writer.write(bytes),
             Self::Bzip2(writer) => writer.write(bytes),
             Self::Xz(writer) => writer.write(bytes),
-            #[cfg(not(target_os = "wasi"))]
-            Self::XzMt(writer) => writer.write(bytes),
             Self::Zstandard(writer) => writer.write(bytes),
             Self::Copy(writer) => writer.write(bytes),
         }
@@ -179,8 +167,6 @@ impl Write for TarWriter {
             Self::GzipMt(writer) => writer.flush(),
             Self::Bzip2(writer) => writer.flush(),
             Self::Xz(writer) => writer.flush(),
-            #[cfg(not(target_os = "wasi"))]
-            Self::XzMt(writer) => writer.flush(),
             Self::Zstandard(writer) => writer.flush(),
             Self::Copy(writer) => writer.flush(),
         }
@@ -203,15 +189,75 @@ impl TarWriter {
             Self::Xz(writer) => {
                 writer.finish()?;
             }
-            #[cfg(not(target_os = "wasi"))]
-            Self::XzMt(writer) => {
-                writer.finish()?;
-            }
             Self::Zstandard(writer) => {
                 writer.finish()?;
             }
             Self::Copy(writer) => writer.sync_all()?,
         }
+        Ok(())
+    }
+}
+
+struct LzmaOutput {
+    inner: File,
+    error: Option<io::Error>,
+}
+
+impl LzmaOutput {
+    fn new(inner: File) -> Self {
+        Self { inner, error: None }
+    }
+
+    fn encoder_result(&mut self, result: Result<(), lzma_turbo::Error>) -> io::Result<()> {
+        result.map_err(|error| self.error.take().unwrap_or_else(|| io::Error::other(error)))
+    }
+}
+
+impl lzma_turbo::SeqOutStream for LzmaOutput {
+    fn write(&mut self, data: &[u8]) -> Result<(), lzma_turbo::Error> {
+        if let Err(error) = self.inner.write_all(data) {
+            self.error = Some(error);
+            return Err(lzma_turbo::Error::Write);
+        }
+        Ok(())
+    }
+
+    fn supports_streamed_blocks(&self) -> bool {
+        true
+    }
+}
+
+fn write_lzma_stream(
+    mut input: File,
+    output: File,
+    uncompressed_size: u64,
+    compression_level: u8,
+) -> io::Result<()> {
+    let options = lzma_turbo::LzmaEncProps::xz_preset(u32::from(compression_level.min(9)), false)
+        .map_err(io::Error::other)?;
+    let mut encoder = lzma_turbo::LzmaPushEncoder::new(&options).map_err(io::Error::other)?;
+    let mut output = LzmaOutput::new(output);
+    output.inner.write_all(&encoder.properties())?;
+    output.inner.write_all(&uncompressed_size.to_le_bytes())?;
+
+    let mut buffer = vec![0_u8; 128 * 1024];
+    loop {
+        let read = match input.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
+            break;
+        }
+        let result = encoder.push(&buffer[..read], &mut output);
+        output.encoder_result(result)?;
+    }
+    let result = encoder.finish(&mut output);
+    output.encoder_result(result)?;
+    output.inner.flush()?;
+    if let Some(error) = output.error {
+        Err(error)
+    } else {
         Ok(())
     }
 }
@@ -255,12 +301,12 @@ pub(super) fn write_tar_lzma_with_append(
         archive.into_inner()?;
     }
     let tar_size = temporary_tar.as_file().metadata()?.len();
-    let options = lzma_rust2::LzmaOptions::with_preset(u32::from(compression_level));
-    let mut encoder =
-        lzma_rust2::LzmaWriter::new_use_header(File::create(output)?, &options, Some(tar_size))?;
-    let mut tar_file = temporary_tar.reopen()?;
-    io::copy(&mut tar_file, &mut encoder)?;
-    encoder.finish()?;
+    write_lzma_stream(
+        temporary_tar.reopen()?,
+        File::create(output)?,
+        tar_size,
+        compression_level,
+    )?;
     Ok(())
 }
 

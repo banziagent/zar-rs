@@ -13,11 +13,12 @@ members = [
     "apps/zarserver",
     "apps/zarclient",
 ]
-exclude = ["vendor/eframe"]
+exclude = ["vendor/eframe", "vendor/zip", "vendor/lzma-turbo"]
 resolver = "3"
 
 [patch.crates-io]
 eframe = { path = "vendor/eframe" }
+lzma-turbo = { path = "vendor/lzma-turbo" }
 
 [workspace.package]
 edition = "2024"

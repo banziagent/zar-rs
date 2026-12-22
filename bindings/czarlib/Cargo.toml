@@ -34,4 +34,4 @@ mimalloc = { version = "0.1", default-features = false, features = [
 
 [dev-dependencies]
 tempfile = "3"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { path = "../../vendor/zip", default-features = false, features = ["deflate"] }

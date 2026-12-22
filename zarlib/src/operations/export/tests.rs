@@ -374,6 +374,92 @@ fn tar_xz_worker_budget_is_parallel_but_memory_bounded() {
 }
 
 #[test]
+fn tar_lzma_streaming_round_trip_exceeds_encoder_queue() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let contents = (0..1024 * 1024)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(source.join("payload.bin"), &contents).unwrap();
+    let output = directory.path().join("streaming.tar.lzma");
+    create_external_archive_with_progress(
+        &output,
+        std::slice::from_ref(&source),
+        ExternalCreateOptions {
+            compression_level: 1,
+            compression_method: Some(ExportCompressionMethod::Lzma),
+            ..Default::default()
+        },
+        None,
+        &FilterSet::default(),
+    )
+    .unwrap();
+
+    let reader = lzma_turbo::LzmaReader::new(File::open(&output).unwrap()).unwrap();
+    let mut archive = ::tar::Archive::new(reader);
+    let mut payload = Vec::new();
+    archive
+        .entries()
+        .unwrap()
+        .find_map(|entry| {
+            let mut entry = entry.unwrap();
+            (entry.path().unwrap().as_ref() == Path::new("source/payload.bin"))
+                .then(|| entry.read_to_end(&mut payload).unwrap())
+        })
+        .expect("payload entry exists");
+    assert_eq!(payload, contents);
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn tar_xz_large_members_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let contents = (0..10 * 1024 * 1024)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(source.join("payload.bin"), &contents).unwrap();
+    let output = directory.path().join("large.tar.xz");
+    let parallel = tar_xz_worker_count(1) > 1;
+    create_external_archive_with_progress(
+        &output,
+        std::slice::from_ref(&source),
+        ExternalCreateOptions {
+            compression_level: 1,
+            compression_method: Some(ExportCompressionMethod::Xz),
+            ..Default::default()
+        },
+        None,
+        &FilterSet::default(),
+    )
+    .unwrap();
+
+    if parallel {
+        let inspector = lzma_turbo::XzParallelReader::with_options(
+            File::open(&output).unwrap(),
+            lzma_turbo::XzOptions::default().with_threads(2),
+        )
+        .unwrap();
+        assert!(inspector.block_count() > 1);
+    }
+    let reader = lzma_turbo::XzReader::new(File::open(&output).unwrap());
+    let mut archive = ::tar::Archive::new(reader);
+    let mut payload = Vec::new();
+    archive
+        .entries()
+        .unwrap()
+        .find_map(|entry| {
+            let mut entry = entry.unwrap();
+            (entry.path().unwrap().as_ref() == Path::new("source/payload.bin"))
+                .then(|| entry.read_to_end(&mut payload).unwrap())
+        })
+        .expect("payload entry exists");
+    assert_eq!(payload, contents);
+}
+
+#[test]
 fn seven_zip_lzma2_budget_is_bounded_and_threaded() {
     let (threads, chunk_size, dictionary_size) =
         seven_zip_thread_budget_for(6, 16, 8 * 1024 * 1024 * 1024);
@@ -716,40 +802,18 @@ fn zip_export_supported_codecs_round_trip() {
     }
 }
 
-#[test]
-fn zip_lzma_method_14_imports() {
-    let directory = tempfile::tempdir().unwrap();
-    let zip_path = directory.path().join("lzma-method-14.zip");
-    let imported_zar = directory.path().join("lzma-method-14.zar");
-    let contents = b"ZIP LZMA method 14 import fixture";
-
-    let options = lzma_rust2::LzmaOptions::with_preset(1);
-    let mut compressed = Vec::new();
-    {
-        let mut encoder =
-            lzma_rust2::LzmaWriter::new_no_header(&mut compressed, &options, true).unwrap();
-        encoder.write_all(contents).unwrap();
-        encoder.finish().unwrap();
-    }
-    let mut packed = Vec::new();
-    packed.extend_from_slice(&0x0409_u16.to_le_bytes());
-    packed.extend_from_slice(&5_u16.to_le_bytes());
-    packed.push(options.get_props());
-    packed.extend_from_slice(&options.dict_size.to_le_bytes());
-    packed.extend_from_slice(&compressed);
-
-    let name = b"lzma.txt";
+fn write_single_entry_zip(path: &Path, name: &[u8], method: u16, contents: &[u8], packed: &[u8]) {
     let crc = crc32fast::hash(contents);
     let packed_size = u32::try_from(packed.len()).unwrap();
     let unpacked_size = u32::try_from(contents.len()).unwrap();
-    let mut file = File::create(&zip_path).unwrap();
-    let local = local_file_header(name, 14, crc, packed_size, unpacked_size).unwrap();
+    let mut file = File::create(path).unwrap();
+    let local = local_file_header(name, method, crc, packed_size, unpacked_size).unwrap();
     file.write_all(&local).unwrap();
-    file.write_all(&packed).unwrap();
+    file.write_all(packed).unwrap();
     let central_offset = file.stream_position().unwrap();
     let central = central_file_header(
         name,
-        14,
+        method,
         crc,
         packed_size,
         unpacked_size,
@@ -769,6 +833,59 @@ fn zip_lzma_method_14_imports() {
         .unwrap();
     file.write_all(&0_u16.to_le_bytes()).unwrap();
     file.sync_all().unwrap();
+}
+
+#[test]
+fn zip_xz_method_95_imports_stream_padding() {
+    let directory = tempfile::tempdir().unwrap();
+    let zip_path = directory.path().join("xz-method-95-padding.zip");
+    let imported_zar = directory.path().join("xz-method-95-padding.zar");
+    let contents = b"ZIP XZ stream padding import fixture";
+    let options = lzma_turbo::LzmaEncProps::xz_preset(1, false).unwrap();
+    let mut encoder = lzma_turbo::XzWriter::new(Vec::new(), &options).unwrap();
+    encoder.write_all(contents).unwrap();
+    let mut packed = encoder.finish().unwrap();
+    packed.extend_from_slice(&[0; 4]);
+    write_single_entry_zip(&zip_path, b"xz.txt", 95, contents, &packed);
+
+    super::super::create::create_archive(
+        imported_zar.to_str().unwrap(),
+        std::slice::from_ref(&zip_path),
+    )
+    .unwrap();
+    let extracted_contents = super::super::extract::extract_archive_to_memory(
+        imported_zar.to_str().unwrap(),
+        None,
+        None,
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(extracted_contents.values().next().unwrap(), contents);
+}
+
+#[test]
+fn zip_lzma_method_14_imports() {
+    let directory = tempfile::tempdir().unwrap();
+    let zip_path = directory.path().join("lzma-method-14.zip");
+    let imported_zar = directory.path().join("lzma-method-14.zar");
+    let contents = b"ZIP LZMA method 14 import fixture";
+
+    let options = lzma_turbo::LzmaEncProps::xz_preset(1, false)
+        .unwrap()
+        .with_end_mark(true);
+    let mut encoder = lzma_turbo::LzmaPushEncoder::new(&options).unwrap();
+    let properties = encoder.properties();
+    let mut compressed = Vec::new();
+    encoder.push(contents, &mut compressed).unwrap();
+    encoder.finish(&mut compressed).unwrap();
+    let mut packed = Vec::new();
+    packed.extend_from_slice(&0x0409_u16.to_le_bytes());
+    packed.extend_from_slice(&5_u16.to_le_bytes());
+    packed.extend_from_slice(&properties);
+    packed.extend_from_slice(&compressed);
+
+    write_single_entry_zip(&zip_path, b"lzma.txt", 14, contents, &packed);
 
     super::super::create::create_archive(
         imported_zar.to_str().unwrap(),
@@ -1334,7 +1451,7 @@ fn export_tar_xz_defaults_to_xz_and_round_trips() {
     .unwrap();
 
     let mut decoded = Vec::new();
-    lzma_rust2::XzReader::new(File::open(&output).unwrap(), true)
+    lzma_turbo::XzReader::new(File::open(&output).unwrap())
         .read_to_end(&mut decoded)
         .unwrap();
     let mut tar = ::tar::Archive::new(decoded.as_slice());

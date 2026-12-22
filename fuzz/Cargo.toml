@@ -14,6 +14,9 @@ zarlib = { path = "../zarlib" }
 [workspace]
 members = ["."]
 
+[patch.crates-io]
+lzma-turbo = { path = "../vendor/lzma-turbo" }
+
 [[bin]]
 name = "archive_and_frames"
 path = "fuzz_targets/archive_and_frames.rs"

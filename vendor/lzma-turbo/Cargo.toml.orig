@@ -1,0 +1,172 @@
+[package]
+name = "lzma-turbo"
+description = "LZMA and LZMA2 decoding in Rust, ported from the 7-Zip reference decoder for its speed"
+readme = "README.md"
+version = "0.12.4"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/scryer-media/lzma-turbo"
+keywords = ["lzma", "lzma2", "xz", "decompression"]
+categories = ["compression", "no-std"]
+# Repository scaffolding that has no business in the crate archive.
+exclude = [
+    ".github/", ".githooks/", ".gitleaks.toml", ".gitattributes", "renovate.json", "AGENTS.md",
+    "asm-lab/", "bench/", "docs/", "fuzz/", "tools/", "xtask/", ".cargo/", "rust-toolchain.toml",
+    # The tests share a helper with `tools/lzma-bench` and read repository
+    # fixtures, so they only build from a checkout.
+    "tests/",
+]
+
+[features]
+default = ["std", "asm", "crc", "crypto", "xz", "enc"]
+std = ["crc-turbo?/std"]
+# The hand-written decode loops ported from the LZMA SDK's Asm/ tree, used on
+# aarch64 and x86_64. Turning it off falls back to the portable Rust port of
+# the C loop, which is what every other target gets anyway.
+asm = []
+# CRC-32 and CRC-64/XZ from `crc-turbo`, which uses the carry-less multiply
+# units. Default because every xz stream carries one of them (check types 1
+# and 4); the decoder itself never touches either.
+crc = ["std", "dep:crc-turbo"]
+# The BCJ and delta converters on their own: `no_std`, no dependency. They
+# are xz's filters, but 7z carries the same ones under the same ids, so a 7z
+# reader wants them without the container below.
+filters = []
+# The .xz container: stream framing, block headers, the index, the checks and
+# the readers over them. Implies `filters`, and re-exports them at `xz::bcj`
+# and `xz::delta`. Needs `crc`, because every xz header carries a mandatory
+# CRC-32, and `std`, because the readers are I/O.
+xz = ["std", "crc", "filters"]
+# The encoder: the port of the SDK's LzFind.c, LzmaEnc.c and Lzma2Enc.c, plus
+# the .lzma and .xz writers over it. It needs `crc`, because the match
+# finder's byte table is the standard reflected CRC-32 table and is derived
+# from `crate::crc` rather than built again; the .xz writer's checks come from
+# there too. Default, alongside `crc`.
+enc = ["crc"]
+# SHA-256, which is xz check type 10, over AWS-LC. Default, so that the
+# obvious build gets the fast, audited implementation.
+crypto = ["std", "dep:aws-lc-rs"]
+# The same API over RustCrypto's `sha2`, for a build that wants no C
+# toolchain. It takes precedence when both are on, so
+# `--no-default-features --features std,native-crypto` is the pure-Rust
+# choice, and a build with both compiles both and checks they agree.
+native-crypto = ["dep:sha2"]
+# Hand the bulk CRC-32 and CRC-64/XZ to an embedder-installed hook (see the
+# `hooks` module) instead of computing them here. Engaged on `wasm32` ONLY: on
+# a native target the feature is accepted but inert, so feature unification in
+# a mixed workspace cannot silently turn a native build into a delegating one.
+# It adds no dependency - `crc-turbo` stays, because the checksum *combine* is
+# arithmetic rather than a pass over data and is never delegated - and it
+# implies `crc`, whose API it reimplements rather than replaces.
+crc-host = ["crc"]
+# The same for SHA-256, the xz check type 10 hash, delegated as a streaming
+# handle. It implies `native-crypto`, so a native build of a `crypto-host`
+# crate always has an in-process backend, and `std`, because the hook registry
+# is a `std::sync::RwLock`.
+crypto-host = ["std", "native-crypto"]
+# Measurement only, never default. It puts a cached toggle in front of each
+# kernel that replaced a loop from the C, so that the A/B behind the change is
+# one binary with one branch - in the position a target-feature probe's cached
+# bool would sit - rather than two builds whose inlining and layout differ at
+# the couple of percent the comparison is written in. `LZMA_TURBO_MATCH_RUN`,
+# `LZMA_TURBO_BCJ_SCAN` and `LZMA_TURBO_DELTA` each take `scalar` for the loop
+# the kernel replaced. `LZMA_TURBO_BT_ASM` picks the bt thread's register walk:
+# on x86-64 `sdk` (what ships), `sdk-wide` or `earlier`; on macOS ARM64
+# `sdk-arm64-negative` (what ships), `sdk-arm64`, `sdk-arm64-wide` or
+# `portable`; unset selects what ships. `LZMA_TURBO_BCJ2`,
+# `LZMA_TURBO_TREE_KERNEL`, `LZMA_TURBO_MIXER`, `LZMA_TURBO_ENCODER`,
+# `LZMA_TURBO_FINDER` and `LZMA_TURBO_HC_HEADS` select the other diagnostic
+# arms. `src/kernel_ab.rs` documents every value. Without the feature the
+# shipped build has neither the branch nor the environment lookup, and the
+# diagnostic kernels are not compiled. See `docs/simd-kernels-report.md`.
+kernel-ab = ["std", "enc", "xz"]
+# Diagnostic counters inside the adaptive decoder, never default. It records
+# what the dispatcher did with each run - sent, refused, chased, and the peaks
+# of everything charged against the memory limit - and prints them when the
+# decoder is dropped and `LZMA_ADAPTIVE_STATS` is set in the environment, so
+# that a memory or scheduling regression can be attributed to a mechanism
+# rather than guessed at. Without it the shipped decoder carries neither the
+# counters nor the sampling that maintains them. See `src/mt/adaptive.rs`.
+adaptive-stats = ["std"]
+
+[dependencies]
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+crc-turbo = { version = "1.13.0", default-features = false, optional = true }
+sha2 = { version = "0.11.0", default-features = false, optional = true }
+
+# The tests checksum with the same libraries the native build of this crate
+# does: no hand-written CRC or SHA anywhere. Native-only, so they stay off the
+# wasm example build.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+crc-turbo = { version = "1.13.0", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.0" }
+
+# The two wasm guest examples are reference embeddings of the `hooks` seam:
+# each declares raw imports in a `host` namespace and installs hooks that
+# forward to them. They only mean anything with the delegating features on.
+# `tools/wasm-conformance` is what runs them: it owns the native `wasmtime`
+# that supplies the host functions they import, and it lives outside this
+# crate so that no other `cargo test` or `cargo clippy` builds wasmtime.
+[[example]]
+name = "wasm_xz_conformance"
+required-features = ["crc-host", "crypto-host", "xz"]
+
+[[example]]
+name = "wasm_missing_hooks"
+required-features = ["crc-host", "crypto-host"]
+
+# The same question with nothing delegated: a report of what the crate
+# decodes and encodes, which CI compares between the native build and each
+# wasm target that can run a program on its own.
+[[example]]
+name = "wasm_portable_check"
+required-features = ["xz", "native-crypto"]
+
+# `tools/lzma-bench` is a workspace member rather than an example because it
+# depends on `lzma-rust2` and `liblzma` to time this crate against them, and
+# those must not appear in this crate's own graph at all.
+[workspace]
+members = [
+    "tools/asm-provenance",
+    "tools/lzma-bench",
+    "tools/sdk-encoder",
+    "tools/sdk-oracle",
+    "tools/wasm-conformance",
+    "xtask",
+]
+resolver = "2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# Benchmarks and profiling want symbols without giving up codegen.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = 1
+
+# The tests decode real streams, and an unoptimized decoder is slow enough to
+# change what the suite can cover: one exhaustive truncation test took over
+# nineteen minutes on a CI runner, and five test invocations across five
+# feature lanes did not fit a forty-minute budget. Only the optimizer is
+# raised - `debug-assertions` and `overflow-checks` stay on, which is the part
+# a debug build is run for. `test` inherits this, so both unit and integration
+# tests get it. Raising this crate to 3 was measured and left out: the cold
+# build was no faster and the run was not measurably faster on this suite.
+# Overrides for the hot dependencies (crc-turbo, sha2, AWS-LC) were measured and
+# left out too: they saved nothing measurable in the run and cost 10+ s of
+# cold compile.
+[profile.dev]
+opt-level = 2
+
+# Tests need no debuginfo. Without it, and without incremental state, a cold
+# `cargo test --all-features --no-run` is about 19 s instead of 21 s; the test
+# run itself is unchanged.
+[profile.test]
+debug = 0
+split-debuginfo = "off"
+incremental = false

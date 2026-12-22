@@ -16,6 +16,23 @@ use zeroize::Zeroizing;
 pub(super) const MAX_IMPORTED_LINK_DATA: u64 = 16 * 1024;
 pub(super) const TAR_READ_BUFFER_SIZE: usize = 1024 * 1024;
 pub(super) const TAR_COPY_BUFFER_SIZE: u64 = 128 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DECODER_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn decoder_worker_count() -> usize {
+    crate::operations::common::compression_worker_count(
+        crate::operations::common::CREATE_BLOCK_SIZE,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn decoder_memory_limit() -> u64 {
+    let budget = crate::operations::common::available_memory_bytes()
+        .saturating_mul(crate::operations::common::DEFAULT_MEMORY_BUDGET_PERCENT)
+        / 100;
+    u64::try_from(budget.min(MAX_DECODER_MEMORY_BYTES)).unwrap_or(u64::MAX)
+}
 
 /// Passwords for encrypted ZIP, 7z, and RAR source archives, keyed by input path.
 ///
@@ -699,8 +716,14 @@ pub(super) fn copy_tar_entry<R: Read, W: Write>(
     writer: &mut W,
     size: u64,
     progress: &ProgressReporter<'_>,
+    buffer: &mut [u8],
 ) -> io::Result<u64> {
-    let mut buffer = vec![0; size.clamp(1, TAR_COPY_BUFFER_SIZE) as usize];
+    if buffer.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TAR copy buffer must not be empty",
+        ));
+    }
     let mut copied = 0_u64;
     while copied < size {
         progress.check_cancelled()?;
@@ -729,6 +752,7 @@ pub(in crate::operations) fn extract_tar<R: Read>(
     let mut special_entries = Vec::new();
     let mut tree_entries = Vec::new();
     let mut unsupported_pax_fields = HashSet::new();
+    let mut copy_buffer = vec![0; TAR_COPY_BUFFER_SIZE as usize];
     for result in archive.entries()? {
         progress.check_cancelled()?;
         let mut entry = result?;
@@ -962,7 +986,13 @@ pub(in crate::operations) fn extract_tar<R: Read>(
                 )
             })?;
         let entry_size = entry.size();
-        let copied = copy_tar_entry(&mut entry, &mut output, entry_size, progress)?;
+        let copied = copy_tar_entry(
+            &mut entry,
+            &mut output,
+            entry_size,
+            progress,
+            &mut copy_buffer,
+        )?;
         if copied != entry_size {
             return Err(format!(
                 "TAR entry {entry_name:?} contained {copied} bytes, expected {}",
@@ -1039,7 +1069,7 @@ pub(in crate::operations) fn extract_tar<R: Read>(
         })
         .collect::<Vec<_>>();
     warnings.sort();
-    let tree_entries = complete_tar_tree_entries(destination, tree_entries, &special_entries);
+    let tree_entries = complete_external_tree_entries(destination, tree_entries, &special_entries);
     Ok(TarImportMetadata {
         entries: metadata,
         warnings,
@@ -1048,7 +1078,7 @@ pub(in crate::operations) fn extract_tar<R: Read>(
     })
 }
 
-pub(super) fn complete_tar_tree_entries(
+pub(in crate::operations) fn complete_external_tree_entries(
     destination: &Path,
     entries: Vec<TreeEntry>,
     special_entries: &[TreeEntry],
@@ -1399,6 +1429,56 @@ pub(super) fn parse_pax_timestamp(value: &str) -> Result<i64, Box<dyn std::error
         .ok_or("PAX timestamp is out of range")?;
     let timestamp = if negative { -timestamp } else { timestamp };
     i64::try_from(timestamp).map_err(|_| "PAX timestamp is out of range".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_xz_reader_with_budget(
+    source: &Path,
+    workers: usize,
+    memory_limit: u64,
+) -> Result<Box<dyn Read>, Box<dyn std::error::Error>> {
+    let options = lzma_turbo::XzOptions::default()
+        .with_threads(workers)
+        .with_memory_limit(memory_limit);
+    match lzma_turbo::XzParallelReader::with_options(File::open(source)?, options) {
+        Ok(reader) => Ok(Box::new(reader)),
+        Err(error) if matches!(error.kind, lzma_turbo::xz::XzErrorKind::MemoryLimit { .. }) => {
+            // Parallel decoding buffers whole blocks. Keep the previous
+            // streaming behavior when even one buffered worker cannot fit.
+            Ok(Box::new(lzma_turbo::XzReader::new(File::open(source)?)))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(in crate::operations) fn open_xz_reader(
+    source: &Path,
+) -> Result<Box<dyn Read>, Box<dyn std::error::Error>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        open_xz_reader_with_budget(source, decoder_worker_count(), decoder_memory_limit())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(Box::new(lzma_turbo::XzReader::new(File::open(source)?)))
+    }
+}
+
+pub(in crate::operations) fn extract_tar_xz(
+    source: &Path,
+    destination: &Path,
+    progress: &ProgressReporter<'_>,
+) -> Result<TarImportMetadata, Box<dyn std::error::Error>> {
+    let mut reader = open_xz_reader(source)?;
+    let metadata = extract_tar(&mut reader, destination, progress)?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        progress.check_cancelled()?;
+        if reader.read(&mut buffer)? == 0 {
+            break;
+        }
+    }
+    Ok(metadata)
 }
 
 pub(in crate::operations) fn extract_tar_gzip(

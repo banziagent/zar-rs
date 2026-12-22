@@ -8,8 +8,8 @@ step. Only after all source trees are removed does it export each foreign format
 from the source ZAR with `zarc export` and delete that output. TGZ and TXZ aliases
 are not benchmarked separately. Extraction is checked against the source tree's
 regular-file paths and sizes after each timed run. Timings are wall-clock
-measurements; cache state is not forcibly changed. Process-tree RSS, CPU time,
-and device I/O counters are sampled where supported. In addition to Markdown and
+measurements; cache state is not forcibly changed. Process-tree RSS and CPU time
+are sampled where supported. In addition to Markdown and
 SVG reports, the script writes a mergeable interactive HTML report with machine,
 testdata and archive filters, system/tool details, and resource timelines. Use
 `--format` or `--formats` with repeated or comma-separated names to benchmark only
@@ -78,9 +78,9 @@ HEARTBEAT_INTERVAL_SECONDS = 15
 MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
 DEFAULT_TIMEOUT_SECONDS = 7200.0
 DISK_SPACE_MARGIN_BYTES = 64 * MIB
-RESULT_CACHE_SCHEMA = 2
+RESULT_CACHE_SCHEMA = 3
 RESULT_CACHE_DIRECTORY = ".benchmark_extract_create"
-WEB_REPORT_SCHEMA = 1
+WEB_REPORT_SCHEMA = 2
 WEB_REPORT_FILENAME = "benchmark-extract-create.html"
 
 
@@ -111,13 +111,11 @@ def normalize_formats(formats: Collection[str] | None) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class MonitorSample:
-    """One process-tree resource sample; byte counters are cumulative."""
+    """One process-tree RSS and CPU sample."""
 
     elapsed: float
     rss_bytes: int
     cpu_percent: float | None = None
-    bytes_read: int | None = None
-    bytes_written: int | None = None
 
 
 @dataclass
@@ -126,8 +124,6 @@ class MemorySample:
     elapsed: float
     rss_bytes: int
     cpu_percent: float | None = None
-    bytes_read: int | None = None
-    bytes_written: int | None = None
 
 
 @dataclass
@@ -135,8 +131,6 @@ class ProcessTotals:
     """Resource totals for one executed command."""
 
     total_cpu_seconds: float | None = None
-    bytes_read: int | None = None
-    bytes_written: int | None = None
 
 
 @dataclass
@@ -151,8 +145,6 @@ class Result:
     peak_rss_bytes: int | None = None
     memory_samples: list[MemorySample] = field(default_factory=list)
     total_cpu_seconds: float | None = None
-    bytes_read: int | None = None
-    bytes_written: int | None = None
     commandline: str = ""
     cwd: str | None = None
 
@@ -220,8 +212,6 @@ def _record_memory(
                     sample.elapsed,
                     sample.rss_bytes,
                     sample.cpu_percent,
-                    sample.bytes_read,
-                    sample.bytes_written,
                 )
             )
         else:
@@ -232,10 +222,6 @@ def _record_memory(
             result.total_cpu_seconds = (
                 result.total_cpu_seconds or 0.0
             ) + totals.total_cpu_seconds
-        if totals.bytes_read is not None:
-            result.bytes_read = (result.bytes_read or 0) + totals.bytes_read
-        if totals.bytes_written is not None:
-            result.bytes_written = (result.bytes_written or 0) + totals.bytes_written
 
 
 def report_progress(phase: str, current: int, total: int, message: str) -> None:
@@ -274,7 +260,7 @@ def _stop_heartbeat(heartbeat: tuple[threading.Event, threading.Thread | None]) 
 
 
 class PeakRSSMonitor:
-    """Sample RSS, CPU time, and device I/O for new child process trees."""
+    """Sample RSS and CPU time for new child process trees."""
 
     def __init__(self) -> None:
         self._parent = psutil.Process()
@@ -287,13 +273,8 @@ class PeakRSSMonitor:
         self._last_sample_time = 0.0
         self._error: Exception | None = None
         self._cpu_times: dict[psutil.Process, float] = {}
-        self._io_counters: dict[psutil.Process, tuple[int | None, int | None]] = {}
         self._total_cpu_seconds = 0.0
-        self._total_bytes_read = 0
-        self._total_bytes_written = 0
         self._cpu_sampled = False
-        self._read_sampled = False
-        self._write_sampled = False
 
     def start(self) -> None:
         self._existing_children = set(self._parent.children())
@@ -302,13 +283,8 @@ class PeakRSSMonitor:
         self._peak_rss_bytes = 0
         self._samples.clear()
         self._cpu_times.clear()
-        self._io_counters.clear()
         self._total_cpu_seconds = 0.0
-        self._total_bytes_read = 0
-        self._total_bytes_written = 0
         self._cpu_sampled = False
-        self._read_sampled = False
-        self._write_sampled = False
         self._start_time = time.monotonic()
         self._last_sample_time = self._start_time
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -333,14 +309,6 @@ class PeakRSSMonitor:
     @property
     def total_cpu_seconds(self) -> float | None:
         return self._total_cpu_seconds if self._cpu_sampled else None
-
-    @property
-    def bytes_read(self) -> int | None:
-        return self._total_bytes_read if self._read_sampled else None
-
-    @property
-    def bytes_written(self) -> int | None:
-        return self._total_bytes_written if self._write_sampled else None
 
     def _run(self) -> None:
         try:
@@ -388,34 +356,6 @@ class PeakRSSMonitor:
                         sampled = True
                     except (psutil.Error, AttributeError, NotImplementedError):
                         pass
-                    try:
-                        counters = process.io_counters()
-                        current_read = getattr(counters, "read_bytes", None)
-                        current_written = getattr(counters, "write_bytes", None)
-                        previous_read, previous_written = self._io_counters.get(
-                            process, (None, None)
-                        )
-                        if current_read is not None:
-                            delta = (
-                                current_read
-                                if previous_read is None
-                                else max(0, current_read - previous_read)
-                            )
-                            self._total_bytes_read += delta
-                            self._read_sampled = True
-                            sampled = True
-                        if current_written is not None:
-                            delta = (
-                                current_written
-                                if previous_written is None
-                                else max(0, current_written - previous_written)
-                            )
-                            self._total_bytes_written += delta
-                            self._write_sampled = True
-                            sampled = True
-                        self._io_counters[process] = (current_read, current_written)
-                    except (psutil.Error, AttributeError, NotImplementedError):
-                        pass
             if sampled:
                 cpu_percent = (
                     interval_cpu_seconds / interval * 100.0
@@ -423,13 +363,7 @@ class PeakRSSMonitor:
                     else None
                 )
                 self._samples.append(
-                    MonitorSample(
-                        elapsed,
-                        rss,
-                        cpu_percent,
-                        self.bytes_read,
-                        self.bytes_written,
-                    )
+                    MonitorSample(elapsed, rss, cpu_percent)
                 )
                 self._peak_rss_bytes = max(self._peak_rss_bytes, rss)
                 self._last_sample_time = now
@@ -469,8 +403,6 @@ def _execute(
         peak_rss_bytes = monitor.stop()
     totals = ProcessTotals(
         total_cpu_seconds=getattr(monitor, "total_cpu_seconds", None),
-        bytes_read=getattr(monitor, "bytes_read", None),
-        bytes_written=getattr(monitor, "bytes_written", None),
     )
     return completed, peak_rss_bytes, monitor.samples, totals
 
@@ -491,8 +423,6 @@ def run(
         memory_samples.extend(samples)
     if resource_totals is not None:
         resource_totals.total_cpu_seconds = totals.total_cpu_seconds
-        resource_totals.bytes_read = totals.bytes_read
-        resource_totals.bytes_written = totals.bytes_written
     if completed.returncode:
         output = completed.stdout[-4000:]
         raise RuntimeError(
@@ -701,26 +631,12 @@ class ResultCache:
                         float(elapsed),
                         int(rss_bytes),
                         float(cpu_percent) if cpu_percent is not None else None,
-                        int(bytes_read) if bytes_read is not None else None,
-                        int(bytes_written) if bytes_written is not None else None,
                     )
-                    for run, elapsed, rss_bytes, cpu_percent, bytes_read, bytes_written in data[
-                        "memory_samples"
-                    ]
+                    for run, elapsed, rss_bytes, cpu_percent in data["memory_samples"]
                 ],
                 total_cpu_seconds=(
                     float(data["total_cpu_seconds"])
                     if data.get("total_cpu_seconds") is not None
-                    else None
-                ),
-                bytes_read=(
-                    int(data["bytes_read"])
-                    if data.get("bytes_read") is not None
-                    else None
-                ),
-                bytes_written=(
-                    int(data["bytes_written"])
-                    if data.get("bytes_written") is not None
                     else None
                 ),
                 commandline=str(data.get("commandline") or ""),
@@ -756,16 +672,12 @@ class ResultCache:
                 "peak_rss_bytes": result.peak_rss_bytes,
                 "total_cpu_seconds": result.total_cpu_seconds,
                 "average_cpu_percent": result.average_cpu_percent,
-                "bytes_read": result.bytes_read,
-                "bytes_written": result.bytes_written,
                 "memory_samples": [
                     [
                         sample.run,
                         sample.elapsed,
                         sample.rss_bytes,
                         sample.cpu_percent,
-                        sample.bytes_read,
-                        sample.bytes_written,
                     ]
                     for sample in result.memory_samples
                 ],
@@ -1151,8 +1063,6 @@ def run_7z_extract(
         memory_samples.extend(samples)
     if resource_totals is not None:
         resource_totals.total_cpu_seconds = totals.total_cpu_seconds
-        resource_totals.bytes_read = totals.bytes_read
-        resource_totals.bytes_written = totals.bytes_written
     if completed.returncode == 0:
         return peak_rss_bytes
     warnings = [
@@ -1533,38 +1443,11 @@ def _cpu_series(result: Result) -> list[tuple[float, float]]:
     )
 
 
-def _io_speed_series(result: Result, counter: str) -> list[tuple[float, float]]:
-    """Derive MiB/s from cumulative I/O counters independently for each run."""
-    if counter not in ("bytes_read", "bytes_written"):
-        raise ValueError(f"unsupported I/O counter: {counter}")
-    runs: dict[int, list[tuple[float, int]]] = {}
-    for sample in result.memory_samples:
-        value = getattr(sample, counter)
-        if value is not None:
-            runs.setdefault(sample.run, []).append((sample.elapsed, value))
-    speeds: list[tuple[float, float]] = []
-    for samples in runs.values():
-        previous_elapsed = 0.0
-        previous_bytes = 0
-        for elapsed, current_bytes in sorted(samples):
-            interval = elapsed - previous_elapsed
-            delta = current_bytes - previous_bytes
-            if interval > 0 and delta >= 0:
-                speeds.append((elapsed, delta / interval / MIB))
-            previous_elapsed = elapsed
-            previous_bytes = current_bytes
-    return _average_series(speeds)
-
-
 def _resource_series(result: Result, metric: str) -> list[tuple[float, float]]:
     if metric == "ram":
         return _memory_series(result)
     if metric == "cpu":
         return _cpu_series(result)
-    if metric == "read":
-        return _io_speed_series(result, "bytes_read")
-    if metric == "write":
-        return _io_speed_series(result, "bytes_written")
     raise ValueError(f"unsupported resource metric: {metric}")
 
 
@@ -1917,11 +1800,9 @@ def _web_result_data(result: Result) -> dict[str, object]:
         "peakRssBytes": result.peak_rss_bytes,
         "totalCpuSeconds": result.total_cpu_seconds,
         "averageCpuPercent": result.average_cpu_percent,
-        "bytesRead": result.bytes_read,
-        "bytesWritten": result.bytes_written,
         "series": {
             metric: _resource_series(result, metric)
-            for metric in ("cpu", "ram", "read", "write")
+            for metric in ("cpu", "ram")
         },
     }
 
@@ -2271,15 +2152,13 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   <div class="timeline-grid">
     <section class="panel"><h3>CPU load</h3><p class="unit">Percent of one logical CPU; multicore totals can exceed 100%</p><svg id="cpu-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="CPU load timeline. Mouse wheel zooms and dragging pans"></svg><div id="cpu-legend" class="legend" aria-label="CPU load series"></div></section>
     <section class="panel"><h3>RAM usage</h3><p class="unit">Process-tree resident set size (GiB)</p><svg id="ram-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="RAM usage timeline. Mouse wheel zooms and dragging pans"></svg><div id="ram-legend" class="legend" aria-label="RAM usage series"></div></section>
-    <section class="panel"><h3>Read speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="read-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="Read speed timeline. Mouse wheel zooms and dragging pans"></svg><div id="read-legend" class="legend" aria-label="Read speed series"></div></section>
-    <section class="panel"><h3>Write speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="write-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="Write speed timeline. Mouse wheel zooms and dragging pans"></svg><div id="write-legend" class="legend" aria-label="Write speed series"></div></section>
   </div>
 </section>
 <section class="panel totals-panel" aria-labelledby="totals-heading">
   <h2 id="totals-heading">Measured totals</h2>
-  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Average CPU is CPU seconds divided by wall-clock seconds. Read and written values are operating-system device I/O counters where available; — means unavailable.</p>
+  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Average CPU is CPU seconds divided by wall-clock seconds; — means unavailable.</p>
   <div class="table-wrapper"><table>
-    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Read</th><th>Written</th><th>Max RSS</th><th>Status</th></tr></thead>
+    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Status</th></tr></thead>
     <tbody id="totals-body"></tbody>
   </table></div>
 </section>
@@ -2294,7 +2173,7 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     <tbody id="tools-body"></tbody>
   </table></div>
 </section>
-<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads. Hover over or focus a failed bar or table row to see its failure reason and command; Escape dismisses the popup. Timeline tooltips show plotted-point maximum, linear average, and final elapsed time.</p>
+<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Hover over or focus a failed bar or table row to see its failure reason and command; Escape dismisses the popup. Timeline tooltips show plotted-point maximum, linear average, and final elapsed time.</p>
 </main>
 <div id="failure-popover" role="tooltip" hidden></div>
 <div id="timeline-popover" role="tooltip" hidden></div>
@@ -2315,8 +2194,8 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   const timelineViews = new Map();
   const timelineDomains = new Map();
   const timelineDrags = new Map();
-  const metricNames = {cpu: 'CPU load', ram: 'RAM usage', read: 'Read speed', write: 'Write speed'};
-  const metricUnits = {cpu: '%', ram: 'GiB', read: 'MiB/s', write: 'MiB/s'};
+  const metricNames = {cpu: 'CPU load', ram: 'RAM usage'};
+  const metricUnits = {cpu: '%', ram: 'GiB'};
   let currentMachineId = data.currentMachineId || '';
   let currentTestdataId = data.currentTestdataId || '';
   let currentFormat = 'all';
@@ -2928,7 +2807,7 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     if (!items.length) {
       const row = document.createElement('tr');
       const cell = element('td', 'empty', 'No results for this archive type');
-      cell.colSpan = 9;
+      cell.colSpan = 7;
       row.append(cell);
       body.append(row);
       return;
@@ -2947,7 +2826,6 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
         result.operation, result.label, result.tool,
         formatOptional(result.totalCpuSeconds, ' s', 3),
         formatOptional(result.averageCpuPercent, ' %', 1),
-        formatBytes(result.bytesRead), formatBytes(result.bytesWritten),
         formatBytes(result.peakRssBytes), String(result.status || 'unknown').toUpperCase(),
       ];
       values.forEach(value => row.append(element('td', '', value)));
@@ -3097,8 +2975,7 @@ def _resource_total_row(result: Result) -> str:
     )
     return (
         f"| {result.operation} | {result.archive_format} | {result.tool} "
-        f"| {cpu_seconds} | {average_cpu} | {_format_rss(result.bytes_read)} "
-        f"| {_format_rss(result.bytes_written)} | {_format_rss(result.peak_rss_bytes)} |"
+        f"| {cpu_seconds} | {average_cpu} | {_format_rss(result.peak_rss_bytes)} |"
     )
 
 
@@ -3147,7 +3024,7 @@ def markdown_report(
         lines.extend(
             [
                 "",
-                f"[Open the interactive web report](./{web_path.name}) to select an archive type and inspect size, timing, CPU, RAM, read-speed, and write-speed charts.",
+                f"[Open the interactive web report](./{web_path.name}) to select an archive type and inspect size, timing, CPU, and RAM charts.",
             ]
         )
     lines.extend(["", "## Tool versions", ""])
@@ -3219,8 +3096,8 @@ def markdown_report(
             "",
             "## Resource totals",
             "",
-            "| Operation | Format | Tool | CPU total (s) | Avg CPU (%) | Read | Written | Max RSS |",
-            "|---|---|---|---:|---:|---:|---:|---:|",
+            "| Operation | Format | Tool | CPU total (s) | Avg CPU (%) | Max RSS |",
+            "|---|---|---|---:|---:|---:|",
         ]
     )
     lines.extend(
@@ -3250,7 +3127,6 @@ def markdown_report(
             ),
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
             "- CPU totals sum user and system CPU seconds across each process tree and all repetitions. Average CPU percentage is total CPU seconds divided by summed wall-clock seconds times 100, so multicore results can exceed 100%.",
-            "- Read and written totals use operating-system device I/O counters where available, summed across repetitions. They are not logical or cache-served reads. Read/write timeline speeds use counter deltas averaged into 100 ms buckets; unavailable counters and unsampled short operations show —.",
             "- A failed native creation (or zarc creation in zarc-only mode) prevents extraction tests for that format; error details are retained with the result.",
             "",
         ]
