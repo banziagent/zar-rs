@@ -67,26 +67,27 @@ python scripts/benchmark_extract_create.py
 ```
 
 The script uses `testdata/linux-6.18.67-built.zar` by default and writes
-`doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. It measures
-creation of ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ with their native command-line
-tools, plus ZAR with `zarc create`. For each supported foreign output format, it
-also benchmarks two `zarc` creation paths: `zarc export` from the source ZAR and
-direct `zarc create` from the extracted tree. Export uses `--existing overwrite`
+`doc/benchmarks/benchmark-extract-create-linux-6.18.67-built.md`. When ZAR is
+selected, it first measures extraction of that testdata archive and creation of a
+new ZAR, then deletes the new archive. Otherwise, source extraction is untimed
+setup. For each foreign format in ZIP, 7z, TAR, TAR.GZ, TAR.XZ, RAR order, it runs
+native creation and direct `zarc create`, deletes the direct-create output, then
+extracts the native output with the native tool and `zarc`, cleaning the extracted
+tree after each run before deleting the native archive. All remaining source trees
+are removed before the final export phase. Each `zarc export` output is deleted
+immediately and is never an extraction input. Export uses `--existing overwrite`
 for repeated iterations and `--collision rename` on Windows. TGZ and TXZ aliases
 are not benchmarked separately. Compression levels match the native-tool cases
 where comparable: ZIP 6, 7z 5, RAR `-m3` (`zarc` level 6), and gzip/xz TAR variants
-6; TAR is uncompressed. Extraction tests use native command-line tools plus
-`zarc`'s import/extract path. An additional untimed RAR fixture supports extraction
-with `unrar`/`rar` and `zarc`. Create report rows distinguish native tools,
-`zarc export`, and `zarc create` so each producer output is independently extracted
-and validated. The script validates regular-file paths and sizes after each
-extraction, supports
+6; TAR is uncompressed. The script validates regular-file paths and sizes after
+each extraction, supports
 `--iterations`, `--archive`, `--zarc`, `--report`, `--timeout SECONDS`,
 `--format FORMAT`, `--zarc-only`, `--keep-cache`, `--cache-base PATH`,
 `--extract-base PATH`, and `--export-base PATH`, and marks unavailable format/tool
-combinations as skipped in the report. It also writes an SVG and the fixed-name standalone page
-`benchmark-extract-create.html` in the report directory. The HTML page provides
-**Machine type**, **Used testdata**, and **Archive type** comboboxes in that order.
+combinations as skipped in the report. It also writes an SVG and the fixed-name
+standalone page `benchmark-extract-create.html` in the report directory. The HTML
+page provides **Machine type**, **Used testdata**, and **Archive type** comboboxes
+in that order.
 Archive type includes **All** (the default) as well as each measured format. Bar
 graphs cover archive sizes and creation/extraction times; timelines cover CPU load,
 RAM usage, read speed, and write speed; and an exact resource-totals table is
@@ -96,9 +97,12 @@ filesystems, and every used tool's executable and version. Modern responsive car
 sticky filters, animated transitions, container-aware compact layouts, and
 reduced-motion support are included. Filter renders are coalesced and URL state is
 synchronized. The page works offline without external JavaScript libraries and
-supports light/dark themes and keyboard navigation. Hovering over or focusing a
-failed table row opens a themed popup with its failure reason and command line;
-Escape dismisses the popup. URL queries such as
+supports light/dark themes and keyboard navigation. Bar hover/focus highlights
+the same operation and archive format across archivers. Hovering over or focusing
+a failed bar or table row opens a themed popup with its failure reason and command
+line; Escape dismisses the popup. Timeline hover/focus highlights only that series
+and shows maximum y, linear-average y, and time to finish. The mouse wheel zooms,
+dragging pans, and double-click or `0` resets a timeline. URL queries such as
 `?machine=MACHINE_ID&testdata=DATA_ID&format=zip` link directly to a selection;
 `format=all` selects every archive type.
 
@@ -131,10 +135,11 @@ samples can be missed.
 
 Open the interactive SVG chart directly from the report link, or through the
 embedded SVG object where supported. Hovering over or keyboard-focusing a bar
-highlights other results for the same tool and dims unrelated results; leaving or
-blurring the bar clears the highlight. RAM lines have wrapped, keyboard-focusable
-legends; hovering or focusing either a line or its legend entry highlights that
-series in both places. A static Markdown image does not execute the SVG's
+highlights the same operation and archive format across archivers and dims
+unrelated results; leaving or blurring the bar clears the highlight. Failed bars
+include their reason and command in the SVG tooltip. RAM lines have wrapped,
+keyboard-focusable legends; hovering or focusing either a line or its legend entry
+highlights that series in both places. A static Markdown image does not execute the SVG's
 JavaScript. The separate HTML report additionally lets you change archive types
 and show or hide timeline series with its legend buttons.
 
@@ -156,13 +161,15 @@ and working directory. The cache's `run.json` records the full benchmark
 invocation, run status, and run-level failure reason. Pass `--cache-base PATH`
 (alias `--cache-dir`) to use a different parent. Generated archives use the cache's
 `archives` directory by default; pass `--export-base PATH` (alias `--export-dir`)
-to place them directly under a different parent. Each archive is deleted as soon
-as its final extractor finishes, and the extracted source tree is deleted before
-report generation. Cleanup removes only generated files and preserves unrelated
-files in a custom export directory. Cached results are reused when their required
-archive is still available; deleted archives are recreated. Result JSON is retained
-after case failures, interruptions, and report failures, while generated archives
-are always removed. A fully successful run removes its JSON cache by default. Pass
+to place them directly under a different parent. Direct-create archives are
+deleted before extraction, native archives after both extractors finish, and
+export archives immediately after creation. The extracted source tree is deleted
+before the export phase. Cleanup removes only generated files and preserves
+unrelated files in a custom export directory. Cached creation/export results are
+reused without their deleted outputs when no later consumer needs an archive; an
+archive required by a pending extraction is recreated if missing. Result JSON is
+retained after case failures, interruptions, and report failures, while generated
+archives are always removed. A fully successful run removes its JSON cache by default. Pass
 `--keep-cache` to retain only the result JSON for inspection. Allow enough
 working-directory space for the source tree, archives awaiting extraction, and one
 extraction at a time.
@@ -170,15 +177,16 @@ extraction at a time.
 For example, use `python scripts/benchmark_extract_create.py --iterations 3`
 to collect three wall-clock samples per case. To benchmark only selected formats,
 use `--format zip,tar.gz --format 7z` (the alias `--formats` is also accepted).
-Options may be repeated or comma-separated and accept `zip`, `7z`, `rar`, `tar`,
-`tar.gz`, `tar.xz`, and `zar`. Only the selected formats and their required tools
-are benchmarked, and each selection uses a distinct resumable result cache.
+Options may be repeated or comma-separated and accept `zip`, `7z`, `tar`,
+`tar.gz`, `tar.xz`, `rar`, and `zar`. Only the selected formats and their required
+tools are benchmarked, and each selection uses a distinct resumable result cache.
 Add `--zarc-only` to restrict export/create and import/extraction to `zarc`
 across the selected formats. Both `zarc export` and direct `zarc create` creation
-paths are included for every selected foreign format. Native tools and fixtures
-are excluded, so preflight requires only `zarc`. This filter has its own cache
-identity; normal cache rules still apply, so use a fresh `--cache-base` to force new
-measurements.
+paths are included for every selected foreign format. Native tools are excluded,
+so preflight requires only `zarc`; because no native extraction input exists, the
+direct `zarc create` output is retained until its `zarc` extraction finishes. This
+filter has its own cache identity; normal cache rules still apply, so use a fresh
+`--cache-base` to force new measurements.
 Add `--keep-cache` to preserve result JSON after success; generated archives are
 still deleted after their final use.
 Use `--cache-base /fast/cache --extract-base /fast/work --export-base /fast/export`

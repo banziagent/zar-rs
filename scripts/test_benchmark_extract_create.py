@@ -439,6 +439,174 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertTrue(cache.root.is_dir())
             cache.cleanup()
 
+    def test_benchmark_orders_lifecycles_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "input.zar"
+            archive.write_bytes(b"source archive")
+            extract_base = root / "temporary"
+            export_base = root / "archives"
+            events: list[str] = []
+            captured: dict[str, list[benchmark.Result]] = {}
+
+            def fake_create_command(
+                fmt: str,
+                output: Path,
+                source: Path,
+                tools: dict[str, str],
+                *,
+                creator: str = "native",
+                source_archive: Path | None = None,
+            ) -> tuple[list[str], None]:
+                operation = "export" if creator == "zarc export" else "create"
+                return [operation, creator, fmt, str(output)], None
+
+            def fake_extraction_command(
+                fmt: str, input_archive: Path, destination: Path, tools: dict[str, str]
+            ) -> tuple[list[str], None]:
+                return [
+                    "extract",
+                    "zarc",
+                    fmt,
+                    str(input_archive),
+                    str(destination),
+                ], None
+
+            def fake_extraction_for_tool(
+                fmt: str,
+                label: str,
+                executable: str,
+                input_archive: Path,
+                destination: Path,
+                tools: dict[str, str],
+            ) -> tuple[list[str], None]:
+                return [
+                    "extract",
+                    label,
+                    fmt,
+                    str(input_archive),
+                    str(destination),
+                ], None
+
+            def fake_run(command: list[str], **kwargs: object) -> int:
+                operation, producer, fmt = command[:3]
+                if operation == "extract":
+                    input_name = Path(command[3]).name
+                    events.append(f"extract:{fmt}:{producer}:{input_name}")
+                    destination = Path(command[4])
+                    (destination / "root").mkdir(parents=True)
+                    (destination / "root" / "payload.txt").write_bytes(b"data")
+                else:
+                    events.append(f"{operation}:{fmt}:{producer}")
+                    Path(command[3]).write_bytes(b"created archive")
+                return 0
+
+            def fake_write_reports(
+                report: Path,
+                archive: Path,
+                source: Path,
+                source_manifest: dict[str, int],
+                creates: list[benchmark.Result],
+                extracts: list[benchmark.Result],
+                tools: dict[str, str],
+                repetitions: int,
+                **kwargs: object,
+            ) -> tuple[Path, Path]:
+                captured["create"] = list(creates)
+                captured["extract"] = list(extracts)
+                return report.with_suffix(".svg"), report.with_suffix(".html")
+
+            original_remove = benchmark.ResultCache.remove_archive
+            original_rmtree = benchmark.shutil.rmtree
+
+            def tracked_remove(cache: benchmark.ResultCache, path: Path) -> None:
+                if path in cache._generated_archives:
+                    events.append(f"remove-archive:{path.name}")
+                original_remove(cache, path)
+
+            def tracked_rmtree(path: Path, *args: object, **kwargs: object) -> None:
+                candidate = Path(path)
+                if candidate.exists() and (
+                    candidate.name == "source" or candidate.name.startswith("zip-")
+                ):
+                    events.append(f"remove-tree:{candidate.name}")
+                original_rmtree(candidate, *args, **kwargs)
+
+            replacements = {
+                "locate_tools": lambda zarc: {
+                    "zarc": "/bin/zarc",
+                    "zip": "/bin/zip",
+                    "unzip": "/bin/unzip",
+                },
+                "tool_cache_metadata": lambda tools: {},
+                "create_command": fake_create_command,
+                "extraction_command": fake_extraction_command,
+                "extraction_command_for_tool": fake_extraction_for_tool,
+                "run": fake_run,
+                "write_benchmark_reports": fake_write_reports,
+            }
+            with contextlib.ExitStack() as stack:
+                for name, replacement in replacements.items():
+                    stack.enter_context(patch.object(benchmark, name, replacement))
+                stack.enter_context(
+                    patch.object(benchmark.ResultCache, "remove_archive", tracked_remove)
+                )
+                stack.enter_context(
+                    patch.object(benchmark.shutil, "rmtree", tracked_rmtree)
+                )
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    status = benchmark.benchmark(
+                        archive,
+                        None,
+                        root / "report.md",
+                        1,
+                        formats=("zip", "zar"),
+                        cache_base=root / "cache",
+                        extract_base=extract_base,
+                        export_base=export_base,
+                    )
+
+            self.assertEqual(status, 0)
+            self.assertEqual(
+                events,
+                [
+                    "extract:zar:zarc:input.zar",
+                    "create:zar:zarc create",
+                    "remove-archive:source-zarc-create.zar",
+                    "create:zip:native",
+                    "create:zip:zarc create",
+                    "remove-archive:source-zarc-create.zip",
+                    "extract:zip:unzip:source-native.zip",
+                    "remove-tree:zip-native-zip-unzip-0",
+                    "extract:zip:zarc:source-native.zip",
+                    "remove-tree:zip-native-zip-zarc-0",
+                    "remove-archive:source-native.zip",
+                    "remove-tree:source",
+                    "export:zip:zarc export",
+                    "remove-archive:source-zarc-export.zip",
+                ],
+            )
+            self.assertEqual(
+                [(item.archive_format, item.tool) for item in captured["create"]],
+                [
+                    ("zar", "zarc create"),
+                    ("zip", "native: zip"),
+                    ("zip", "zarc create"),
+                    ("zip", "zarc export"),
+                ],
+            )
+            self.assertEqual(
+                [(item.archive_format, item.tool) for item in captured["extract"]],
+                [("zar", "zarc"), ("zip", "unzip"), ("zip", "zarc")],
+            )
+            self.assertTrue(all(item.status == "ok" for item in captured["create"]))
+            self.assertTrue(all(item.status == "ok" for item in captured["extract"]))
+            self.assertEqual(list(export_base.iterdir()), [])
+            self.assertEqual(list(extract_base.iterdir()), [])
+
     def test_custom_export_base_cleanup_preserves_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -772,6 +940,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(len(creates), len(benchmark.BENCHMARK_FORMATS))
 
     def test_format_filter_normalizes_and_validates(self) -> None:
+        self.assertEqual(
+            benchmark.SUPPORTED_FORMATS,
+            ("zip", "7z", "tar", "tar.gz", "tar.xz", "rar"),
+        )
         self.assertEqual(benchmark.normalize_formats(None), benchmark.BENCHMARK_FORMATS)
         self.assertEqual(
             benchmark.normalize_formats([" ZIP, tar, tar.gz ", "7z", "zip"]),
@@ -1194,7 +1366,14 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             seconds=[1.0, 3.0],
             archive_bytes=2 * benchmark.MIB,
         )
-        failed = benchmark.Result("create", "rar", "zarc", status="failed")
+        failed = benchmark.Result(
+            "create",
+            "rar",
+            "zarc",
+            status="failed",
+            detail="intentional <failure>",
+            commandline="zarc create output.rar source",
+        )
         extracted = benchmark.Result(
             "extract", "zip (zarc)", "zarc", status="ok", seconds=[2.0, 4.0]
         )
@@ -1232,7 +1411,13 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertIn('rx="4"', chart)
         self.assertTrue(chart.endswith("</svg>\n"))
         self.assertIn("Archive size", benchmark.svg_chart([], [], 0))
-        self.assertIn('class="bar-row" data-tool="native &lt;zip&gt;"', chart)
+        self.assertIn(
+            'class="bar-row" data-action="create:zip" data-tool="native &lt;zip&gt;"',
+            chart,
+        )
+        self.assertIn('data-action="create:rar"', chart)
+        self.assertIn("Failure reason: intentional &lt;failure&gt;", chart)
+        self.assertIn("Command: zarc create output.rar source", chart)
         self.assertIn('data-tool="zarc"', chart)
         self.assertIn('data-tool="unrar"', chart)
         self.assertIn('class="bar"', chart)
@@ -1281,6 +1466,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(
             benchmark.Result("extract", "rar", "rar (extract fallback)").tool_id,
             "rar",
+        )
+        self.assertEqual(
+            benchmark.Result("extract", "zip (zarc create)", "zarc").action_id,
+            "extract:zip",
         )
 
     def test_svg_ram_legend_wraps_and_expands_panel(self) -> None:
@@ -1513,6 +1702,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 "read-legend",
                 "write-legend",
                 "totals-body",
+                "failure-popover",
+                "timeline-popover",
             }.issubset(parser.ids)
         )
         self.assertEqual(parser.external, [])
@@ -1543,6 +1734,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         )
         zip_result = testdata["results"][0]
         self.assertEqual(zip_result["tool"], tool)
+        self.assertEqual(zip_result["actionId"], "create:zip")
         self.assertEqual(zip_result["totalCpuSeconds"], 1.5)
         self.assertEqual(zip_result["averageCpuPercent"], 75.0)
         self.assertEqual(zip_result["bytesRead"], 10 * benchmark.MIB)
@@ -1569,6 +1761,20 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             "@media (prefers-color-scheme: dark)",
             "renderBarChart('size-chart'",
             "Object.keys(metricNames).forEach",
+            "row.dataset.actionId = result.actionId",
+            "bindHighlight(row, 'actionId', result.actionId)",
+            "bindHighlight(node, 'seriesKey', key)",
+            "'.timeline-series[data-series-key]'",
+            "['Max y value'",
+            "['Avg (linear average)'",
+            "['Time to finish'",
+            "svg.addEventListener('wheel'",
+            "{passive: false}",
+            "svg.addEventListener('pointerdown'",
+            "svg.addEventListener('pointermove'",
+            "const constrainTimelineView =",
+            "svg.addEventListener('dblclick'",
+            "if (event.key === '0')",
         ):
             self.assertIn(text, page)
         self.assertNotIn("__WEB_", page)
@@ -1581,6 +1787,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             "tar",
             "zarc create",
             status="failed",
+            seconds=[0.25],
+            archive_bytes=123,
             detail=failure,
             commandline=commandline,
             cwd="/tmp/source parent",
@@ -1603,13 +1811,16 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             'id="failure-popover" role="tooltip" hidden',
             "<th>Status</th>",
             "if (result.status === 'failed')",
+            "if (result.status !== 'ok') return null;",
             "row.classList.add('failure-row')",
             "row.dataset.failureReason = result.failureReason",
+            "row.dataset.actionId = result.actionId",
+            "bindFailurePopup(row);",
             "row.addEventListener('mouseenter', () => showFailure(row))",
             "row.addEventListener('focus', () => showFailure(row))",
             "failurePopover.addEventListener('mouseenter', cancelFailureHide)",
             "failurePopover.addEventListener('mouseleave', () => scheduleFailureHide())",
-            "if (event.key === 'Escape') hideFailure();",
+            "if (event.key === 'Escape') {",
             "const positionFailure = () =>",
             "window.innerWidth - width - 12",
             "window.innerHeight - 12",
@@ -1867,8 +2078,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 report,
             )
             self.assertIn("Windows export adds `--collision rename`", report)
+            self.assertIn("only native-tool outputs are extracted", report)
             self.assertIn(
-                "`(zarc export)` and `(zarc create)` identify zarc's two creation paths",
+                "direct-create and export outputs are deleted without extraction",
                 report,
             )
             self.assertIn("The Tool column identifies the extractor", report)
@@ -1896,7 +2108,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 zarc_only=True,
             )
             self.assertIn("Filter: only zarc export/create", report)
-            self.assertIn("native tools and fixtures were excluded", report)
+            self.assertIn("native tools were excluded", report)
+            self.assertIn("zarc-created archives were used for extraction", report)
             self.assertIn("RAR creation uses `zarc export` and `zarc create`", report)
             self.assertIn("Extraction rows use only `zarc`'s importer", report)
             self.assertNotIn("RAR creation is timed with native `rar`", report)
