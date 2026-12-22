@@ -5,12 +5,14 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,7 +67,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
     def test_run_emits_heartbeat_while_subprocess_is_running(self) -> None:
         finished = threading.Event()
 
-        def slow_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        def slow_run(
+            *args: object, **kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
             time.sleep(0.02)
             self.assertFalse(finished.is_set())
             return subprocess.CompletedProcess(["tool"], 0, "")
@@ -114,9 +118,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             patch.object(benchmark, "PeakRSSMonitor", return_value=FakeMonitor()),
             patch.object(benchmark.subprocess, "run", return_value=completed),
         ):
-            self.assertEqual(
-                benchmark.run(["tool"], memory_samples=samples), 123456
-            )
+            self.assertEqual(benchmark.run(["tool"], memory_samples=samples), 123456)
         self.assertEqual(samples, [(0.05, 123456)])
 
     def test_run_returns_cpu_totals(self) -> None:
@@ -139,9 +141,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             patch.object(benchmark, "PeakRSSMonitor", return_value=monitor),
             patch.object(benchmark.subprocess, "run", return_value=completed),
         ):
-            self.assertEqual(
-                benchmark.run(["tool"], resource_totals=totals), 123456
-            )
+            self.assertEqual(benchmark.run(["tool"], resource_totals=totals), 123456)
         self.assertEqual(totals, benchmark.ProcessTotals(total_cpu_seconds=1.25))
 
         result = benchmark.Result("create", "zip", "zip", seconds=[2.0])
@@ -209,9 +209,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertIsNone(monitor.total_cpu_seconds)
         self.assertFalse(hasattr(monitor, "bytes_read"))
         self.assertFalse(hasattr(monitor, "bytes_written"))
-        self.assertEqual(
-            monitor.samples, [benchmark.MonitorSample(1.0, 4096, None)]
-        )
+        self.assertEqual(monitor.samples, [benchmark.MonitorSample(1.0, 4096, None)])
 
     def test_manifest_and_single_archive_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -418,9 +416,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 cache = benchmark.ResultCache.create(
                     archive, 1, 10, {}, cache_base=base
                 )
-            self.assertEqual(
-                cache.root.parent, base / benchmark.RESULT_CACHE_DIRECTORY
-            )
+            self.assertEqual(cache.root.parent, base / benchmark.RESULT_CACHE_DIRECTORY)
             self.assertTrue(cache.root.is_dir())
             cache.cleanup()
 
@@ -534,7 +530,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 for name, replacement in replacements.items():
                     stack.enter_context(patch.object(benchmark, name, replacement))
                 stack.enter_context(
-                    patch.object(benchmark.ResultCache, "remove_archive", tracked_remove)
+                    patch.object(
+                        benchmark.ResultCache, "remove_archive", tracked_remove
+                    )
                 )
                 stack.enter_context(
                     patch.object(benchmark.shutil, "rmtree", tracked_rmtree)
@@ -655,6 +653,38 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             ):
                 benchmark.require_disk_space(root, 1024**5, "test extraction")
 
+    def test_native_zip_options_by_platform(self) -> None:
+        source = Path("source")
+        archive = Path("archive.zip")
+        tools = {"zip": "zip"}
+        for system, options in (("nt", []), ("posix", ["-y"])):
+            with (
+                self.subTest(system=system),
+                patch.object(benchmark.os, "name", system),
+            ):
+                command, cwd = benchmark.create_command("zip", archive, source, tools)
+            self.assertEqual(
+                command, ["zip", "-q", "-r", "-6", *options, str(archive), "source"]
+            )
+            self.assertEqual(cwd, source.parent)
+
+    @unittest.skipUnless(
+        os.name == "nt" and shutil.which("zip"), "Windows zip required"
+    )
+    def test_native_zip_command_runs_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "example.txt").write_text("example", encoding="utf-8")
+            archive = root / "archive.zip"
+            command, cwd = benchmark.create_command(
+                "zip", archive, source, {"zip": shutil.which("zip")}
+            )
+            subprocess.run(command, cwd=cwd, check=True, capture_output=True)
+            with zipfile.ZipFile(archive) as result:
+                self.assertEqual(result.read("source/example.txt"), b"example")
+
     def test_command_builders_use_expected_formats_and_tools(self) -> None:
         tools = {
             "zip": "/usr/bin/zip",
@@ -671,7 +701,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(command[:4], ["/usr/bin/zip", "-q", "-r", "-6"])
         self.assertEqual(cwd, source.parent)
 
-        command, cwd = benchmark.create_command("tar.xz", Path("/tmp/out/a.tar.xz"), source, tools)
+        command, cwd = benchmark.create_command(
+            "tar.xz", Path("/tmp/out/a.tar.xz"), source, tools
+        )
         self.assertEqual(command[:2], ["/usr/bin/tar", "-cJf"])
         self.assertIsNone(cwd)
 
@@ -754,20 +786,33 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 creator="zarc",
                 source_archive=source_archive,
             )
-        self.assertIn(["--compression-level", "6"], [command[i : i + 2] for i in range(len(command) - 1)])
+        self.assertIn(
+            ["--compression-level", "6"],
+            [command[i : i + 2] for i in range(len(command) - 1)],
+        )
         self.assertEqual(command[-2:], ["/tmp/input.zar", "/tmp/out/a.tar.xz"])
         self.assertIsNone(cwd)
 
-        command, cwd = benchmark.create_command("tar", Path("/tmp/out/a.tar"), source, tools)
+        command, cwd = benchmark.create_command(
+            "tar", Path("/tmp/out/a.tar"), source, tools
+        )
         self.assertEqual(command[:2], ["/usr/bin/tar", "-cf"])
         self.assertIsNone(cwd)
 
-        command, cwd = benchmark.create_command("rar", Path("/tmp/out/a.rar"), source, tools)
+        command, cwd = benchmark.create_command(
+            "rar", Path("/tmp/out/a.rar"), source, tools
+        )
         self.assertEqual(
             command,
             [
-                "/usr/bin/rar", "a", "-r", "-idq", "-m3", "-ol",
-                "/tmp/out/a.rar", "source",
+                "/usr/bin/rar",
+                "a",
+                "-r",
+                "-idq",
+                "-m3",
+                "-ol",
+                "/tmp/out/a.rar",
+                "source",
             ],
         )
         self.assertEqual(cwd, source.parent)
@@ -781,16 +826,17 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 creator="zarc",
                 source_archive=source_archive,
             )
-        self.assertIn(["--compression-level", "6"], [command[i : i + 2] for i in range(len(command) - 1)])
+        self.assertIn(
+            ["--compression-level", "6"],
+            [command[i : i + 2] for i in range(len(command) - 1)],
+        )
         self.assertEqual(command[-2:], ["/tmp/input.zar", "/tmp/out/a.rar"])
         self.assertIsNone(cwd)
 
         command, cwd = benchmark.extraction_command(
             "rar", Path("/tmp/a.rar"), Path("/tmp/out"), tools
         )
-        self.assertEqual(
-            command[:5], ["/usr/bin/rar", "x", "-idq", "-y", "-o+"]
-        )
+        self.assertEqual(command[:5], ["/usr/bin/rar", "x", "-idq", "-y", "-o+"])
         self.assertIsNone(cwd)
 
         command, _ = benchmark.extraction_command(
@@ -963,10 +1009,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         specs = benchmark.creation_specs(["zip", "tar", "zar"], zarc_only=True)
         self.assertTrue(specs)
         self.assertTrue(
-            all(
-                creator in ("zarc export", "zarc create")
-                for _, creator, _, _ in specs
-            )
+            all(creator in ("zarc export", "zarc create") for _, creator, _, _ in specs)
         )
         self.assertEqual({fmt for fmt, _, _, _ in specs}, {"zip", "tar", "zar"})
         for fmt in ("zip", "tar"):
@@ -990,15 +1033,11 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     [(tools["zarc"], "zarc")],
                 )
         self.assertEqual(
-            benchmark.extraction_tools(
-                "rar", {"zarc": "/bin/zarc"}, zarc_only=True
-            ),
+            benchmark.extraction_tools("rar", {"zarc": "/bin/zarc"}, zarc_only=True),
             [("/bin/zarc", "zarc")],
         )
         selected = ["zip", "7z", "tar", "rar"]
-        self.assertEqual(
-            benchmark.required_tools(selected, zarc_only=True), ("zarc",)
-        )
+        self.assertEqual(benchmark.required_tools(selected, zarc_only=True), ("zarc",))
         self.assertEqual(
             benchmark.missing_tools({"zarc": "/bin/zarc"}, selected, zarc_only=True),
             [],
@@ -1017,7 +1056,6 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertNotIn("txz", benchmark.ZARC_COMPRESSION_LEVELS)
         self.assertIsNone(benchmark.zarc_compression_level("tar"))
 
-
     def test_verification_detects_path_and_size_mismatches(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1031,17 +1069,23 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
     def test_preflight_lists_all_missing_tools_before_benchmark_setup(self) -> None:
         missing = benchmark.missing_tools({"zarc": "/bin/zarc", "tar": "/bin/tar"})
         self.assertEqual(missing, ["zip", "unzip", "7z", "rar"])
-        with patch.object(benchmark, "locate_tools", return_value={"tar": "/bin/tar"}), \
-             patch.object(benchmark, "run") as run:
-            with self.assertRaisesRegex(RuntimeError, "Missing required benchmark tools") as error:
+        with (
+            patch.object(benchmark, "locate_tools", return_value={"tar": "/bin/tar"}),
+            patch.object(benchmark, "run") as run,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "Missing required benchmark tools"
+            ) as error:
                 benchmark.benchmark(Path("source.zar"), None, Path("report.md"), 1)
         for tool in ("zarc", "zip", "unzip", "7z", "rar"):
             self.assertIn(tool, str(error.exception))
         run.assert_not_called()
 
     def test_check_tools_mode_returns_error_with_missing_tool_list(self) -> None:
-        with patch.object(benchmark, "locate_tools", return_value={"tar": "/bin/tar"}), \
-             patch.object(benchmark, "benchmark") as run_benchmark:
+        with (
+            patch.object(benchmark, "locate_tools", return_value={"tar": "/bin/tar"}),
+            patch.object(benchmark, "benchmark") as run_benchmark,
+        ):
             self.assertEqual(benchmark.main(["--check-tools"]), 1)
         run_benchmark.assert_not_called()
 
@@ -1085,9 +1129,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            self.assertEqual(
-                benchmark.main(["--format", "zar", "--keep-cache"]), 0
-            )
+            self.assertEqual(benchmark.main(["--format", "zar", "--keep-cache"]), 0)
             self.assertEqual(benchmark.main(["--format", "zar"]), 0)
         self.assertTrue(run_benchmark.call_args_list[0].kwargs["keep_cache"])
         self.assertFalse(run_benchmark.call_args_list[1].kwargs["keep_cache"])
@@ -1097,9 +1139,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertIn(
             "--keep-cache", run_benchmark.call_args_list[0].kwargs["commandline"]
         )
-        self.assertIn(
-            "--format", run_benchmark.call_args_list[1].kwargs["commandline"]
-        )
+        self.assertIn("--format", run_benchmark.call_args_list[1].kwargs["commandline"])
 
     def test_main_forwards_zarc_only_and_skips_native_preflight(self) -> None:
         tools = {"zarc": "/bin/zarc"}
@@ -1108,9 +1148,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
-            self.assertEqual(
-                benchmark.main(["--format", "zip,rar", "--zarc-only"]), 0
-            )
+            self.assertEqual(benchmark.main(["--format", "zip,rar", "--zarc-only"]), 0)
         self.assertTrue(run_benchmark.call_args.kwargs["zarc_only"])
         self.assertNotIn("MISSING", output.getvalue())
         self.assertNotIn("optional unrar", output.getvalue())
@@ -1202,41 +1240,74 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             (source / "file").write_bytes(b"data")
             created = [
                 benchmark.Result(
-                    "create", "zip", "native: zip", status="ok",
-                    seconds=[3.0, 5.0], archive_bytes=2 * benchmark.MIB,
+                    "create",
+                    "zip",
+                    "native: zip",
+                    status="ok",
+                    seconds=[3.0, 5.0],
+                    archive_bytes=2 * benchmark.MIB,
                     peak_rss_bytes=300 * benchmark.MIB,
                 ),
                 benchmark.Result(
-                    "create", "zip", "zarc", status="ok",
-                    seconds=[2.0, 6.0], archive_bytes=3 * benchmark.MIB,
+                    "create",
+                    "zip",
+                    "zarc",
+                    status="ok",
+                    seconds=[2.0, 6.0],
+                    archive_bytes=3 * benchmark.MIB,
                     peak_rss_bytes=200 * benchmark.MIB,
                 ),
                 benchmark.Result(
-                    "create", "rar", "native: rar", status="ok",
-                    seconds=[1.0, 4.0], archive_bytes=benchmark.MIB,
+                    "create",
+                    "rar",
+                    "native: rar",
+                    status="ok",
+                    seconds=[1.0, 4.0],
+                    archive_bytes=benchmark.MIB,
                     peak_rss_bytes=200 * benchmark.MIB,
                 ),
                 benchmark.Result(
-                    "create", "tar", "native: tar", status="ok",
-                    seconds=[2.0, 2.0], archive_bytes=benchmark.MIB,
+                    "create",
+                    "tar",
+                    "native: tar",
+                    status="ok",
+                    seconds=[2.0, 2.0],
+                    archive_bytes=benchmark.MIB,
                     peak_rss_bytes=200 * benchmark.MIB,
                 ),
                 benchmark.Result(
-                    "create", "7z", "zarc", status="failed", seconds=[0.1],
-                    archive_bytes=1, peak_rss_bytes=1,
+                    "create",
+                    "7z",
+                    "zarc",
+                    status="failed",
+                    seconds=[0.1],
+                    archive_bytes=1,
+                    peak_rss_bytes=1,
                 ),
             ]
             extracted = [
                 benchmark.Result(
-                    "extract", "zip", "unzip", status="ok", seconds=[4.0, 6.0],
+                    "extract",
+                    "zip",
+                    "unzip",
+                    status="ok",
+                    seconds=[4.0, 6.0],
                     peak_rss_bytes=300 * benchmark.MIB,
                 ),
                 benchmark.Result(
-                    "extract", "zip", "zarc", status="ok", seconds=[5.0, 5.0],
+                    "extract",
+                    "zip",
+                    "zarc",
+                    status="ok",
+                    seconds=[5.0, 5.0],
                     peak_rss_bytes=200 * benchmark.MIB,
                 ),
                 benchmark.Result(
-                    "extract", "rar (zarc)", "zarc", status="ok", seconds=[2.0, 3.0],
+                    "extract",
+                    "rar (zarc)",
+                    "zarc",
+                    status="ok",
+                    seconds=[2.0, 3.0],
                     peak_rss_bytes=200 * benchmark.MIB,
                 ),
             ]
@@ -1430,9 +1501,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(element.attrib["tabindex"], "0")
             self.assertEqual(element.attrib["role"], "img")
             self.assertTrue(element.attrib["aria-label"])
-        self.assertIn(
-            "No RAM samples recorded", benchmark.svg_chart([], [], 0)
-        )
+        self.assertIn("No RAM samples recorded", benchmark.svg_chart([], [], 0))
         self.assertEqual(
             benchmark.Result("create", "tar", "native: tar").tool_id, "tar"
         )
@@ -1494,8 +1563,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         )
         heading_top = float(next_heading.attrib["y"]) - 19
         legend_bottom = max(
-            float(area.attrib["y"]) + float(area.attrib["height"])
-            for area in hit_areas
+            float(area.attrib["y"]) + float(area.attrib["height"]) for area in hit_areas
         )
         self.assertGreaterEqual(heading_top - legend_bottom, 8)
 
@@ -1598,7 +1666,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         ]
         with (
             patch.object(benchmark, "cpu_information", return_value=cpu),
-            patch.object(benchmark, "operating_system_information", return_value=os_info),
+            patch.object(
+                benchmark, "operating_system_information", return_value=os_info
+            ),
             patch.object(
                 benchmark,
                 "filesystem_information",
@@ -1624,9 +1694,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             archive_bytes=2 * benchmark.MIB,
             peak_rss_bytes=100 * benchmark.MIB,
             total_cpu_seconds=1.5,
-            memory_samples=[
-                benchmark.MemorySample(0, 0.1, 100 * benchmark.MIB, 50.0)
-            ],
+            memory_samples=[benchmark.MemorySample(0, 0.1, 100 * benchmark.MIB, 50.0)],
         )
         extracted = benchmark.Result(
             "extract", "tar", "native: tar", status="ok", seconds=[0.5]
@@ -1641,7 +1709,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 self.ids: set[str] = set()
                 self.external: list[str] = []
 
-            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            def handle_starttag(
+                self, tag: str, attrs: list[tuple[str, str | None]]
+            ) -> None:
                 attributes = dict(attrs)
                 if attributes.get("id"):
                     self.ids.add(attributes["id"])
@@ -1772,9 +1842,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         )
         assert match is not None
         self.assertNotIn("</script>", match.group(1))
-        result = json.loads(match.group(1))["machines"][0]["testdata"][0][
-            "results"
-        ][0]
+        result = json.loads(match.group(1))["machines"][0]["testdata"][0]["results"][0]
         self.assertEqual(result["failureReason"], failure)
         self.assertEqual(result["commandline"], commandline)
         self.assertEqual(result["cwd"], "/tmp/source parent")
@@ -1836,7 +1904,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 payload = _web_payload(second)
                 self.assertEqual(len(payload["machines"]), 1)
                 entries = payload["machines"][0]["testdata"]
-                self.assertEqual([entry["id"] for entry in entries], ["data-a", "data-b"])
+                self.assertEqual(
+                    [entry["id"] for entry in entries], ["data-a", "data-b"]
+                )
                 self.assertEqual(entries[0]["results"][0]["tool"], "old")
                 self.assertEqual(entries[1]["results"][0]["tool"], "new")
 
@@ -1920,7 +1990,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             output.write_text(
                 f'<meta name="benchmark-script-sha256" content="{script_hash}">\n'
                 '<script type="application/json" id="benchmark-data">'
-                f'{json.dumps(invalid)}</script>',
+                f"{json.dumps(invalid)}</script>",
                 encoding="utf-8",
             )
             with patch.object(benchmark, "file_sha256", return_value=script_hash):
@@ -2021,7 +2091,12 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             source.mkdir()
             (source / "file").write_bytes(b"data")
             created = benchmark.Result(
-                "create", "zip", "zip", status="ok", seconds=[1.0, 3.0], archive_bytes=1024
+                "create",
+                "zip",
+                "zip",
+                status="ok",
+                seconds=[1.0, 3.0],
+                archive_bytes=1024,
             )
             skipped = benchmark.Result(
                 "extract", "rar", "unrar", status="skipped", detail="missing utility"
@@ -2037,8 +2112,14 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 chart_path=Path(temporary) / "charts.svg",
             )
             plain_report = report.replace("**", "")
-            self.assertIn("| zip | zip | 0.0 MiB | — | 1.000 s | 2.000 s | 3.000 s | ok |", plain_report)
-            self.assertIn("| rar | unrar | — | — | — | — | — | skipped: missing utility |", plain_report)
+            self.assertIn(
+                "| zip | zip | 0.0 MiB | — | 1.000 s | 2.000 s | 3.000 s | ok |",
+                plain_report,
+            )
+            self.assertIn(
+                "| rar | unrar | — | — | — | — | — | skipped: missing utility |",
+                plain_report,
+            )
             self.assertIn("Repetitions per case: 2", report)
             self.assertIn("Max RSS", report)
             self.assertNotIn("Peak RSS", report)
@@ -2085,7 +2166,6 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("Extraction rows use only `zarc`'s importer", report)
             self.assertNotIn("RAR creation is timed with native `rar`", report)
             self.assertNotIn("Extraction rows compare each selected format", report)
-
 
 
 if __name__ == "__main__":

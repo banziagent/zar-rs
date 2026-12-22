@@ -362,9 +362,7 @@ class PeakRSSMonitor:
                     if cpu_sampled and interval > 0
                     else None
                 )
-                self._samples.append(
-                    MonitorSample(elapsed, rss, cpu_percent)
-                )
+                self._samples.append(MonitorSample(elapsed, rss, cpu_percent))
                 self._peak_rss_bytes = max(self._peak_rss_bytes, rss)
                 self._last_sample_time = now
         except Exception as error:
@@ -879,7 +877,10 @@ def create_command(
         command.extend([str(archive), name])
         return command, parent
     if fmt == "zip":
-        return [tools["zip"], "-q", "-r", "-6", "-y", str(archive), name], parent
+        command = [tools["zip"], "-q", "-r", "-6"]
+        if os.name != "nt":
+            command.append("-y")
+        return [*command, str(archive), name], parent
     if fmt == "7z":
         return [
             tools["7z"],
@@ -1801,8 +1802,7 @@ def _web_result_data(result: Result) -> dict[str, object]:
         "totalCpuSeconds": result.total_cpu_seconds,
         "averageCpuPercent": result.average_cpu_percent,
         "series": {
-            metric: _resource_series(result, metric)
-            for metric in ("cpu", "ram")
+            metric: _resource_series(result, metric) for metric in ("cpu", "ram")
         },
     }
 
