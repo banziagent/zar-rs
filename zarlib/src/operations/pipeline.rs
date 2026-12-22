@@ -510,16 +510,18 @@ fn classify_scanned_unix_entry(
     if entry.is_file {
         return Ok(TreeEntryKind::File);
     }
-    match entry.st_mode & libc::S_IFMT {
+    let mode = entry.st_mode as libc::mode_t;
+    match mode & libc::S_IFMT {
         libc::S_IFSOCK => Ok(TreeEntryKind::UnixSocket),
         libc::S_IFIFO => Ok(TreeEntryKind::NamedPipe),
         libc::S_IFCHR | libc::S_IFBLK => {
-            let kind = if entry.st_mode & libc::S_IFMT == libc::S_IFCHR {
+            let kind = if mode & libc::S_IFMT == libc::S_IFCHR {
                 DeviceKind::Character
             } else {
                 DeviceKind::Block
             };
-            let rdev = entry.st_rdev;
+            #[allow(clippy::useless_conversion)]
+            let rdev = entry.st_rdev.try_into()?;
             Ok(TreeEntryKind::Device {
                 kind,
                 major: libc::major(rdev) as u32,
