@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## ZAR-RS local changes - 2026-12-22
+
+Based on upstream `zip` 9.10.1. These changes are local to the ZAR-RS project
+and are not an upstream ZIP release.
+
+### Changed
+
+- Replaced the optional `lzma-rust2` dependency with `lzma-turbo` 0.12.4 for
+  the `lzma` and `xz` features.
+- Ported ZIP method 14 (raw LZMA) decoding and method 95 (XZ) decoding and
+  encoding to `lzma-turbo`, preserving streaming readers and writers.
+- Preserved the previous unlimited XZ decoder budget and first-footer behavior
+  for trailing bytes, including valid XZ stream padding.
+- Added a standalone-build patch to the sibling `lzma-turbo` directory so it
+  uses the same reader and writer accessor additions as the main workspace.
+
+The dependency patch is required because upstream ZIP directly depends on
+`lzma-rust2`; disabling its `lzma` or `xz` feature would remove functionality
+supported by ZAR-RS. See `ZAR_CHANGES.md` for additional patch notes.
+
 ## [9.10.1](https://github.com/zip-rs/zip2/compare/v9.10.0...v9.10.1) - 2026-12-22
 
 ### <!-- 4 -->⚡ Performance

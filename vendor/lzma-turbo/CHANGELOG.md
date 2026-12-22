@@ -1,5 +1,19 @@
 # Changelog
 
+## ZAR-RS local changes - 2026-12-22
+
+Based on upstream `lzma-turbo` 0.12.4. These changes are local to the ZAR-RS
+project and are not an upstream `lzma-turbo` release.
+
+- Added `into_inner`, `inner`, and `inner_mut` accessors to `LzmaReader`.
+- Added `inner` and `inner_mut` accessors to `XzReader` and `XzWriter`.
+- Added the opt-in `XzOptions::ignore_trailing` mode for container formats that
+  stop at the first XZ footer instead of rejecting subsequent padding or bytes.
+
+These additions preserve the underlying-reader and writer behavior required by
+the local ZIP 9.10.1 codec adapter in `../zip`. No compression or decompression
+algorithms were changed. See `ZAR_CHANGES.md` for additional patch notes.
+
 **Test infrastructure (2026-12-04).** The interoperability suite now uses
 [XZ Utils 5.8.5](https://github.com/tukaani-project/xz/releases/tag/v5.8.5)
 and its 80 decoder fixtures. The reference CLI includes the optional LZMA end
