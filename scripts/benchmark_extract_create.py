@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Benchmark native archive creation and extraction tools against one ZAR dataset.
 
-The script extracts a source ZAR once, creates ZIP, 7z, RAR, TAR, TAR.GZ,
-TAR.XZ, and ZAR archives with their respective tools, exports every supported
-foreign format from the source ZAR with `zarc export`, and also creates each foreign
-format directly from the extracted tree with `zarc create`. It then times native
-extraction and zarc's import/extraction path. TGZ and TXZ aliases are not benchmarked
-separately. An additional RAR archive is prepared outside the timed creation
-suite for extractor comparison. Extraction is checked against the source
-tree's regular-file paths and sizes after each timed run. Timings are wall-clock
+The script extracts the source ZAR, creates a ZAR, then benchmarks each foreign
+format in a self-contained lifecycle: native creation, direct `zarc create`,
+native and `zarc` extraction of the native archive, and cleanup after every
+step. Only after all source trees are removed does it export each foreign format
+from the source ZAR with `zarc export` and delete that output. TGZ and TXZ aliases
+are not benchmarked separately. Extraction is checked against the source tree's
+regular-file paths and sizes after each timed run. Timings are wall-clock
 measurements; cache state is not forcibly changed. Process-tree RSS, CPU time,
 and device I/O counters are sampled where supported. In addition to Markdown and
 SVG reports, the script writes a mergeable interactive HTML report with machine,
@@ -54,7 +53,7 @@ DEFAULT_REPORT = (
     ROOT / "doc" / "benchmarks" / "benchmark-extract-create-linux-6.18.67-built.md"
 )
 MIB = 1024 * 1024
-SUPPORTED_FORMATS = ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz")
+SUPPORTED_FORMATS = ("zip", "7z", "tar", "tar.gz", "tar.xz", "rar")
 BENCHMARK_FORMATS = (*SUPPORTED_FORMATS, "zar")
 ZARC_EXPORT_FORMATS = SUPPORTED_FORMATS
 FORMAT_COLORS = {
@@ -181,12 +180,17 @@ class Result:
 
     @property
     def tool_id(self) -> str:
-        """Return the executable identity used for interactive chart highlighting."""
+        """Return the executable identity used to distinguish timeline styles."""
         if self.tool.startswith("native: "):
             return self.tool.removeprefix("native: ")
         if self.tool == "rar (extract fallback)":
             return "rar"
         return self.tool
+
+    @property
+    def action_id(self) -> str:
+        """Group different archivers performing the same operation on a format."""
+        return f"{self.operation}:{self.format_id}"
 
 
 def _set_command(
@@ -1210,8 +1214,7 @@ def required_tools(
         required.append("7z")
     if any(fmt in selected for fmt in ("tar", "tar.gz", "tar.xz")):
         required.append("tar")
-    # rar creates both the native case and the additional extraction fixture.
-    # Its `x` command also extracts, so a separate unrar executable is optional.
+    # RAR's `x` command also extracts, so a separate unrar executable is optional.
     if "rar" in selected:
         required.append("rar")
     return tuple(required)
@@ -1501,24 +1504,6 @@ def used_tool_information(
     )
 
 
-def create_rar_fixture(
-    source: Path,
-    output: Path,
-    tools: dict[str, str],
-    *,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
-    result: Result | None = None,
-) -> None:
-    rar = tools.get("rar")
-    if not rar:
-        raise RuntimeError("RAR fixture preparation requires the `rar` command")
-    command = [rar, "a", "-r", "-idq", "-m3", "-ol", str(output), source.name]
-    cwd = source.parent
-    if result is not None:
-        _set_command(result, command, cwd)
-    run(command, cwd=cwd, timeout=timeout)
-
-
 def _average_series(
     samples: Sequence[tuple[float, float]],
 ) -> list[tuple[float, float]]:
@@ -1641,10 +1626,20 @@ def svg_chart(
         for index, item in enumerate(items):
             row_y = grid_top + index * row_height
             label = f"{item.archive_format} / {item.tool}"
+            title_lines = [label]
+            if item.status == "failed":
+                title_lines.append(
+                    f"Failure reason: {item.failure_reason or 'No failure reason recorded.'}"
+                )
+                if item.commandline:
+                    title_lines.append(f"Command: {item.commandline}")
+                if item.cwd:
+                    title_lines.append(f"Working directory: {item.cwd}")
             parts.append(
-                f'<g class="bar-row" data-tool="{html.escape(item.tool_id)}" tabindex="0">'
+                f'<g class="bar-row" data-action="{html.escape(item.action_id)}" '
+                f'data-tool="{html.escape(item.tool_id)}" tabindex="0">'
             )
-            parts.append(f"<title>{html.escape(label)}</title>")
+            parts.append(f"<title>{html.escape(chr(10).join(title_lines))}</title>")
             parts.append(
                 f'<text x="{label_width - 12}" y="{row_y + 17}" '
                 f'text-anchor="end" class="label">{html.escape(label)}</text>'
@@ -1843,17 +1838,17 @@ def svg_chart(
   const rows = Array.from(document.querySelectorAll('.bar-row, .resource-line, .ram-legend-entry'));
   const interactives = Array.from(document.querySelectorAll('.bar-row, .ram-line, .ram-legend-entry'));
   const clear = () => rows.forEach(row => row.classList.remove('highlighted', 'dimmed'));
-  const highlight = (tool, series) => rows.forEach(row => {
-    const match = series === null
-      ? row.getAttribute('data-tool') === tool
-      : row.getAttribute('data-series') === series;
+  const highlight = (action, series) => rows.forEach(row => {
+    const match = series !== null
+      ? row.getAttribute('data-series') === series
+      : action !== null && row.getAttribute('data-action') === action;
     row.classList.toggle('highlighted', match);
     row.classList.toggle('dimmed', !match);
   });
   interactives.forEach(row => {
-    const tool = row.getAttribute('data-tool');
+    const action = row.getAttribute('data-action');
     const series = row.getAttribute('data-series');
-    const activate = () => highlight(tool, series);
+    const activate = () => highlight(action, series);
     row.addEventListener('mouseenter', activate);
     row.addEventListener('mouseleave', clear);
     row.addEventListener('focus', activate);
@@ -1914,6 +1909,7 @@ def _web_result_data(result: Result) -> dict[str, object]:
         "label": result.archive_format,
         "tool": result.tool,
         "toolId": result.tool_id,
+        "actionId": result.action_id,
         "status": result.status,
         "detail": result.detail,
         "failureReason": result.failure_reason,
@@ -2151,11 +2147,16 @@ select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); 
 .bar-row { display: grid; grid-template-columns: minmax(9rem, 1.4fr) minmax(7rem, 2fr) auto; align-items: center; gap: 10px; padding: 8px; border-radius: var(--radius-small); transition: background 150ms ease, transform 150ms ease; }
 .bar-row:hover { background: var(--row-hover); transform: translateX(2px); }
 .bar-row.highlighted .bar-value { color: var(--accent); font-weight: 750; }
+.bar-row.failure-row { cursor: help; }
+.bar-row.failure-row .bar-value { color: var(--error); font-weight: 750; }
 .bar-label { overflow-wrap: anywhere; font-size: 12px; font-weight: 550; }
 .bar-track { height: 10px; overflow: hidden; border-radius: 999px; background: var(--track); box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08); }
 .bar-fill { height: 100%; min-width: 0; border-radius: inherit; box-shadow: inset 0 1px rgba(255, 255, 255, 0.24); transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease; }
 .bar-value { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 svg { display: block; width: 100%; height: auto; }
+.timeline-chart { touch-action: none; cursor: grab; }
+.timeline-chart:active { cursor: grabbing; }
+.timeline-series { cursor: pointer; }
 .axis { fill: var(--muted); font-size: 10px; }
 .grid { stroke: var(--grid); stroke-width: 1; }
 .empty { fill: var(--muted); color: var(--muted); font-size: 12px; }
@@ -2197,6 +2198,16 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 #failure-popover[hidden] { display: none; }
 #failure-popover .popover-title { margin-bottom: 4px; color: var(--error); font-weight: 750; }
 #failure-popover .popover-command { display: block; margin-top: 8px; color: var(--muted); }
+#timeline-popover {
+  position: fixed; z-index: 100; max-width: min(30rem, calc(100vw - 24px));
+  padding: 10px 12px; border: 1px solid var(--accent); border-radius: 6px;
+  background: var(--panel-solid); color: var(--text); box-shadow: var(--shadow-hover);
+  pointer-events: none; font-size: 12px; line-height: 1.5;
+}
+#timeline-popover[hidden] { display: none; }
+#timeline-popover .popover-title { margin-bottom: 5px; color: var(--accent); font-weight: 750; }
+#timeline-popover .timeline-stat { display: flex; justify-content: space-between; gap: 18px; }
+#timeline-popover .timeline-stat span:first-child { color: var(--muted); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @keyframes series-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
@@ -2262,12 +2273,12 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 </section>
 <section aria-labelledby="timelines-heading">
   <h2 id="timelines-heading">Resource timelines</h2>
-  <p class="subtitle">Samples are averaged into 100 ms buckets across repetitions. Activate a legend button to show or hide its series.</p>
+  <p class="subtitle">Samples are averaged into 100 ms buckets across repetitions. Activate a legend button to show or hide its series. Hover or focus a series for statistics; use the mouse wheel to zoom, drag to pan, and double-click or press 0 to reset.</p>
   <div class="timeline-grid">
-    <section class="panel"><h3>CPU load</h3><p class="unit">Percent of one logical CPU; multicore totals can exceed 100%</p><svg id="cpu-chart" viewBox="0 0 640 220" role="img" aria-label="CPU load timeline"></svg><div id="cpu-legend" class="legend" aria-label="CPU load series"></div></section>
-    <section class="panel"><h3>RAM usage</h3><p class="unit">Process-tree resident set size (GiB)</p><svg id="ram-chart" viewBox="0 0 640 220" role="img" aria-label="RAM usage timeline"></svg><div id="ram-legend" class="legend" aria-label="RAM usage series"></div></section>
-    <section class="panel"><h3>Read speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="read-chart" viewBox="0 0 640 220" role="img" aria-label="Read speed timeline"></svg><div id="read-legend" class="legend" aria-label="Read speed series"></div></section>
-    <section class="panel"><h3>Write speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="write-chart" viewBox="0 0 640 220" role="img" aria-label="Write speed timeline"></svg><div id="write-legend" class="legend" aria-label="Write speed series"></div></section>
+    <section class="panel"><h3>CPU load</h3><p class="unit">Percent of one logical CPU; multicore totals can exceed 100%</p><svg id="cpu-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="CPU load timeline. Mouse wheel zooms and dragging pans"></svg><div id="cpu-legend" class="legend" aria-label="CPU load series"></div></section>
+    <section class="panel"><h3>RAM usage</h3><p class="unit">Process-tree resident set size (GiB)</p><svg id="ram-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="RAM usage timeline. Mouse wheel zooms and dragging pans"></svg><div id="ram-legend" class="legend" aria-label="RAM usage series"></div></section>
+    <section class="panel"><h3>Read speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="read-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="Read speed timeline. Mouse wheel zooms and dragging pans"></svg><div id="read-legend" class="legend" aria-label="Read speed series"></div></section>
+    <section class="panel"><h3>Write speed</h3><p class="unit">Device I/O counter delta (MiB/s)</p><svg id="write-chart" class="timeline-chart" viewBox="0 0 640 220" role="img" tabindex="0" aria-label="Write speed timeline. Mouse wheel zooms and dragging pans"></svg><div id="write-legend" class="legend" aria-label="Write speed series"></div></section>
   </div>
 </section>
 <section class="panel totals-panel" aria-labelledby="totals-heading">
@@ -2289,9 +2300,10 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     <tbody id="tools-body"></tbody>
   </table></div>
 </section>
-<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads. Hover over or focus a failed row to see its failure reason and command; Escape dismisses the popup.</p>
+<p class="footnote">Resource counters are best-effort samples. Short-lived processes and counter updates between samples can be missed. Device I/O is not the same as logical or cache-served reads. Hover over or focus a failed bar or table row to see its failure reason and command; Escape dismisses the popup. Timeline tooltips show plotted-point maximum, linear average, and final elapsed time.</p>
 </main>
 <div id="failure-popover" role="tooltip" hidden></div>
+<div id="timeline-popover" role="tooltip" hidden></div>
 <script type="application/json" id="benchmark-data">__BENCHMARK_DATA__</script>
 <script>
 (() => {
@@ -2306,6 +2318,9 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   const svgNS = 'http://www.w3.org/2000/svg';
   const MIB = 1024 * 1024;
   const hidden = new Set();
+  const timelineViews = new Map();
+  const timelineDomains = new Map();
+  const timelineDrags = new Map();
   const metricNames = {cpu: 'CPU load', ram: 'RAM usage', read: 'Read speed', write: 'Write speed'};
   const metricUnits = {cpu: '%', ram: 'GiB', read: 'MiB/s', write: 'MiB/s'};
   let currentMachineId = data.currentMachineId || '';
@@ -2414,10 +2429,20 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   };
   failurePopover.addEventListener('mouseenter', cancelFailureHide);
   failurePopover.addEventListener('mouseleave', () => scheduleFailureHide());
-  window.addEventListener('resize', positionFailure);
-  window.addEventListener('scroll', positionFailure, true);
+  window.addEventListener('resize', () => {
+    positionFailure();
+    positionTimelineTooltip();
+  });
+  window.addEventListener('scroll', () => {
+    positionFailure();
+    positionTimelineTooltip();
+  }, true);
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') hideFailure();
+    if (event.key === 'Escape') {
+      hideFailure();
+      hideTimelineTooltip();
+      clearHighlight();
+    }
   });
   const svgElement = (tag, attributes = {}, text) => {
     const node = document.createElementNS(svgNS, tag);
@@ -2435,6 +2460,54 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     while (scaled >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
     return `${scaled.toFixed(unit === 0 ? 0 : 2)} ${units[unit]}`;
   };
+  const timelinePopover = byId('timeline-popover');
+  let activeTimelineNode = null;
+  const hideTimelineTooltip = () => {
+    activeTimelineNode = null;
+    timelinePopover.hidden = true;
+  };
+  const positionTimelineTooltip = event => {
+    if (!activeTimelineNode) return;
+    const rect = activeTimelineNode.getBoundingClientRect();
+    const clientX = event && Number.isFinite(event.clientX)
+      ? event.clientX : rect.left + rect.width / 2;
+    const clientY = event && Number.isFinite(event.clientY)
+      ? event.clientY : rect.top;
+    timelinePopover.style.visibility = 'hidden';
+    timelinePopover.hidden = false;
+    const width = timelinePopover.offsetWidth;
+    const height = timelinePopover.offsetHeight;
+    const left = Math.max(12, Math.min(clientX + 14, window.innerWidth - width - 12));
+    const below = clientY + 14;
+    const top = below + height <= window.innerHeight - 12
+      ? below : Math.max(12, clientY - height - 14);
+    timelinePopover.style.left = `${left}px`;
+    timelinePopover.style.top = `${top}px`;
+    timelinePopover.style.visibility = 'visible';
+  };
+  const showTimelineTooltip = (item, node, event) => {
+    const {result, points, metric} = item;
+    const values = points.map(point => point[1]);
+    const maximum = Math.max(...values);
+    const average = values.reduce((sum, value) => sum + value, 0) / values.length;
+    const finish = Math.max(...points.map(point => point[0]));
+    const unit = metricUnits[metric];
+    const digits = value => value >= 100 ? 1 : 2;
+    activeTimelineNode = node;
+    clearNode(timelinePopover);
+    timelinePopover.append(element('div', 'popover-title',
+      `${result.operation}: ${resultLabel(result)} — ${metricNames[metric]}`));
+    [
+      ['Max y value', `${maximum.toFixed(digits(maximum))} ${unit}`],
+      ['Avg (linear average)', `${average.toFixed(digits(average))} ${unit}`],
+      ['Time to finish', `${finish.toFixed(3)} s`],
+    ].forEach(([label, value]) => {
+      const row = element('div', 'timeline-stat');
+      row.append(element('span', '', label), element('span', '', value));
+      timelinePopover.append(row);
+    });
+    positionTimelineTooltip(event);
+  };
   const resultLabel = result => `${result.label} / ${result.tool}`;
   const selectedResults = () => {
     const testdata = currentTestdata();
@@ -2443,19 +2516,31 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     return currentFormat === 'all' ? results : results.filter(result => result.format === currentFormat);
   };
   const seriesKey = (metric, index) => `${metric}:${index}`;
-  const clearHighlight = () => document.querySelectorAll('[data-tool-id]').forEach(node => {
+  const clearHighlight = () => document.querySelectorAll('.highlighted, .dimmed').forEach(node => {
     node.classList.remove('highlighted', 'dimmed');
   });
-  const highlight = tool => document.querySelectorAll('[data-tool-id]').forEach(node => {
-    const match = node.dataset.toolId === tool;
-    node.classList.toggle('highlighted', match);
-    node.classList.toggle('dimmed', !match);
-  });
-  const bindHighlight = (node, tool) => {
-    node.addEventListener('mouseenter', () => highlight(tool));
+  const highlight = (dataKey, value) => {
+    const attribute = dataKey.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
+    const selector = dataKey === 'seriesKey'
+      ? '.timeline-series[data-series-key]' : `[data-${attribute}]`;
+    document.querySelectorAll(selector).forEach(node => {
+      const match = node.dataset[dataKey] === value;
+      node.classList.toggle('highlighted', match);
+      node.classList.toggle('dimmed', !match);
+    });
+  };
+  const bindHighlight = (node, dataKey, value) => {
+    node.addEventListener('mouseenter', () => highlight(dataKey, value));
     node.addEventListener('mouseleave', clearHighlight);
-    node.addEventListener('focus', () => highlight(tool));
+    node.addEventListener('focus', () => highlight(dataKey, value));
     node.addEventListener('blur', clearHighlight);
+  };
+  const bindTimelineTooltip = (node, item) => {
+    node.addEventListener('mouseenter', event => showTimelineTooltip(item, node, event));
+    node.addEventListener('mousemove', event => positionTimelineTooltip(event));
+    node.addEventListener('mouseleave', hideTimelineTooltip);
+    node.addEventListener('focus', event => showTimelineTooltip(item, node, event));
+    node.addEventListener('blur', hideTimelineTooltip);
   };
   function renderBarChart(id, operation, kind) {
     const container = byId(id);
@@ -2465,9 +2550,12 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
       container.append(element('p', 'empty', `No ${operation} results for this archive type`));
       return;
     }
-    const measure = result => kind === 'size'
-      ? (result.archiveBytes === null ? null : result.archiveBytes / MIB)
-      : result.median;
+    const measure = result => {
+      if (result.status !== 'ok') return null;
+      return kind === 'size'
+        ? (result.archiveBytes === null ? null : result.archiveBytes / MIB)
+        : result.median;
+    };
     const values = items.map(measure).filter(value => value !== null && Number.isFinite(value));
     const scale = Math.max(...values, kind === 'size' ? 1 : 0.001);
     items.forEach(result => {
@@ -2475,10 +2563,18 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
       const labelText = resultLabel(result);
       const row = element('div', 'bar-row');
       row.tabIndex = 0;
-      row.dataset.toolId = result.toolId;
+      row.dataset.actionId = result.actionId;
       row.setAttribute('role', 'group');
       row.setAttribute('aria-label', labelText);
-      bindHighlight(row, result.toolId);
+      bindHighlight(row, 'actionId', result.actionId);
+      if (result.status === 'failed') {
+        row.classList.add('failure-row');
+        row.dataset.failureReason = result.failureReason || result.detail ||
+          'No failure reason was recorded.';
+        if (result.commandline) row.dataset.commandline = result.commandline;
+        if (result.cwd) row.dataset.cwd = result.cwd;
+        bindFailurePopup(row);
+      }
       const label = element('span', 'bar-label', labelText);
       label.title = labelText;
       const track = element('div', 'bar-track');
@@ -2511,40 +2607,60 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   function renderTimeline(metric) {
     const svg = byId(`${metric}-chart`);
     const legend = byId(`${metric}-legend`);
+    hideTimelineTooltip();
     clearNode(svg);
     clearNode(legend);
     const items = selectedResults().map((result, index) => ({
-      result, index, points: result.series[metric] || [],
+      result, index, metric, points: result.series[metric] || [],
     })).filter(item => item.points.length > 0);
     if (!items.length) {
+      timelineDomains.delete(metric);
+      timelineViews.delete(metric);
       svg.append(svgElement('text', {x: 32, y: 110, class: 'empty'}, `No ${metricNames[metric].toLowerCase()} samples recorded`));
       return;
     }
     const allPoints = items.flatMap(item => item.points);
-    const maxTime = Math.max(...allPoints.map(point => point[0]), 0.1);
-    let maxValue = Math.max(...allPoints.map(point => point[1]), metric === 'cpu' ? 100 : 0.1);
-    maxValue *= 1.05;
+    const domain = {
+      xMin: 0,
+      xMax: Math.max(...allPoints.map(point => point[0]), 0.1),
+      yMin: 0,
+      yMax: Math.max(...allPoints.map(point => point[1]), metric === 'cpu' ? 100 : 0.1) * 1.05,
+    };
+    timelineDomains.set(metric, domain);
+    if (!timelineViews.has(metric)) timelineViews.set(metric, {...domain});
+    const view = timelineViews.get(metric);
     const width = 640, height = 220, left = 56, right = 16, top = 16, bottom = 36;
     const plotWidth = width - left - right, plotHeight = height - top - bottom;
-    const x = elapsed => left + elapsed / maxTime * plotWidth;
-    const y = value => top + plotHeight - value / maxValue * plotHeight;
+    const xSpan = view.xMax - view.xMin, ySpan = view.yMax - view.yMin;
+    const x = elapsed => left + (elapsed - view.xMin) / xSpan * plotWidth;
+    const y = value => top + plotHeight - (value - view.yMin) / ySpan * plotHeight;
+    const clipId = `${metric}-plot-clip`;
+    const defs = svgElement('defs');
+    const clip = svgElement('clipPath', {id: clipId});
+    clip.append(svgElement('rect', {x: left, y: top, width: plotWidth, height: plotHeight}));
+    defs.append(clip);
+    svg.append(defs);
     svg.append(svgElement('text', {x: left, y: 12, class: 'axis'}, `${metricNames[metric]} (${metricUnits[metric]})`));
     for (let tick = 0; tick <= 4; tick += 1) {
       const gridY = top + plotHeight * tick / 4;
-      const value = maxValue * (1 - tick / 4);
+      const value = view.yMax - ySpan * tick / 4;
       svg.append(svgElement('line', {x1: left, y1: gridY, x2: width - right, y2: gridY, class: 'grid'}));
       svg.append(svgElement('text', {x: left - 8, y: gridY + 4, 'text-anchor': 'end', class: 'axis'}, value.toFixed(value >= 100 ? 0 : 2)));
       const gridX = left + plotWidth * tick / 4;
+      const elapsed = view.xMin + xSpan * tick / 4;
       svg.append(svgElement('line', {x1: gridX, y1: top, x2: gridX, y2: top + plotHeight, class: 'grid'}));
-      svg.append(svgElement('text', {x: gridX, y: height - 10, 'text-anchor': 'middle', class: 'axis'}, `${(maxTime * tick / 4).toFixed(1)}s`));
+      svg.append(svgElement('text', {x: gridX, y: height - 10, 'text-anchor': 'middle', class: 'axis'}, `${elapsed.toFixed(1)}s`));
     }
-    items.forEach(({result, index, points}) => {
+    const plot = svgElement('g', {'clip-path': `url(#${clipId})`});
+    items.forEach(item => {
+      const {result, index, points} = item;
       const key = seriesKey(metric, index);
       if (hidden.has(key)) return;
       const label = `${result.operation}: ${resultLabel(result)} ${metricNames[metric]}`;
       const attributes = {
-        class: 'timeline-series', 'data-tool-id': result.toolId, 'data-series-key': key,
-        tabindex: '0', role: 'img', 'aria-label': label, stroke: result.color,
+        class: 'timeline-series', 'data-series-key': key,
+        tabindex: '0', role: 'img', 'aria-label': label,
+        'aria-describedby': 'timeline-popover', stroke: result.color,
         'stroke-width': '2', 'stroke-dasharray': result.toolId === 'zarc' ? '6 3' : '',
       };
       let node;
@@ -2556,15 +2672,17 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
         ).join(' ');
         node = svgElement('path', {...attributes, d: path, fill: 'none'});
       }
-      bindHighlight(node, result.toolId);
-      svg.append(node);
+      const seriesItem = {...item, key};
+      bindHighlight(node, 'seriesKey', key);
+      bindTimelineTooltip(node, seriesItem);
+      plot.append(node);
     });
+    svg.append(plot);
     items.forEach(({result, index}) => {
       const key = seriesKey(metric, index);
       const label = `${result.operation}: ${resultLabel(result)}`;
       const button = element('button', 'legend-button', label);
       button.type = 'button';
-      button.dataset.toolId = result.toolId;
       button.dataset.seriesKey = key;
       button.style.borderColor = result.color;
       button.setAttribute('aria-pressed', String(!hidden.has(key)));
@@ -2573,10 +2691,120 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
         if (hidden.has(key)) hidden.delete(key); else hidden.add(key);
         scheduleRender(false);
       });
-      bindHighlight(button, result.toolId);
+      bindHighlight(button, 'seriesKey', key);
       legend.append(button);
     });
   }
+  const constrainTimelineView = (metric, candidate) => {
+    const domain = timelineDomains.get(metric);
+    if (!domain) return null;
+    const constrained = {...candidate};
+    ['x', 'y'].forEach(axis => {
+      const minKey = `${axis}Min`, maxKey = `${axis}Max`;
+      const fullMin = domain[minKey], fullMax = domain[maxKey];
+      const fullSpan = fullMax - fullMin;
+      const span = Math.max(fullSpan / 1000, Math.min(fullSpan, candidate[maxKey] - candidate[minKey]));
+      let minimum = candidate[minKey];
+      if (span >= fullSpan) minimum = fullMin;
+      else minimum = Math.max(fullMin, Math.min(fullMax - span, minimum));
+      constrained[minKey] = minimum;
+      constrained[maxKey] = minimum + span;
+    });
+    return constrained;
+  };
+  const resetTimeline = metric => {
+    timelineViews.delete(metric);
+    timelineDrags.delete(metric);
+    hideTimelineTooltip();
+    clearHighlight();
+    renderTimeline(metric);
+  };
+  const timelinePoint = (svg, event) => {
+    const rect = svg.getBoundingClientRect();
+    return {
+      x: (event.clientX - rect.left) / rect.width * 640,
+      y: (event.clientY - rect.top) / rect.height * 220,
+    };
+  };
+  const bindTimelineNavigation = metric => {
+    const svg = byId(`${metric}-chart`);
+    const left = 56, right = 16, top = 16, bottom = 36;
+    const plotWidth = 640 - left - right, plotHeight = 220 - top - bottom;
+    svg.addEventListener('wheel', event => {
+      const view = timelineViews.get(metric);
+      if (!view) return;
+      event.preventDefault();
+      hideTimelineTooltip();
+      const point = timelinePoint(svg, event);
+      const fx = Math.max(0, Math.min(1, (point.x - left) / plotWidth));
+      const fy = Math.max(0, Math.min(1, (point.y - top) / plotHeight));
+      const factor = Math.exp(event.deltaY * 0.001);
+      const anchorX = view.xMin + fx * (view.xMax - view.xMin);
+      const anchorY = view.yMax - fy * (view.yMax - view.yMin);
+      const next = {
+        xMin: anchorX - (anchorX - view.xMin) * factor,
+        xMax: anchorX + (view.xMax - anchorX) * factor,
+        yMin: anchorY - (anchorY - view.yMin) * factor,
+        yMax: anchorY + (view.yMax - anchorY) * factor,
+      };
+      timelineViews.set(metric, constrainTimelineView(metric, next));
+      renderTimeline(metric);
+    }, {passive: false});
+
+    svg.addEventListener('pointerdown', event => {
+      const view = timelineViews.get(metric);
+      if (event.button !== 0 || !view) return;
+      event.preventDefault();
+      hideTimelineTooltip();
+      clearHighlight();
+      timelineDrags.set(metric, {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        view: {...view},
+      });
+      if (svg.setPointerCapture) svg.setPointerCapture(event.pointerId);
+    });
+    svg.addEventListener('pointermove', event => {
+      const drag = timelineDrags.get(metric);
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const dx = (event.clientX - drag.startX) / rect.width * 640;
+      const dy = (event.clientY - drag.startY) / rect.height * 220;
+      const xSpan = drag.view.xMax - drag.view.xMin;
+      const ySpan = drag.view.yMax - drag.view.yMin;
+      const offsetX = dx / plotWidth * xSpan;
+      const offsetY = dy / plotHeight * ySpan;
+      const next = {
+        xMin: drag.view.xMin - offsetX,
+        xMax: drag.view.xMax - offsetX,
+        yMin: drag.view.yMin + offsetY,
+        yMax: drag.view.yMax + offsetY,
+      };
+      timelineViews.set(metric, constrainTimelineView(metric, next));
+      renderTimeline(metric);
+    });
+    const stopDrag = event => {
+      const drag = timelineDrags.get(metric);
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      timelineDrags.delete(metric);
+      if (svg.hasPointerCapture && svg.hasPointerCapture(event.pointerId)) {
+        svg.releasePointerCapture(event.pointerId);
+      }
+    };
+    svg.addEventListener('pointerup', stopDrag);
+    svg.addEventListener('pointercancel', stopDrag);
+    svg.addEventListener('dblclick', () => resetTimeline(metric));
+    svg.addEventListener('keydown', event => {
+      if (event.key === '0') {
+        event.preventDefault();
+        resetTimeline(metric);
+      }
+    });
+  };
+  Object.keys(metricNames).forEach(bindTimelineNavigation);
+
   function detailSection(title, entries) {
     const section = element('section', 'detail-section');
     section.append(element('h3', '', title));
@@ -2690,6 +2918,9 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     select.disabled = !testdata;
   }
   function renderContext() {
+    timelineViews.clear();
+    timelineDomains.clear();
+    timelineDrags.clear();
     renderSystemInfo();
     renderTools();
     renderArchiveOptions();
@@ -2789,6 +3020,9 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   select.addEventListener('change', () => {
     currentFormat = select.value;
     hidden.clear();
+    timelineViews.clear();
+    timelineDomains.clear();
+    timelineDrags.clear();
     scheduleRender(false);
   });
   renderContext();
@@ -2897,12 +3131,12 @@ def markdown_report(
         f"- Extracted tree: `{source}` ({len(source_manifest):,} regular files, {total_bytes / MIB:.1f} MiB)",
         f"- Repetitions per case: {repetitions}",
         "- Validation: every timed extraction is checked after timing against regular-file paths and sizes.",
-        "- Timing: wall-clock process time; cache is not dropped, and source trees are reused between runs.",
+        "- Timing: wall-clock process time; cache is not dropped. One source tree is reused by creation cases and removed before exports.",
         "- Symlinks and special files are excluded from verification; extraction of archive bytes is timed, verification is not.",
     ]
     if zarc_only:
         lines.append(
-            "- Filter: only zarc export/create and import/extraction cases; native tools and fixtures were excluded."
+            "- Filter: only zarc export/create and import/extraction cases; native tools were excluded and zarc-created archives were used for extraction."
         )
     if chart_path is not None:
         lines.extend(
@@ -2912,7 +3146,7 @@ def markdown_report(
                 f"![Archive size, creation time, extraction time, and RAM charts](./{chart_path.name})",
                 "</object>",
                 "",
-                f"[Open the interactive chart directly](./{chart_path.name}). Hover over or focus a bar to highlight other results for the same tool.",
+                f"[Open the interactive chart directly](./{chart_path.name}). Hover over or focus a bar to highlight the same operation and archive format across archivers.",
             ]
         )
     if web_path is not None:
@@ -3004,22 +3238,26 @@ def markdown_report(
             "## Notes",
             "",
             (
-                "- RAR creation uses `zarc export` and `zarc create`; the native RAR fixture is skipped."
+                "- RAR creation uses `zarc export` and `zarc create`; native RAR creation and extraction are skipped, and the zarc-created RAR is the extraction input."
                 if zarc_only
-                else "- RAR creation is timed with native `rar`, `zarc export`, and `zarc create`; an additional untimed RAR fixture supports extractor comparison."
+                else "- RAR creation is timed with native `rar`, `zarc export`, and `zarc create`; only the native RAR output is extracted, using unrar when present or rar's own `x` command otherwise."
             ),
-            "- Every selected foreign output format is measured through `zarc export --existing overwrite` from the source ZAR and through direct `zarc create` from the extracted tree; Windows export adds `--collision rename`. Those rows compare zarc's two creation paths for ZIP, 7z, RAR, TAR, TAR.GZ, and TAR.XZ. TGZ and TXZ aliases are not benchmarked separately.",
+            "- Every selected foreign output format is measured through `zarc export --existing overwrite` from the source ZAR and through direct `zarc create` from the extracted tree; Windows export adds `--collision rename`. Creation cases cover ZIP, 7z, TAR, TAR.GZ, TAR.XZ, and RAR in that order. Direct-create outputs are deleted before extraction, and exports run after source-tree cleanup. TGZ and TXZ aliases are not benchmarked separately.",
             "- Compression levels match native benchmark settings where comparable: ZIP 6, 7z 5, RAR -m3 (zarc level 6), and TAR.GZ/TAR.XZ 6. TAR is uncompressed; ZAR uses ZAR defaults.",
             (
                 "- Extraction rows use only `zarc`'s importer; native extractors are excluded."
                 if zarc_only
                 else "- Extraction rows compare each selected format's native extractor and `zarc`'s importer. RAR uses unrar when present; otherwise rar's own `x` command."
             ),
-            "- Input format names identify the archive producer: plain names are native-tool outputs, `(zarc export)` and `(zarc create)` identify zarc's two creation paths, and `(rar)` marks the additional native RAR fixture. The Tool column identifies the extractor.",
+            (
+                "- `(zarc create)` identifies the zarc-created extraction input; exports are not extraction inputs. The Tool column identifies the extractor."
+                if zarc_only
+                else "- Extraction input names are plain because only native-tool outputs are extracted; direct-create and export outputs are deleted without extraction. The Tool column identifies the extractor."
+            ),
             "- Max RSS is the maximum sampled resident set size of each archiver process tree, and the maximum across repetitions. RAM charts average samples into 100 ms buckets across repetitions. Short operations may have no samples and show —.",
             "- CPU totals sum user and system CPU seconds across each process tree and all repetitions. Average CPU percentage is total CPU seconds divided by summed wall-clock seconds times 100, so multicore results can exceed 100%.",
             "- Read and written totals use operating-system device I/O counters where available, summed across repetitions. They are not logical or cache-served reads. Read/write timeline speeds use counter deltas averaged into 100 ms buckets; unavailable counters and unsampled short operations show —.",
-            "- A failed creation prevents extraction tests for that format; error details are included in the status cell.",
+            "- A failed native creation (or zarc creation in zarc-only mode) prevents extraction tests for that format; error details are retained with the result.",
             "",
         ]
     )
@@ -3188,67 +3426,24 @@ def benchmark(
         benchmark_temporary_directory(extract_base) as temporary,
     ):
         work = Path(temporary)
-        source_extract = work / "source"
-        source_extract.mkdir()
-        report_progress("setup", 1, 3, f"extract source ZAR: {archive.name}")
-        command, cwd = extraction_command("zar", archive, source_extract, tools)
-        run(
-            command,
-            cwd=cwd,
-            timeout=timeout,
-            task=f"extracting source archive {archive.name}",
-        )
-        source = source_root(source_extract)
-        report_progress(
-            "setup", 2, 3, "scan source tree and build verification manifest"
-        )
-        expected = manifest(source, progress_task="building source manifest")
-        expected_link_warnings = count_symlinks(source)
-        if not expected:
-            raise RuntimeError("source ZAR extracted no regular files")
-        print(
-            f"  source ready: {len(expected):,} regular files, "
-            f"{sum(expected.values()) / MIB:.1f} MiB, {expected_link_warnings:,} symlinks",
-            file=sys.stderr,
-            flush=True,
-        )
+        specs = {
+            (fmt, tool_name): (command_format, required)
+            for fmt, tool_name, command_format, required in creation_specs(
+                selected_formats, zarc_only=zarc_only
+            )
+        }
 
-        rar_path = cache.archive("source.rar")
-        rar_ready = False
-        if "rar" in selected_formats and not zarc_only and "rar" in tools:
-            report_progress("setup", 3, 3, "prepare untimed RAR fixture")
-            fixture_result = Result("extract", "rar", "rar/unrar + zarc")
-            try:
-                create_rar_fixture(
-                    source, rar_path, tools, timeout=timeout, result=fixture_result
-                )
-                rar_ready = True
-                print(
-                    f"  RAR fixture ready: {rar_path.stat().st_size / MIB:.1f} MiB",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-                fixture_result.status = "failed"
-                fixture_result.detail = f"RAR fixture: {error}"
-                record(extract_results, fixture_result)
-                print(
-                    f"  result: RAR fixture FAILED: {error}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        elif "rar" in selected_formats and zarc_only:
-            report_progress("setup", 3, 3, "skip native RAR fixture (zarc-only filter)")
-        elif "rar" in selected_formats:
-            report_progress("setup", 3, 3, "skip RAR fixture (rar utility unavailable)")
-        else:
-            report_progress("setup", 3, 3, "skip RAR fixture (format filtered out)")
-
-        created_archives: dict[str, Path] = {}
-        create_specs = creation_specs(selected_formats, zarc_only=zarc_only)
-        for create_index, (fmt, tool_name, command_format, required) in enumerate(
-            create_specs, start=1
-        ):
+        def run_creation(
+            fmt: str,
+            tool_name: str,
+            *,
+            phase: str,
+            index: int,
+            total: int,
+            archive_needed: bool,
+        ) -> tuple[Result, Path | None, bool]:
+            """Run one creation case and report whether its output is usable."""
+            command_format, required = specs[(fmt, tool_name)]
             result = Result("create", fmt, tool_name)
             missing = [name for name in required if name not in tools]
             if missing:
@@ -3256,12 +3451,10 @@ def benchmark(
                 result.detail = "missing: " + ", ".join(missing)
                 record(create_results, result)
                 report_progress(
-                    "create",
-                    create_index,
-                    len(create_specs),
-                    f"{fmt}/{tool_name}: SKIPPED ({result.detail})",
+                    phase, index, total, f"{fmt}/{tool_name}: SKIPPED ({result.detail})"
                 )
-                continue
+                return result, None, False
+
             creator_filename = (
                 "native"
                 if tool_name.startswith("native:")
@@ -3280,38 +3473,37 @@ def benchmark(
                         )
                     except OSError:
                         pass
-                if cached.status != "ok" or archive_valid:
-                    if archive_valid:
-                        created_archives[f"{fmt}/{tool_name}"] = output
+                usable = cached.status == "ok" and archive_needed and archive_valid
+                if cached.status != "ok" or not archive_needed or archive_valid:
                     create_results.append(cached)
                     report_progress(
-                        "create",
-                        create_index,
-                        len(create_specs),
+                        phase,
+                        index,
+                        total,
                         f"{fmt}/{tool_name}: CACHED ({cached.status})",
                     )
-                    continue
+                    return cached, output, usable
                 print(
                     f"  cached archive for {fmt}/{tool_name} is missing or has the wrong size; rerunning",
                     file=sys.stderr,
                     flush=True,
                 )
+
             report_progress(
-                "create",
-                create_index,
-                len(create_specs),
+                phase,
+                index,
+                total,
                 f"{fmt} with {tool_name} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
             )
             try:
                 for iteration in range(repetitions):
                     report_progress(
-                        "create",
-                        create_index,
-                        len(create_specs),
+                        phase,
+                        index,
+                        total,
                         f"{fmt}/{tool_name} iteration {iteration + 1}/{repetitions}: running",
                     )
-                    # Exercise export's overwrite policy on repeated runs. Native
-                    # tools and direct creation still require a clean output path.
+                    # Export exercises its overwrite policy; other creators need a clean path.
                     if not zarc_export:
                         output.unlink(missing_ok=True)
                     command, cwd = create_command(
@@ -3345,103 +3537,85 @@ def benchmark(
                         iteration_totals,
                     )
                     report_progress(
-                        "create",
-                        create_index,
-                        len(create_specs),
+                        phase,
+                        index,
+                        total,
                         f"{fmt}/{tool_name} iteration {iteration + 1}: {elapsed:.3f} s",
                     )
                 result.status = "ok"
                 result.archive_bytes = output.stat().st_size
-                created_archives[f"{fmt}/{tool_name}"] = output
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 _discard_archive(cache, output)
                 result.status = "failed"
                 result.detail = str(error)
             record(create_results, result)
-            summary = f"{result.status.upper()}"
+            summary = result.status.upper()
             if result.median is not None:
-                summary += f", median {result.median:.3f} s, archive {result.archive_bytes / MIB:.1f} MiB"
+                summary += f", median {result.median:.3f} s"
+                if result.archive_bytes is not None:
+                    summary += f", archive {result.archive_bytes / MIB:.1f} MiB"
             if result.detail:
                 summary += f": {result.detail.splitlines()[0]}"
             report_progress(
-                "create",
-                create_index,
-                len(create_specs),
-                f"{fmt}/{tool_name} result: {summary}",
+                phase, index, total, f"{fmt}/{tool_name} result: {summary}"
             )
+            return result, output, result.status == "ok"
 
-        extraction_inputs: list[tuple[str, str, Path, list[tuple[str, str]]]] = []
-        for archive_key, output in created_archives.items():
-            fmt, creator = archive_key.split("/", 1)
-            extraction_inputs.append(
-                (
-                    fmt,
-                    creator,
-                    output,
-                    extraction_tools(fmt, tools, zarc_only=zarc_only),
-                )
-            )
-        if rar_ready:
-            extraction_inputs.append(
-                (
-                    "rar",
-                    "rar",
-                    rar_path,
-                    extraction_tools("rar", tools, zarc_only=zarc_only),
-                )
-            )
-
-        total_extractors = sum(
-            len(extractors) for _, _, _, extractors in extraction_inputs
-        )
-        extraction_index = 0
-        for fmt, creator, input_archive, extractors in extraction_inputs:
+        def run_extraction(
+            fmt: str,
+            creator: str,
+            input_archive: Path,
+            executable: str,
+            label: str,
+            *,
+            index: int,
+            total: int,
+        ) -> None:
+            """Run and verify one extraction case, then remove its output tree."""
             result_format = (
                 fmt
                 if creator.startswith("native:") or fmt == "zar"
                 else f"{fmt} ({creator})"
             )
-            for executable, label in extractors:
-                extraction_index += 1
-                result = Result(
-                    "extract",
-                    result_format,
-                    label,
-                    archive_bytes=input_archive.stat().st_size,
-                )
-                cached = load_cached(result)
-                if cached is not None:
-                    extract_results.append(cached)
-                    report_progress(
-                        "extract",
-                        extraction_index,
-                        total_extractors,
-                        f"{fmt}/{label}: CACHED ({cached.status})",
-                    )
-                    continue
+            result = Result(
+                "extract",
+                result_format,
+                label,
+                archive_bytes=input_archive.stat().st_size,
+            )
+            cached = load_cached(result)
+            if cached is not None:
+                extract_results.append(cached)
                 report_progress(
                     "extract",
-                    extraction_index,
-                    total_extractors,
-                    f"{fmt} with {label} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
+                    index,
+                    total,
+                    f"{fmt}/{label}: CACHED ({cached.status})",
                 )
-                destination: Path | None = None
-                try:
-                    for iteration in range(repetitions):
-                        report_progress(
-                            "extract",
-                            extraction_index,
-                            total_extractors,
-                            f"{fmt}/{label} iteration {iteration + 1}/{repetitions}: extracting",
+                return
+            report_progress(
+                "extract",
+                index,
+                total,
+                f"{fmt} with {label} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
+            )
+            try:
+                for iteration in range(repetitions):
+                    report_progress(
+                        "extract",
+                        index,
+                        total,
+                        f"{fmt}/{label} iteration {iteration + 1}/{repetitions}: extracting",
+                    )
+                    destination = (
+                        work
+                        / "extract"
+                        / (
+                            f"{safe_path_component(fmt)}-{safe_path_component(creator)}-"
+                            f"{safe_path_component(label)}-{iteration}"
                         )
-                        destination = (
-                            work
-                            / "extract"
-                            / (
-                                f"{safe_path_component(fmt)}-{safe_path_component(creator)}-"
-                                f"{safe_path_component(label)}-{iteration}"
-                            )
-                        )
+                    )
+                    try:
                         shutil.rmtree(destination, ignore_errors=True)
                         destination.mkdir(parents=True)
                         require_disk_space(
@@ -3485,72 +3659,233 @@ def benchmark(
                             iteration_memory,
                             iteration_totals,
                         )
-                        report_progress(
-                            "extract",
-                            extraction_index,
-                            total_extractors,
-                            f"{fmt}/{label} iteration {iteration + 1}: {elapsed:.3f} s; verifying files",
-                        )
                         verify_tree(
                             source_root(destination),
                             expected,
                             progress_task=f"verifying {fmt}/{label}",
                         )
+                        report_progress(
+                            "extract",
+                            index,
+                            total,
+                            f"{fmt}/{label} iteration {iteration + 1}: {elapsed:.3f} s; verified",
+                        )
+                    finally:
+                        if destination.exists():
+                            shutil.rmtree(destination)
+                result.status = "ok"
+            except (
+                OSError,
+                RuntimeError,
+                subprocess.TimeoutExpired,
+                ValueError,
+            ) as error:
+                result.status = "failed"
+                result.detail = str(error)
+            record(extract_results, result)
+            summary = result.status.upper()
+            if result.median is not None:
+                summary += f", median {result.median:.3f} s"
+            if result.detail:
+                summary += f": {result.detail.splitlines()[0]}"
+            report_progress(
+                "extract", index, total, f"{fmt}/{label} result: {summary}"
+            )
+
+        # Extract the testdata ZAR first. One tree is retained for all creation
+        # cases; additional measured repetitions are verified and removed at once.
+        source_extract = work / "source"
+        source_result = Result(
+            "extract", "zar", "zarc", archive_bytes=archive.stat().st_size
+        )
+        source_case_enabled = "zar" in selected_formats
+        cached_source = load_cached(source_result) if source_case_enabled else None
+        if cached_source is not None:
+            extract_results.append(cached_source)
+        measure_source = source_case_enabled and cached_source is None
+        source_iterations = repetitions if measure_source else 1
+        expected: dict[str, int] = {}
+        expected_link_warnings = 0
+        source = source_extract
+        try:
+            for iteration in range(source_iterations):
+                destination = (
+                    source_extract
+                    if iteration == 0
+                    else work / f"source-extract-{iteration}"
+                )
+                destination.mkdir()
+                try:
+                    report_progress(
+                        "extract-zar",
+                        iteration + 1,
+                        source_iterations,
+                        f"extract source ZAR: {archive.name}",
+                    )
+                    command, cwd = extraction_command(
+                        "zar", archive, destination, tools
+                    )
+                    if measure_source:
+                        _set_command(source_result, command, cwd)
+                    print("Run command:", " ".join(command), flush=True)
+                    start = time.perf_counter()
+                    iteration_memory: list[MonitorSample | tuple[float, int]] = []
+                    iteration_totals = ProcessTotals()
+                    peak_rss_bytes = run(
+                        command,
+                        cwd=cwd,
+                        timeout=timeout,
+                        task=f"extracting source archive {archive.name} ({iteration + 1}/{source_iterations})",
+                        memory_samples=iteration_memory if measure_source else None,
+                        resource_totals=iteration_totals if measure_source else None,
+                    )
+                    elapsed = time.perf_counter() - start
+                    if iteration == 0:
+                        source = source_root(destination)
+                        expected = manifest(
+                            source, progress_task="building source manifest"
+                        )
+                        expected_link_warnings = count_symlinks(source)
+                        if not expected:
+                            raise RuntimeError("source ZAR extracted no regular files")
                         print(
-                            f"  verified {len(expected):,} files ({sum(expected.values()) / MIB:.1f} MiB)",
+                            f"  source ready: {len(expected):,} regular files, "
+                            f"{sum(expected.values()) / MIB:.1f} MiB, "
+                            f"{expected_link_warnings:,} symlinks",
                             file=sys.stderr,
                             flush=True,
                         )
+                    else:
+                        verify_tree(
+                            source_root(destination),
+                            expected,
+                            progress_task="verifying source ZAR repetition",
+                        )
+                    if measure_source:
+                        source_result.seconds.append(elapsed)
+                        _record_memory(
+                            source_result,
+                            iteration,
+                            peak_rss_bytes,
+                            iteration_memory,
+                            iteration_totals,
+                        )
+                finally:
+                    if iteration != 0 and destination.exists():
                         shutil.rmtree(destination)
-                    result.status = "ok"
-                except (
-                    OSError,
-                    RuntimeError,
-                    subprocess.TimeoutExpired,
-                    ValueError,
-                ) as error:
-                    if destination is not None:
-                        shutil.rmtree(destination, ignore_errors=True)
-                    result.status = "failed"
-                    result.detail = str(error)
-                record(extract_results, result)
-                summary = f"{result.status.upper()}"
-                if result.median is not None:
-                    summary += f", median {result.median:.3f} s"
-                if result.detail:
-                    summary += f": {result.detail.splitlines()[0]}"
-                report_progress(
-                    "extract",
-                    extraction_index,
-                    total_extractors,
-                    f"{fmt}/{label} result: {summary}",
-                )
-            _discard_archive(cache, input_archive)
-        if (
-            "rar" in selected_formats
-            and not zarc_only
-            and not rar_ready
-            and not any(item.archive_format == "rar" for item in extract_results)
-        ):
-            record(
-                extract_results,
-                Result(
-                    "extract",
-                    "rar",
-                    "rar/unrar + zarc",
-                    status="skipped",
-                    detail="RAR utility unavailable",
-                ),
-            )
-            report_progress(
-                "extract",
-                total_extractors,
-                total_extractors,
-                "rar: SKIPPED (RAR utility unavailable)",
-            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            if measure_source:
+                source_result.status = "failed"
+                source_result.detail = str(error)
+                record(extract_results, source_result)
+            raise
+        if measure_source:
+            source_result.status = "ok"
+            record(extract_results, source_result)
+        if measure_source:
+            source_status = source_result.status
+        elif cached_source is not None:
+            source_status = cached_source.status
+        else:
+            source_status = "setup only"
+        report_progress(
+            "extract-zar",
+            source_iterations,
+            source_iterations,
+            f"source ZAR: {source_status.upper()}",
+        )
 
-        # The manifest is in memory now; the extracted source is no longer needed.
+        # ZAR creation follows the testdata extraction and is deleted immediately.
+        if "zar" in selected_formats:
+            _, output, _ = run_creation(
+                "zar",
+                "zarc create",
+                phase="create-zar",
+                index=1,
+                total=1,
+                archive_needed=False,
+            )
+            if output is not None:
+                _discard_archive(cache, output)
+
+        foreign_formats = [fmt for fmt in selected_formats if fmt != "zar"]
+        total_extractions = sum(
+            len(extraction_tools(fmt, tools, zarc_only=zarc_only))
+            for fmt in foreign_formats
+        )
+        extraction_index = 0
+        creations_per_format = 1 if zarc_only else 2
+        for format_index, fmt in enumerate(foreign_formats):
+            native_tool = next(
+                (
+                    tool_name
+                    for (current_fmt, tool_name) in specs
+                    if current_fmt == fmt and tool_name.startswith("native:")
+                ),
+                None,
+            )
+            native_path: Path | None = None
+            native_ready = False
+            if not zarc_only and native_tool is not None:
+                _, native_path, native_ready = run_creation(
+                    fmt,
+                    native_tool,
+                    phase="create",
+                    index=format_index * creations_per_format + 1,
+                    total=len(foreign_formats) * creations_per_format,
+                    archive_needed=True,
+                )
+
+            # In the full suite this output is deleted before either extractor runs.
+            # In zarc-only mode it is the sole available extraction input instead.
+            _, zarc_path, zarc_ready = run_creation(
+                fmt,
+                "zarc create",
+                phase="create",
+                index=format_index * creations_per_format + creations_per_format,
+                total=len(foreign_formats) * creations_per_format,
+                archive_needed=zarc_only,
+            )
+            if not zarc_only and zarc_path is not None:
+                _discard_archive(cache, zarc_path)
+
+            input_archive = zarc_path if zarc_only else native_path
+            input_ready = zarc_ready if zarc_only else native_ready
+            creator = "zarc create" if zarc_only else native_tool or "native"
+            if input_archive is not None and input_ready:
+                for executable, label in extraction_tools(
+                    fmt, tools, zarc_only=zarc_only
+                ):
+                    extraction_index += 1
+                    run_extraction(
+                        fmt,
+                        creator,
+                        input_archive,
+                        executable,
+                        label,
+                        index=extraction_index,
+                        total=total_extractions,
+                    )
+            if input_archive is not None:
+                _discard_archive(cache, input_archive)
+
+        # No extracted source tree survives the per-format comparison phase.
         shutil.rmtree(source_extract)
+        report_progress("cleanup", 1, 1, "removed all extracted source files")
+
+        # Exports are a separate final phase and never become extraction inputs.
+        for export_index, fmt in enumerate(foreign_formats, start=1):
+            _, output, _ = run_creation(
+                fmt,
+                "zarc export",
+                phase="export",
+                index=export_index,
+                total=len(foreign_formats),
+                archive_needed=False,
+            )
+            if output is not None:
+                _discard_archive(cache, output)
+
         report_progress(
             "report", 1, 1, f"write results, SVG, and web report to {report}"
         )
@@ -3579,6 +3914,8 @@ def benchmark(
         )
         print(f"Chart written to {chart_path}", flush=True)
         print(f"Web report written to {web_path}", flush=True)
+
+
     failures = sum(
         result.status == "failed" for result in create_results + extract_results
     )
@@ -3642,7 +3979,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help=(
             "benchmark only zarc export/create and import/extraction cases; "
-            "native tools and fixtures are excluded"
+            "native tools are excluded and zarc-created archives are extraction inputs"
         ),
     )
     parser.add_argument(
