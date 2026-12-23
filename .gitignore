@@ -22,7 +22,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .benchmark_cache/
-.benchmark_extract_create/
+.benchmark_archivers2/
 bin/
 obj/
 
