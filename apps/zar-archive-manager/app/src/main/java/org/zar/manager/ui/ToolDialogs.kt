@@ -4,9 +4,10 @@ import android.content.Context
 import android.text.InputType
 import org.zar.manager.model.ArchiveLogic
 import org.zar.manager.model.CommitInfo
+import org.zar.manager.model.FindQuery
 
 fun showFindDialog(
-    context: Context,
+    context: MainActivity,
     commits: List<CommitInfo>,
     onSubmit: (String, String, Int, Int, String) -> Unit,
 ) {
@@ -32,6 +33,7 @@ fun showFindDialog(
         val beforeCount = before.text.toString().toIntOrNull()
         val afterCount = after.text.toString().toIntOrNull()
         val error = when {
+            context.model.isBusy() -> "Wait for the current operation to finish."
             filter.text.isNullOrBlank() -> "Enter a file filter."
             pattern.text.isNullOrBlank() -> "Enter a search pattern."
             beforeCount == null || beforeCount < 0 -> "Context before must be a non-negative integer."
@@ -39,9 +41,18 @@ fun showFindDialog(
             else -> null
         }
         if (error == null) {
+            val selectedCommit = ids[commit.selectedItemPosition]
+            showFindResultsDialog(context, FindQuery(
+                archiveName = context.model.snapshot().archive?.displayName ?: "Archive",
+                fileFilter = filter.text.toString(),
+                pattern = pattern.text.toString(),
+                before = beforeCount!!,
+                after = afterCount!!,
+                commit = selectedCommit,
+            ))
             onSubmit(
                 filter.text.toString(), pattern.text.toString(),
-                beforeCount!!, afterCount!!, ids[commit.selectedItemPosition],
+                beforeCount!!, afterCount!!, selectedCommit,
             )
         }
         error

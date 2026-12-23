@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private var lastEventId = 0L
     private var lastOverwriteId = 0L
     internal var overlayDialog: Dialog? = null
+    internal var findDialog: FindResultsDialog? = null
 
     override fun attachBaseContext(newBase: Context) {
         val scale = SettingsStore(newBase).load().uiScale
@@ -197,8 +198,17 @@ class MainActivity : AppCompatActivity() {
                 lastEventId = event.id
                 when (event.kind) {
                     ArchiveEvent.Kind.INFORMATION -> showArchiveInformationDialog(this, event.text)
+                    ArchiveEvent.Kind.FIND_RESULTS -> {
+                        val target = findDialog
+                        if (target?.isShowing == true) target.showResults(event.text)
+                        else showFindResultsDialog(this, event.text)
+                    }
                     ArchiveEvent.Kind.RESULT -> showTextDialog(this, "Result", event.text)
-                    ArchiveEvent.Kind.ERROR -> showTextDialog(this, "Operation error", event.text, error = true)
+                    ArchiveEvent.Kind.ERROR -> {
+                        val target = findDialog
+                        if (target?.isShowing == true) target.showError(event.text)
+                        else showTextDialog(this, "Operation error", event.text, error = true)
+                    }
                     ArchiveEvent.Kind.METADATA -> showMetadataDialog(this, JSONObject(event.text)) { set, remove ->
                         model.updateMetadata(set, remove)
                     }
@@ -253,6 +263,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateProgress(operation: OperationProgress) {
+        findDialog?.onProgress(operation)
         renderStatus(model.snapshot(), operation)
         if (lastBusy != operation.active) {
             lastBusy = operation.active

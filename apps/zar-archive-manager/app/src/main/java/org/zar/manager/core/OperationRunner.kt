@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 data class ArchiveEvent(val id: Long, val kind: Kind, val text: String) {
-    enum class Kind { MESSAGE, RESULT, ERROR, METADATA, INFORMATION }
+    enum class Kind { MESSAGE, RESULT, ERROR, METADATA, INFORMATION, FIND_RESULTS }
 }
 
 data class OverwriteRequest(

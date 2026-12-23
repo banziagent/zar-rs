@@ -400,4 +400,5 @@ fun ArchiveEvent.Kind.icon(): String = when (this) {
     ArchiveEvent.Kind.ERROR -> "⚠"
     ArchiveEvent.Kind.METADATA -> "ℹ"
     ArchiveEvent.Kind.INFORMATION -> "ℹ"
+    ArchiveEvent.Kind.FIND_RESULTS -> "⌕"
 }

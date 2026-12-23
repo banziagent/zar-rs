@@ -120,7 +120,7 @@ internal fun shouldCloseInformationDialog(keyCode: Int, event: KeyEvent): Boolea
         keyCode == KeyEvent.KEYCODE_C && event.isAltPressed &&
         !event.isCtrlPressed && !event.isShiftPressed
 
-private fun Context.informationDivider(): View = View(this).apply {
+internal fun Context.informationDivider(): View = View(this).apply {
     setBackgroundColor(themeColor(com.google.android.material.R.attr.colorOutlineVariant))
     layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,

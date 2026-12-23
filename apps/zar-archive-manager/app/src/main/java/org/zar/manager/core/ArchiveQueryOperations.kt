@@ -31,10 +31,16 @@ fun ArchiveViewModel.grepArchive(
     commit: String = "",
 ) {
     if (fileFilter.isBlank() || pattern.isBlank() || before < 0 || after < 0) {
-        error("Enter a file filter and search pattern with non-negative context lines."); return
+        val message = "Enter a file filter and search pattern with non-negative context lines."
+        error(message)
+        runner.event(ArchiveEvent.Kind.ERROR, message)
+        return
     }
     val archive = try { requireArchive() } catch (exception: IOException) {
-        error(exception.message!!); return
+        val message = exception.message ?: "The archive could not be opened."
+        error(message)
+        runner.event(ArchiveEvent.Kind.ERROR, message)
+        return
     }
     runOperation("Find in archive") { cancelled ->
         val request = JSONObject()
@@ -48,7 +54,15 @@ fun ArchiveViewModel.grepArchive(
                 if (commit.isNotBlank()) put("to", commit)
             }
         val response = runner.execute("grep_archive", request, cancelled, callbacksSupported = true)
-        runner.event(ArchiveEvent.Kind.RESULT, ArchiveJson.formatted(response))
+        val payload = JSONObject()
+            .put("archive", archive.displayName)
+            .put("fileFilter", fileFilter)
+            .put("pattern", pattern)
+            .put("before", before)
+            .put("after", after)
+            .put("commit", commit)
+            .put("files", JSONArray(response))
+        runner.event(ArchiveEvent.Kind.FIND_RESULTS, payload.toString())
     }
 }
 

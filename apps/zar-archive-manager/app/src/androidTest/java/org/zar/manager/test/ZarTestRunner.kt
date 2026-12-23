@@ -6,6 +6,7 @@ import android.util.Log
 import org.zar.manager.ArchiveInformationTest
 import org.zar.manager.ArchiveLogicTest
 import org.zar.manager.DeviceTest
+import org.zar.manager.FindResultsTest
 import org.zar.manager.NativeIntegrationTest
 import org.zar.manager.OperationRunnerTest
 import org.zar.manager.RequestTest
@@ -39,6 +40,8 @@ class ZarTestRunner : Instrumentation() {
         register("JSON parsing", { ArchiveLogicTest(context) }) { testJsonParsingAndLockedCommits() }
         register("archive information", { ArchiveInformationTest(context) }) { testInformationParsingAndLockedHeaders() }
         register("information shortcut", { ArchiveInformationTest(context) }) { testInformationDialogCloseShortcut() }
+        register("find results parsing", { FindResultsTest(context) }) { testFindResultsParsing() }
+        register("empty find results", { FindResultsTest(context) }) { testEmptyFindResults() }
         register("create request", { RequestTest(context) }) { testCreateRequestContainsEncryptionAndFilters() }
         register("unencrypted add", { RequestTest(context) }) { testAddCanLeaveNewCommitUnencrypted() }
         register("extract filters", { RequestTest(context) }) { testExtractMergesSelectionAndFilterPatterns() }
