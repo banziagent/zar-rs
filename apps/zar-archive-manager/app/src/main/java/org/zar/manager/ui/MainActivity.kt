@@ -1,6 +1,7 @@
 package org.zar.manager.ui
 
 import androidx.appcompat.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -49,7 +50,7 @@ class MainActivity : AppCompatActivity() {
     private var lastBusy = false
     private var lastEventId = 0L
     private var lastOverwriteId = 0L
-    private var overlayDialog: AlertDialog? = null
+    internal var overlayDialog: Dialog? = null
 
     override fun attachBaseContext(newBase: Context) {
         val scale = SettingsStore(newBase).load().uiScale
@@ -195,6 +196,7 @@ class MainActivity : AppCompatActivity() {
             if (event.id > lastEventId) {
                 lastEventId = event.id
                 when (event.kind) {
+                    ArchiveEvent.Kind.INFORMATION -> showArchiveInformationDialog(this, event.text)
                     ArchiveEvent.Kind.RESULT -> showTextDialog(this, "Result", event.text)
                     ArchiveEvent.Kind.ERROR -> showTextDialog(this, "Operation error", event.text, error = true)
                     ArchiveEvent.Kind.METADATA -> showMetadataDialog(this, JSONObject(event.text)) { set, remove ->

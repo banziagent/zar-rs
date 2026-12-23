@@ -1,5 +1,7 @@
 package org.zar.manager.core
 
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import org.json.JSONObject
@@ -13,7 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 data class ArchiveEvent(val id: Long, val kind: Kind, val text: String) {
-    enum class Kind { MESSAGE, RESULT, ERROR, METADATA }
+    enum class Kind { MESSAGE, RESULT, ERROR, METADATA, INFORMATION }
 }
 
 data class OverwriteRequest(
@@ -24,6 +26,7 @@ data class OverwriteRequest(
 
 class OperationRunner {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val progressLock = Any()
     private val eventIds = AtomicLong(0L)
     private val _progress = MutableLiveData(OperationProgress())
@@ -39,7 +42,10 @@ class OperationRunner {
         private set
 
     fun event(kind: ArchiveEvent.Kind, text: String) {
-        _events.postValue(ArchiveEvent(eventIds.incrementAndGet(), kind, text))
+        val event = ArchiveEvent(eventIds.incrementAndGet(), kind, text)
+        // postValue() coalesces rapid events, which can replace a result with the
+        // immediately following completion message before the UI sees either one.
+        mainHandler.post { _events.value = event }
     }
 
     fun cancel() {

@@ -1,5 +1,6 @@
 package org.zar.manager.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.zar.manager.model.ArchiveJson
 import java.io.IOException
@@ -51,17 +52,31 @@ fun ArchiveViewModel.grepArchive(
     }
 }
 
-fun ArchiveViewModel.archiveInformation(includeBlocks: Boolean = false) {
+fun ArchiveViewModel.archiveInformation() {
     val archive = try { requireArchive() } catch (exception: IOException) {
         error(exception.message!!); return
     }
     runOperation("Archive information") { cancelled ->
         val request = JSONObject()
             .put("archive", archive.file.absolutePath)
-            .put("verbose", includeBlocks)
-            .put("include_blocks", includeBlocks)
+            .put("verbose", true)
+            .put("include_blocks", true)
             .apply { passwords.applyTo(this) }
         val response = runner.execute("info_archive", request, cancelled, callbacksSupported = false)
-        runner.event(ArchiveEvent.Kind.RESULT, ArchiveJson.formatted(response))
+        val metadata = try {
+            val metadataRequest = JSONObject().put("archive", archive.file.absolutePath)
+            val metadataResponse = runner.execute(
+                "read_custom_metadata", metadataRequest, cancelled, callbacksSupported = false,
+            )
+            if (metadataResponse.trim() == "null") JSONObject() else JSONObject(metadataResponse)
+        } catch (_: Exception) {
+            SafIo.checkNotCancelled(cancelled)
+            JSONObject()
+        }
+        val payload = JSONObject()
+            .put("archive", archive.displayName)
+            .put("commits", JSONArray(response))
+            .put("metadata", metadata)
+        runner.event(ArchiveEvent.Kind.INFORMATION, payload.toString())
     }
 }

@@ -64,13 +64,10 @@ internal fun MainActivity.toolsScreen(): View {
         }
     }, top = 4)
     content.addMatch(actionTile(
-        "Archive information", "Read a concise summary of the open archive.",
+        "Archive information",
+        "Summary, metadata, references, commits, and block details.",
         R.drawable.ic_info, !busy,
     ) { model.archiveInformation() }, top = 4)
-    content.addMatch(actionTile(
-        "Information with blocks", "Include low-level block details in the report.",
-        R.drawable.ic_info, !busy,
-    ) { model.archiveInformation(includeBlocks = true) }, top = 4)
     content.addMatch(actionTile(
         "Cross-commit references", "Inspect references shared between commits.",
         R.drawable.ic_history_flat, !busy,
