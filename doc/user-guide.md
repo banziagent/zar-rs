@@ -23,7 +23,7 @@ the [`zarc` guide](../zarlib-cli/README.md); for installation, see
 ZAR splits data into blocks compressed in parallel with Zstandard. Archive
 history, deduplication, random access, authenticated encryption, and integrity
 checks are provided by the same core library used by the CLI, GUI, and language
-bindings. See the [benchmark index](./benchmarks/README.md) for measurements
+bindings. See the [benchmark index](./benchmarks/0.21.0/README.md) for measurements
 and methodology.
 
 ## Supported import formats

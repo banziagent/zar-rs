@@ -12,6 +12,7 @@ Thumbs.db
 testresults/
 .VSCodeCounter/
 *.zar
+!doc/benchmarks/*.zar
 *.snap
 *.zip
 *.7z

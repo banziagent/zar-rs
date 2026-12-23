@@ -102,7 +102,7 @@ with types, methods, and examples.
 - [User guide](./doc/user-guide.md)
 - [Development guide](./doc/development.md)
 - [Interactive archive creation and extraction benchmarks](./docs/benchmarks.html)
-- [Benchmark reports and methodology](./doc/benchmarks/README.md)
+- [Benchmark reports and methodology](./doc/benchmarks/0.21.0/README.md)
 - [Changelog](./CHANGELOG.md)
 - [Contributing](./CONTRIBUTING.md)
 

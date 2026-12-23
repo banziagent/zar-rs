@@ -893,6 +893,6 @@ cargo test --workspace
 
 ## Archive format benchmark
 
-See the [benchmark instructions](./benchmarks/README.md#running-benchmarks)
+See the [benchmark instructions](./benchmarks/0.21.0/README.md#running-benchmarks)
 for GUI and cross-format script usage, prerequisites, cache modes, output
 interpretation, and important cleanup warnings.
