@@ -120,7 +120,7 @@ class ArchivePickers(
         showPasswordDialog(
             activity,
             "Open ${io.displayName(uri)}",
-            label = "Archive password (optional)",
+            label = "Password (optional)",
             required = false,
         ) { password -> model.openArchive(uri, password) }
     }

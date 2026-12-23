@@ -5,4 +5,14 @@
     <string name="history">History</string>
     <string name="tools">Tools</string>
     <string name="settings">Settings</string>
+    <string name="open_archive">Open archive</string>
+    <string name="new_archive">New archive</string>
+    <string name="save_changes">Save changes</string>
+    <string name="save_archive">Save archive</string>
+    <string name="save_as">Save as</string>
+    <string name="close_archive">Close archive</string>
+    <string name="about">About</string>
+    <string name="commit_id">Commit %1$s</string>
+    <string name="commit_metadata">%1$s\n%2$s · %3$s</string>
+    <string name="recent_opened">Opened %1$s\n%2$s</string>
 </resources>

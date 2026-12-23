@@ -1,9 +1,37 @@
 <resources>
-    <color name="zar_window">#EFEFEF</color>
+    <!-- Brand accents measured from the launcher icon: blues #0158B8/#0178DB,
+         cyan #18CAC5, and warm tan #DBA765/#E5CFAF. -->
+    <color name="zar_window">#F4F7FB</color>
     <color name="zar_surface">#FFFFFF</color>
-    <color name="zar_text">#1B1B1B</color>
-    <color name="zar_muted">#5F5F5F</color>
-    <color name="zar_primary">#307CC6</color>
+    <color name="zar_surface_variant">#E9F0F7</color>
+    <color name="zar_surface_dim">#D4E0EA</color>
+    <color name="zar_surface_bright">#F4F7FB</color>
+    <color name="zar_surface_container_lowest">#FFFFFF</color>
+    <color name="zar_surface_container_low">#F4F7FB</color>
+    <color name="zar_surface_container">#FFFFFF</color>
+    <color name="zar_surface_container_high">#E9F0F7</color>
+    <color name="zar_surface_container_highest">#E9F0F7</color>
+    <color name="zar_text">#172B3A</color>
+    <color name="zar_muted">#4B6172</color>
+    <color name="zar_primary">#0158B8</color>
     <color name="zar_on_primary">#FFFFFF</color>
-    <color name="zar_outline">#ABABAB</color>
+    <color name="zar_primary_container">#DCEBFA</color>
+    <color name="zar_on_primary_container">#062E5B</color>
+    <color name="zar_secondary">#00738A</color>
+    <color name="zar_on_secondary">#FFFFFF</color>
+    <color name="zar_secondary_container">#C9F2F2</color>
+    <color name="zar_on_secondary_container">#00404D</color>
+    <color name="zar_tertiary">#7A4B16</color>
+    <color name="zar_on_tertiary">#FFFFFF</color>
+    <color name="zar_tertiary_container">#F2E3C8</color>
+    <color name="zar_on_tertiary_container">#3F280D</color>
+    <color name="zar_error">#B3261E</color>
+    <color name="zar_on_error">#FFFFFF</color>
+    <color name="zar_error_container">#F9DEDC</color>
+    <color name="zar_on_error_container">#410E0B</color>
+    <color name="zar_outline">#6B7C8C</color>
+    <color name="zar_outline_variant">#D4E0EA</color>
+    <color name="zar_surface_inverse">#2C3540</color>
+    <color name="zar_on_surface_inverse">#F0F4F8</color>
+    <color name="zar_primary_inverse">#8BCBFF</color>
 </resources>

@@ -1,7 +1,23 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:id="@+id/nav_home" android:title="@string/home" />
-    <item android:id="@+id/nav_contents" android:title="@string/contents" />
-    <item android:id="@+id/nav_history" android:title="@string/history" />
-    <item android:id="@+id/nav_tools" android:title="@string/tools" />
-    <item android:id="@+id/nav_settings" android:title="@string/settings" />
+    <item
+        android:id="@+id/nav_home"
+        android:icon="@drawable/ic_home"
+        android:title="@string/home" />
+    <item
+        android:id="@+id/nav_contents"
+        android:icon="@drawable/ic_folder_flat"
+        android:title="@string/contents" />
+    <item
+        android:id="@+id/nav_history"
+        android:icon="@drawable/ic_history_flat"
+        android:title="@string/history" />
+    <item
+        android:id="@+id/nav_tools"
+        android:icon="@drawable/ic_tools"
+        android:title="@string/tools" />
+    <item
+        android:id="@+id/nav_settings"
+        android:icon="@drawable/ic_settings"
+        android:title="@string/settings"
+        android:visible="false" />
 </menu>

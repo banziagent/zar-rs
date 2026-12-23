@@ -31,8 +31,28 @@ fun showHistoryDialog(
         HistoryAction.DECRYPT to "Decrypt commits",
         HistoryAction.DIFF to "Compare commits",
     )
-    val dialog = FormDialog(context, titles.getValue(action), "Apply")
+    val positiveLabels = mapOf(
+        HistoryAction.JOIN to "Join",
+        HistoryAction.REMOVE to "Remove",
+        HistoryAction.UNDO to "Undo",
+        HistoryAction.ENCRYPT to "Encrypt",
+        HistoryAction.REENCRYPT to "Re-encrypt",
+        HistoryAction.DECRYPT to "Decrypt",
+        HistoryAction.DIFF to "Compare",
+    )
+    val dialog = FormDialog(
+        context,
+        titles.getValue(action),
+        positiveLabels.getValue(action),
+        destructive = action == HistoryAction.REMOVE || action == HistoryAction.UNDO,
+    )
     val form = dialog.form
+    form.addMatch(context.text(
+        if (action == HistoryAction.UNDO) "Choose how many trailing commits to remove. The first commit is always kept."
+        else "Choose the inclusive commit range and review the options before applying.",
+        14f,
+        muted = true,
+    ), top = 0)
     val ids = commits.map { it.id }
     val labels = commits.map { "${it.title} · ${it.id}" }
     val fromField = if (action != HistoryAction.UNDO) context.spinner("From commit (inclusive)", labels, 0) else null

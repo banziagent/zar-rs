@@ -1,9 +1,8 @@
 package org.zar.manager.ui
 
 import android.content.Context
-import android.widget.LinearLayout
 import org.json.JSONObject
-import org.zar.manager.model.ArchiveJson.nullableString
+import org.zar.manager.R
 
 private data class MetadataRow(
     val key: org.zar.manager.ui.MetadataKey,
@@ -23,25 +22,24 @@ fun showMetadataDialog(
     val dialog = FormDialog(context, "Custom metadata", "Apply")
     val rows = mutableListOf<MetadataRow>()
     val types = listOf("String", "Integer", "Number")
+    dialog.form.addMatch(context.sectionHeader(
+        "Metadata entries", "Existing keys are read-only. Add a new entry or mark an existing entry for removal.",
+    ), top = 0)
 
     fun addRow(key: String = "", value: String = "", type: Int = 0, existing: Boolean = false) {
-        val row = context.rowContent()
+        val row = context.verticalContent(0)
         val keyField = context.input("Key", key)
         val valueField = context.input("Value", value)
-        keyField.first.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        valueField.first.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        keyField.first.isEnabled = !existing
         keyField.second.isEnabled = !existing
-        val typeSpinner = android.widget.Spinner(context).apply {
-            adapter = android.widget.ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, types)
-            setSelection(type)
-            contentDescription = "Metadata value type"
-        }
-        val remove = if (existing) context.check("Remove", false) else null
-        row.addView(keyField.first)
-        row.addView(valueField.first)
-        row.addView(typeSpinner)
-        if (remove != null) row.addView(remove)
-        dialog.form.addMatch(row, top = 4)
+        row.addMatch(keyField.first, top = 0)
+        row.addMatch(valueField.first, top = 8)
+        val (typeLabel, typeSpinner) = context.spinner("Value type", types, type)
+        row.addMatch(typeLabel, top = 12)
+        row.addMatch(typeSpinner, top = 4)
+        val remove = if (existing) context.check("Remove this metadata entry", false) else null
+        if (remove != null) row.addMatch(remove, top = 4)
+        dialog.form.addMatch(context.card(row, padding = 12), top = 8)
         rows.add(MetadataRow(MetadataKey(keyField.first, keyField.second), MetadataValue(valueField.first, valueField.second), typeSpinner, remove))
     }
 
@@ -54,12 +52,18 @@ fun showMetadataDialog(
         }
         addRow(key, value.toString(), type, existing = true)
     }
-    dialog.form.addMatch(context.button("Add metadata entry", { addRow() }))
-    dialog.form.addMatch(context.text(
-        "Values can be strings, signed 64-bit integers, or finite numbers. Updates append a commit and require an unencrypted archive.",
-        13f,
-        muted = true,
-    ))
+    dialog.form.addMatch(context.button(
+        "Add metadata entry", { addRow() }, emphasis = ButtonEmphasis.TONAL, icon = R.drawable.ic_add,
+    ), top = 12)
+    dialog.form.addMatch(context.card(
+        context.text(
+            "Values can be strings, signed 64-bit integers, or finite numbers. Updates append a commit and require an unencrypted archive.",
+            13f,
+            colorAttribute = com.google.android.material.R.attr.colorOnSurfaceVariant,
+        ),
+        containerAttribute = com.google.android.material.R.attr.colorSurfaceVariant,
+        stroke = false,
+    ), top = 12)
     dialog.show {
         val set = JSONObject()
         val remove = mutableListOf<String>()

@@ -11,11 +11,18 @@ fun showBenchmarkDialog(
 ) {
     val dialog = FormDialog(context, "Benchmark archive", "Start")
     val form = dialog.form
-    form.addMatch(context.text(
-        "Extracts to scratch space, then times creating and extracting a new archive. No user files are changed.",
-        14f,
-        muted = true,
-    ))
+    form.addMatch(context.card(
+        context.text(
+            "Extracts to scratch space, then times creating and extracting a new archive. No user files are changed.",
+            14f,
+            colorAttribute = com.google.android.material.R.attr.colorOnPrimaryContainer,
+        ),
+        containerAttribute = com.google.android.material.R.attr.colorPrimaryContainer,
+        stroke = false,
+    ), top = 0)
+    form.addMatch(context.sectionHeader(
+        "Benchmark options", "Choose the compression and metadata settings to measure.",
+    ), top = 20)
     val levels = (-7..22).map { it.toString() }
     val (levelLabel, level) = context.spinner("Compression level", levels, initial.compressionLevel + 7)
     val blocks = listOf(65_536L, 262_144L, 1_048_576L, 2_097_152L, 4_194_304L, 8_388_608L, 16_777_216L, 33_554_432L)

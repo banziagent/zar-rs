@@ -11,8 +11,13 @@ fun showFindDialog(
     onSubmit: (String, String, Int, Int, String) -> Unit,
 ) {
     val dialog = FormDialog(context, "Find in archive", "Find")
+    dialog.form.addMatch(context.sectionHeader(
+        "Search files", "Filter by path, then enter text or a regular expression.",
+    ), top = 0)
     val (filterLayout, filter) = context.input("File filter (fnmatch)", "*")
-    val (patternLayout, pattern) = context.input("Text or regular expression")
+    val (patternLayout, pattern) = context.input(
+        "Text or regular expression", helper = "Matching is performed on file contents",
+    )
     val (beforeLayout, before) = context.input("Context lines before", "0").also {
         it.second.inputType = InputType.TYPE_CLASS_NUMBER
     }
@@ -45,6 +50,9 @@ fun showFindDialog(
 
 fun showExportDialog(context: Context, onSubmit: (String, String) -> Unit) {
     val dialog = FormDialog(context, "Export archive", "Continue")
+    dialog.form.addMatch(context.sectionHeader(
+        "Export options", "Choose an output method and optional password before selecting a destination.",
+    ), top = 0)
     val methods = listOf(
         "deflate", "deflate64", "bzip2", "zstandard", "xz", "ppmd", "lzma",
         "lzma2", "rar", "brotli", "lz4", "copy", "gzip",
@@ -69,7 +77,11 @@ fun showExportDialog(context: Context, onSubmit: (String, String) -> Unit) {
 
 fun showRenameDialog(context: Context, currentPath: String, onSubmit: (String) -> Unit) {
     val dialog = FormDialog(context, "Rename entry", "Rename")
-    val (pathLayout, path) = context.input("New archive-relative path", currentPath)
+    val (pathLayout, path) = context.input(
+        "New archive-relative path",
+        currentPath,
+        helper = "Use forward slashes and avoid empty, '.' or '..' segments",
+    )
     dialog.form.addMatch(pathLayout)
     dialog.show {
         val value = path.text.toString().trim()
@@ -87,6 +99,9 @@ fun showCommitDetailsDialog(
     onSubmit: (String, String) -> Unit,
 ) {
     val dialog = FormDialog(context, "Edit commit ${commit.id}", "Apply")
+    dialog.form.addMatch(context.sectionHeader(
+        "Commit details", "Leave either field blank to remove its current value.",
+    ), top = 0)
     val (nameLayout, name) = context.input("Name (blank removes)", commit.name.orEmpty())
     val (descriptionLayout, description) = context.input(
         "Description (blank removes)", commit.description.orEmpty(), multiline = true,

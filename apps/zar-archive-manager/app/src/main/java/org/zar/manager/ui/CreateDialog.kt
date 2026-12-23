@@ -12,14 +12,19 @@ fun showCreateDialog(
 ) {
     val dialog = FormDialog(context, title, if (title.startsWith("Add")) "Add" else "Create")
     val form = dialog.form
-    form.addMatch(context.text("Commit", 20f))
+    form.addMatch(context.sectionHeader(
+        "Commit details", "Name and describe this commit. Both fields are optional.",
+    ), top = 0)
     val (nameLayout, name) = context.input("Commit name (optional)", initial.commitName)
     val (descriptionLayout, description) = context.input(
         "Description (optional)", initial.commitDescription, multiline = true,
     )
     form.addMatch(nameLayout)
     form.addMatch(descriptionLayout)
-    form.addMatch(context.text("Compression and input", 20f))
+    form.addMatch(context.sectionHeader(
+        "Compression and input",
+        "Choose compression, block size, metadata, and input validation options.",
+    ), top = 20)
     val levels = (-7..22).map { it.toString() }
     val (levelLabel, level) = context.spinner("Compression level", levels, initial.compressionLevel + 7)
     val blocks = listOf(0L, 65_536L, 131_072L, 262_144L, 524_288L, 1_048_576L, 2_097_152L, 4_194_304L, 8_388_608L, 16_777_216L, 33_554_432L)
@@ -34,16 +39,24 @@ fun showCreateDialog(
     val special = context.check("Include special files", initial.includeSpecialFiles)
     val strict = context.check("Strict input validation", initial.strict)
     listOf(metadata, modified, created, accessed, special, strict).forEach { form.addMatch(it, top = 0) }
-    form.addMatch(context.text("Filters (one fnmatch pattern per line)", 20f))
+    form.addMatch(context.sectionHeader(
+        "Filters", "Enter one fnmatch pattern per line. Blank fields allow all matching entries.",
+    ), top = 20)
     val (includeFilesLayout, includeFiles) = context.input("Include files", initial.includeFiles, multiline = true)
     val (excludeFilesLayout, excludeFiles) = context.input("Exclude files", initial.excludeFiles, multiline = true)
     val (includeFoldersLayout, includeFolders) = context.input("Include folders", initial.includeFolders, multiline = true)
     val (excludeFoldersLayout, excludeFolders) = context.input("Exclude folders", initial.excludeFolders, multiline = true)
     listOf(includeFilesLayout, excludeFilesLayout, includeFoldersLayout, excludeFoldersLayout).forEach { form.addMatch(it) }
-    form.addMatch(context.text("Encryption", 20f))
+    form.addMatch(context.sectionHeader(
+        "Encryption", "Optionally protect this commit with authenticated encryption.",
+    ), top = 20)
     val encrypt = context.check("Encrypt this commit", initial.encrypt)
-    val (passwordLayout, password) = context.input("Password", initial.password, password = true)
-    val (confirmationLayout, confirmation) = context.input("Confirm password", initial.passwordConfirmation, password = true)
+    val (passwordLayout, password) = context.input(
+        "Password", initial.password, password = true, helper = "Required when encryption is enabled",
+    )
+    val (confirmationLayout, confirmation) = context.input(
+        "Confirm password", initial.passwordConfirmation, password = true, helper = "Must match the password above",
+    )
     val algorithms = listOf("AES-256-GCM", "ChaCha20-Poly1305")
     val algorithmValues = listOf("aes-256-gcm", "chacha20-poly1305")
     val (aeadLabel, aead) = context.spinner("Algorithm", algorithms, algorithmValues.indexOf(initial.aead).coerceAtLeast(0))

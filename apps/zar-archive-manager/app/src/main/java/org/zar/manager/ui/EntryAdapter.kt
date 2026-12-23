@@ -1,5 +1,6 @@
 package org.zar.manager.ui
 
+import android.text.TextUtils
 import android.text.format.Formatter
 import android.view.View
 import android.view.ViewGroup
@@ -9,7 +10,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
 import org.zar.manager.R
 import org.zar.manager.model.ArchiveEntry
 import org.zar.manager.model.DirectorySummary
@@ -43,53 +43,54 @@ class EntryAdapter(
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val context = parent.context
-        val card = MaterialCardView(context).apply {
-            layoutParams = ViewGroup.MarginLayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                setMargins(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
-            }
-            radius = context.dp(3).toFloat()
-            cardElevation = 0f
-        }
         val row = context.rowContent().apply {
-            minimumHeight = context.dp(68)
-            setPadding(context.dp(12), context.dp(8), context.dp(12), context.dp(8))
+            minimumHeight = context.dp(80)
+            setPadding(context.dp(16), context.dp(12), context.dp(8), context.dp(12))
         }
         val icon = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(context.dp(36), context.dp(36))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
+        row.addView(icon, LinearLayout.LayoutParams(context.dp(40), context.dp(40)).apply {
+            marginEnd = context.dp(12)
+        })
         val labels = context.verticalContent(0).apply {
-            setPadding(context.dp(8), 0, context.dp(8), 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val title = context.text("", 17f).apply { maxLines = 1 }
-        val detail = context.text("", 13f, muted = true).apply { maxLines = 2 }
+        val title = context.text("", 16f, bold = true).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val detail = context.text("", 13f, muted = true).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val size = context.text("", 12f, muted = true).apply { maxLines = 1 }
         labels.addView(title)
-        labels.addView(detail)
-        val checkbox = CheckBox(context).apply { minHeight = context.dp(48) }
-        val size = context.text("", 13f, muted = true)
-        row.addView(icon)
+        labels.addMatch(detail, top = 2)
+        labels.addMatch(size, top = 2)
         row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val checkbox = context.check("", false).apply {
+            minWidth = context.dp(48)
+            setPadding(0, 0, 0, 0)
+        }
         row.addView(checkbox)
-        row.addView(size)
-        card.addView(row)
+        val card = context.listCard(row)
         return Holder(card, icon, title, detail, checkbox, size)
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val entry = entries[position]
         val summary = summaries[entry.path]
-        val selected = entry.path in selected
+        val isSelected = entry.path in selected
         val size = if (entry.isDirectory) summary?.size ?: 0L else entry.size
         holder.title.text = entry.name
         holder.detail.text = when {
             entry.isDirectory -> "${summary?.itemCount ?: 0} items · ${entry.path}"
-            entry.isFile -> entry.path.substringBeforeLast('/', "").ifEmpty { "File" }
+            entry.isFile -> entry.path.substringBeforeLast('/', "").ifEmpty { "Archive root" }
             else -> entry.type
         }
-        holder.size.text = Formatter.formatShortFileSize(holder.itemView.context, size.coerceAtLeast(0L))
+        val formattedSize = Formatter.formatShortFileSize(holder.itemView.context, size.coerceAtLeast(0L))
+        holder.size.text = if (entry.isDirectory) "$formattedSize total" else formattedSize
         holder.icon.setImageResource(
             when {
                 entry.isDirectory && icons == IconTheme.CRYSTAL -> R.drawable.ic_folder_crystal
@@ -99,25 +100,41 @@ class EntryAdapter(
             },
         )
         holder.checkbox.setOnCheckedChangeListener(null)
-        holder.checkbox.isChecked = selected
+        holder.checkbox.isChecked = isSelected
         holder.checkbox.isEnabled = !busy && (entry.isFile || entry.isDirectory)
-        holder.checkbox.contentDescription = "Select ${entry.name}"
-        holder.checkbox.setOnCheckedChangeListener { _, checked -> onToggle(entry, checked) }
+        holder.checkbox.contentDescription = "${if (isSelected) "Deselect" else "Select"} ${entry.name}"
+        holder.checkbox.setOnCheckedChangeListener { _, checked ->
+            if (!busy) onToggle(entry, checked)
+        }
         holder.card.isEnabled = !busy
-        holder.card.setCardBackgroundColor(MaterialColors.getColor(
-            holder.card,
-            if (selected) com.google.android.material.R.attr.colorSecondaryContainer
+        holder.card.isSelected = isSelected
+        holder.card.setCardBackgroundColor(holder.context.themeColor(
+            if (isSelected) com.google.android.material.R.attr.colorPrimaryContainer
             else com.google.android.material.R.attr.colorSurface,
         ))
-        holder.card.strokeWidth = if (selected) holder.context.dp(1) else 0
+        holder.card.strokeWidth = holder.context.dp(if (isSelected) 2 else 1)
+        holder.card.strokeColor = holder.context.themeColor(
+            if (isSelected) androidx.appcompat.R.attr.colorPrimary
+            else com.google.android.material.R.attr.colorOutlineVariant,
+        )
+        holder.title.setTextColor(holder.context.themeColor(
+            if (isSelected) com.google.android.material.R.attr.colorOnPrimaryContainer
+            else com.google.android.material.R.attr.colorOnSurface,
+        ))
+        val secondaryColor = holder.context.themeColor(
+            if (isSelected) com.google.android.material.R.attr.colorOnPrimaryContainer
+            else com.google.android.material.R.attr.colorOnSurfaceVariant,
+        )
+        holder.detail.setTextColor(secondaryColor)
+        holder.size.setTextColor(secondaryColor)
         holder.card.contentDescription = if (entry.isDirectory) {
-            "${entry.name}, folder, ${summary?.itemCount ?: 0} items"
+            "${entry.name}, folder, ${summary?.itemCount ?: 0} items. Double tap to open. Long press for details."
         } else {
-            "${entry.path}, ${holder.size.text}"
+            "${entry.path}, $formattedSize. Double tap to select. Long press for details."
         }
         holder.card.setOnClickListener {
             if (!busy) {
-                if (entry.isDirectory) onOpen(entry) else onToggle(entry, !selected)
+                if (entry.isDirectory) onOpen(entry) else onToggle(entry, !isSelected)
             }
         }
         holder.card.setOnLongClickListener {

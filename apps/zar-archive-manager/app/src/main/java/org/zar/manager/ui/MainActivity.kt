@@ -3,12 +3,17 @@ package org.zar.manager.ui
 import androidx.appcompat.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MenuItem
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -19,7 +24,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.bottomnavigation.BottomNavigationView
-import com.google.android.material.color.MaterialColors
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.navigation.NavigationBarView
 import org.json.JSONObject
@@ -34,7 +39,10 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var screenContainer: FrameLayout
     internal lateinit var toolbar: MaterialToolbar
     internal lateinit var statusView: TextView
+    private lateinit var operationCard: MaterialCardView
+    private lateinit var statusIcon: ImageView
     private lateinit var progressBar: ProgressBar
+    private lateinit var progressLabel: TextView
     private lateinit var cancelButton: MaterialButton
     private lateinit var bottomNavigation: BottomNavigationView
     private var updatingNavigation = false
@@ -82,35 +90,83 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildContent() {
-        val root = verticalContent(0)
+        val root = verticalContent(0).apply {
+            setBackgroundColor(themeColor(android.R.attr.colorBackground))
+        }
         toolbar = MaterialToolbar(this).apply {
             title = getString(R.string.app_name)
             inflateMenu(R.menu.toolbar)
             setOnMenuItemClickListener { onToolbar(it.itemId) }
+            setBackgroundColor(themeColor(com.google.android.material.R.attr.colorSurface))
+            setTitleTextColor(themeColor(com.google.android.material.R.attr.colorOnSurface))
+            setSubtitleTextColor(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            setContentInsetsRelative(dp(16), dp(16))
+            elevation = 0f
         }
         root.addView(toolbar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
+        root.addView(View(this).apply {
+            setBackgroundColor(themeColor(com.google.android.material.R.attr.colorOutlineVariant))
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+
+        val statusContent = verticalContent(0)
+        val statusRow = rowContent()
+        statusIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_info)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        statusRow.addView(statusIcon, LinearLayout.LayoutParams(dp(24), dp(24)).apply {
+            marginEnd = dp(12)
+        })
+        statusView = text("", 14f, muted = true).apply {
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setTextIsSelectable(true)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        statusRow.addView(statusView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        statusContent.addView(statusRow)
+        progressLabel = text("", 12f, muted = true).apply { visibility = View.GONE }
+        statusContent.addMatch(progressLabel, top = 6)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
-            setPadding(dp(16), 0, dp(16), 0)
+            progressTintList = ColorStateList.valueOf(themeColor(androidx.appcompat.R.attr.colorPrimary))
+            progressBackgroundTintList = ColorStateList.valueOf(themeColor(
+                com.google.android.material.R.attr.colorOutlineVariant,
+            ))
+            indeterminateTintList = ColorStateList.valueOf(themeColor(androidx.appcompat.R.attr.colorPrimary))
         }
-        root.addMatch(progressBar, top = 0)
-        statusView = text("", 14f, muted = true).apply {
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            setTextIsSelectable(true)
-        }
-        root.addView(statusView)
-        cancelButton = button("Cancel operation", { model.cancelOperation() }, enabled = false).apply {
-            visibility = View.GONE
-            setPadding(dp(16), 0, dp(16), 0)
-        }
-        root.addMatch(cancelButton, top = 0)
+        statusContent.addView(progressBar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(8),
+        ).apply { topMargin = dp(10) })
+        cancelButton = button(
+            "Cancel", { model.cancelOperation() }, enabled = false, emphasis = ButtonEmphasis.TEXT,
+        ).apply { visibility = View.GONE }
+        statusContent.addView(cancelButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            gravity = Gravity.END
+            topMargin = dp(4)
+        })
+        operationCard = card(
+            statusContent,
+            padding = 12,
+            containerAttribute = com.google.android.material.R.attr.colorSurfaceVariant,
+            stroke = false,
+        ).apply { visibility = View.GONE }
+        root.addView(operationCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { setMargins(dp(16), dp(8), dp(16), 0) })
+
         screenContainer = FrameLayout(this)
         root.addView(screenContainer, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
-        ))
+        ).apply { topMargin = dp(8) })
+        root.addView(View(this).apply {
+            setBackgroundColor(themeColor(com.google.android.material.R.attr.colorOutlineVariant))
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
         bottomNavigation = BottomNavigationView(this).apply {
             labelVisibilityMode = NavigationBarView.LABEL_VISIBILITY_LABELED
             inflateMenu(R.menu.bottom_navigation)
@@ -118,6 +174,8 @@ class MainActivity : AppCompatActivity() {
                 if (!updatingNavigation) model.navigate(screenFor(item.itemId))
                 true
             }
+            setBackgroundColor(themeColor(com.google.android.material.R.attr.colorSurface))
+            elevation = 0f
         }
         root.addView(bottomNavigation, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -132,17 +190,13 @@ class MainActivity : AppCompatActivity() {
         }
         model.progress.observe(this) { operation ->
             updateProgress(operation)
-            if (lastBusy != operation.active) {
-                lastBusy = operation.active
-                renderScreen()
-            }
         }
         model.events.observe(this) { event ->
             if (event.id > lastEventId) {
                 lastEventId = event.id
                 when (event.kind) {
                     ArchiveEvent.Kind.RESULT -> showTextDialog(this, "Result", event.text)
-                    ArchiveEvent.Kind.ERROR -> showTextDialog(this, "Operation error", event.text)
+                    ArchiveEvent.Kind.ERROR -> showTextDialog(this, "Operation error", event.text, error = true)
                     ArchiveEvent.Kind.METADATA -> showMetadataDialog(this, JSONObject(event.text)) { set, remove ->
                         model.updateMetadata(set, remove)
                     }
@@ -160,46 +214,117 @@ class MainActivity : AppCompatActivity() {
 
 
     internal fun updateChrome(state: ArchiveUiState) {
-        toolbar.subtitle = state.archive?.let { archive ->
-            archive.displayName + if (archive.dirty) " · Unsaved changes" else ""
+        val largeText = resources.configuration.fontScale >= 1.5f
+        toolbar.title = when (state.screen) {
+            Screen.HOME -> if (largeText) "ZAR" else getString(R.string.app_name)
+            Screen.CONTENTS -> getString(R.string.contents)
+            Screen.HISTORY -> getString(R.string.history)
+            Screen.TOOLS -> getString(R.string.tools)
+            Screen.SETTINGS -> getString(R.string.settings)
         }
-        statusView.text = state.status
-        statusView.setTextColor(MaterialColors.getColor(
-            statusView,
-            if (state.error != null) android.R.attr.colorError
-            else com.google.android.material.R.attr.colorOnSurfaceVariant,
-        ))
+        toolbar.subtitle = if (largeText) null else {
+            state.archive?.let { archive ->
+                archive.displayName + if (archive.dirty) " · Unsaved changes" else ""
+            } ?: if (state.screen == Screen.HOME) "Open, create, manage archives" else null
+        }
         updatingNavigation = true
-        bottomNavigation.selectedItemId = navigationId(state.screen)
-        updatingNavigation = false
+        try {
+            bottomNavigation.selectedItemId = navigationId(state.screen)
+        } finally {
+            updatingNavigation = false
+        }
         val archiveOpen = state.archive != null
         toolbar.menu.findItem(R.id.action_open).isEnabled = !model.isBusy()
         toolbar.menu.findItem(R.id.action_new).isEnabled = !model.isBusy()
         toolbar.menu.findItem(R.id.action_save).isEnabled = archiveOpen && !model.isBusy()
+        toolbar.menu.findItem(R.id.action_save).setTitle(
+            if (state.archive?.dirty == true) R.string.save_changes else R.string.save_archive,
+        )
         toolbar.menu.findItem(R.id.action_save_as).isEnabled = archiveOpen && !model.isBusy()
         toolbar.menu.findItem(R.id.action_close).isEnabled = archiveOpen && !model.isBusy()
+        toolbar.menu.findItem(R.id.action_settings).isEnabled = true
+        val actionVisibility = if (largeText) MenuItem.SHOW_AS_ACTION_NEVER else MenuItem.SHOW_AS_ACTION_IF_ROOM
+        toolbar.menu.findItem(R.id.action_open).setShowAsAction(actionVisibility)
+        toolbar.menu.findItem(R.id.action_new).setShowAsAction(actionVisibility)
+        toolbar.menu.findItem(R.id.action_save).setShowAsAction(actionVisibility)
+        renderStatus(state, model.progress.value ?: OperationProgress())
     }
 
     private fun updateProgress(operation: OperationProgress) {
-        progressBar.visibility = if (operation.active) View.VISIBLE else View.GONE
+        renderStatus(model.snapshot(), operation)
+        if (lastBusy != operation.active) {
+            lastBusy = operation.active
+            renderScreen()
+        }
+    }
+
+    private fun renderStatus(state: ArchiveUiState, operation: OperationProgress) {
+        val containerAttribute = when {
+            operation.active -> com.google.android.material.R.attr.colorPrimaryContainer
+            state.error != null -> com.google.android.material.R.attr.colorErrorContainer
+            else -> com.google.android.material.R.attr.colorSurfaceVariant
+        }
+        val contentAttribute = when {
+            operation.active -> com.google.android.material.R.attr.colorOnPrimaryContainer
+            state.error != null -> com.google.android.material.R.attr.colorOnErrorContainer
+            else -> com.google.android.material.R.attr.colorOnSurfaceVariant
+        }
+        val message = if (operation.active) {
+            operation.message.ifBlank { operation.label }
+        } else {
+            state.status
+        }
+        operationCard.visibility = if (message.isBlank() && !operation.active) View.GONE else View.VISIBLE
+        operationCard.setCardBackgroundColor(themeColor(containerAttribute))
+        operationCard.strokeWidth = if (!operation.active && state.error != null) dp(1) else 0
+        operationCard.strokeColor = themeColor(
+            if (state.error != null) android.R.attr.colorError
+            else com.google.android.material.R.attr.colorOutlineVariant,
+        )
+        statusView.text = message
+        statusView.contentDescription = message
+        statusView.setTextColor(themeColor(contentAttribute))
+        statusView.accessibilityLiveRegion = if (!operation.active && state.error != null) {
+            View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+        } else {
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        statusIcon.setImageResource(when {
+            operation.active -> R.drawable.ic_history_flat
+            state.error != null -> R.drawable.ic_error
+            else -> R.drawable.ic_info
+        })
+        statusIcon.imageTintList = ColorStateList.valueOf(themeColor(contentAttribute))
+
         val percentage = operation.percentage
+        progressBar.visibility = if (operation.active) View.VISIBLE else View.GONE
         progressBar.isIndeterminate = percentage == null
         if (percentage != null) progressBar.progress = percentage
+        progressLabel.visibility = if (operation.active) View.VISIBLE else View.GONE
+        progressLabel.setTextColor(themeColor(contentAttribute))
+        progressLabel.text = buildList {
+            if (operation.label.isNotBlank()) add(operation.label)
+            if (percentage != null) add("$percentage%")
+        }.joinToString(" · ").ifBlank { "Working…" }
         cancelButton.visibility = if (operation.active) View.VISIBLE else View.GONE
         cancelButton.isEnabled = operation.active && operation.cancellable
-        cancelButton.text = if (operation.cancellable) "Cancel operation" else "Cancelling…"
-        if (operation.active) {
-            statusView.text = operation.message.ifBlank { operation.label }
+        cancelButton.text = if (operation.cancellable) "Cancel" else "Cancelling…"
+        cancelButton.contentDescription = if (operation.cancellable) {
+            "Cancel current operation"
+        } else {
+            "Cancellation requested"
         }
+        cancelButton.setTextColor(themeColor(contentAttribute))
     }
 
     internal fun onToolbar(itemId: Int): Boolean {
         when (itemId) {
             R.id.action_open -> if (!model.isBusy()) pickers.open()
             R.id.action_new -> if (!model.isBusy()) pickers.newFiles()
-            R.id.action_save -> model.saveCurrent()
-            R.id.action_save_as -> pickers.saveAs()
+            R.id.action_save -> if (!model.isBusy()) model.saveCurrent()
+            R.id.action_save_as -> if (!model.isBusy()) pickers.saveAs()
             R.id.action_close -> confirmCloseArchive { }
+            R.id.action_settings -> model.navigate(Screen.SETTINGS)
             R.id.action_about -> showAbout(this)
             else -> return false
         }
@@ -213,19 +338,25 @@ class MainActivity : AppCompatActivity() {
             onClosed()
             return
         }
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Unsaved changes")
-            .setMessage("Save changes to ${archive.displayName} before closing?")
+            .setMessage("Save changes to ${archive.displayName} before closing? You can also cancel and keep it open.")
             .setNegativeButton("Cancel", null)
-            .setNeutralButton("Save") { _, _ -> model.saveCurrent(onComplete = {
-                model.closeArchive()
-                onClosed()
-            }) }
-            .setPositiveButton("Discard") { _, _ ->
+            .setNeutralButton("Discard") { _, _ ->
                 model.closeArchive()
                 onClosed()
             }
-            .show()
+            .setPositiveButton("Save") { _, _ ->
+                model.saveCurrent(onComplete = {
+                    model.closeArchive()
+                    onClosed()
+                })
+            }
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(themeColor(android.R.attr.colorError))
+        }
+        dialog.show()
     }
 
     internal fun persistUri(uri: Uri, write: Boolean) {
@@ -307,14 +438,19 @@ class MainActivity : AppCompatActivity() {
             dialog.dismiss()
         }
         dialog.setOnShowListener {
-            val actions = rowContent()
-            listOf(
-                button("Yes", { complete(ZarLibrary.OverwriteDecision.YES) }),
-                button("No", { complete(ZarLibrary.OverwriteDecision.NO) }),
-            ).forEach { actions.addRow(it) }
-            content.addMatch(actions)
-            content.addMatch(button("Yes to all", { complete(ZarLibrary.OverwriteDecision.ALWAYS) }))
-            content.addMatch(button("No to all", { complete(ZarLibrary.OverwriteDecision.NEVER) }))
+            val yes = button(
+                "Yes", { complete(ZarLibrary.OverwriteDecision.YES) }, emphasis = ButtonEmphasis.OUTLINED,
+            ).apply { setTextColor(themeColor(android.R.attr.colorError)) }
+            val no = button(
+                "No", { complete(ZarLibrary.OverwriteDecision.NO) }, emphasis = ButtonEmphasis.TONAL,
+            )
+            val yesToAll = button(
+                "Yes to all", { complete(ZarLibrary.OverwriteDecision.ALWAYS) }, emphasis = ButtonEmphasis.TEXT,
+            ).apply { setTextColor(themeColor(android.R.attr.colorError)) }
+            val noToAll = button(
+                "No to all", { complete(ZarLibrary.OverwriteDecision.NEVER) }, emphasis = ButtonEmphasis.TEXT,
+            )
+            content.addMatch(actionRow(listOf(yes, no, yesToAll, noToAll)), top = 16)
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
                 model.cancelOperation()
                 complete(null)
