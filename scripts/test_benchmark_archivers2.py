@@ -59,9 +59,7 @@ def _web_result(tool: str, seconds: float, fmt: str = "zip") -> benchmark.Result
 
 class BenchmarkExtractCreateTests(unittest.TestCase):
     def setUp(self) -> None:
-        patcher = patch.object(
-            benchmark, "DEFAULT_ARCHIVES", (Path("source.zar"),)
-        )
+        patcher = patch.object(benchmark, "DEFAULT_ARCHIVES", (Path("source.zar"),))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -90,6 +88,38 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             benchmark.run(["tool"], task="slow test task")
             finished.set()
         self.assertIn("still running: slow test task", output.getvalue())
+
+    def test_heartbeat_reports_live_resources(self) -> None:
+        monitor = SimpleNamespace(
+            latest_sample=benchmark.MonitorSample(1.0, 2 * benchmark.MIB, 125.0),
+            total_cpu_seconds=12.5,
+        )
+        written = threading.Event()
+
+        class HeartbeatOutput(io.StringIO):
+            def write(self, text: str) -> int:
+                result = super().write(text)
+                if "RSS 2.0 MiB, CPU time 12.5 s" in text:
+                    written.set()
+                return result
+
+        output = HeartbeatOutput()
+        with (
+            patch.object(benchmark, "HEARTBEAT_INTERVAL_SECONDS", 0.001),
+            contextlib.redirect_stderr(output),
+        ):
+            heartbeat = benchmark._start_heartbeat("active task", monitor)
+            self.assertTrue(written.wait(2))
+            benchmark._stop_heartbeat(heartbeat)
+        self.assertIn("RSS 2.0 MiB, CPU time 12.5 s", output.getvalue())
+
+    def test_print_invocations_includes_working_directory(self) -> None:
+        output = io.StringIO()
+        invocation = benchmark.CommandInvocation(["tool", "source"], cwd=Path("work"))
+        with contextlib.redirect_stdout(output):
+            benchmark.print_invocations([invocation])
+        self.assertIn("Working directory: work", output.getvalue())
+        self.assertIn("Run command: tool source", output.getvalue())
 
     def test_run_enforces_timeout_for_a_real_process(self) -> None:
         started = time.monotonic()
@@ -748,7 +778,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     side_effect=AssertionError("cached extraction was executed"),
                 ),
                 patch.object(benchmark, "run", side_effect=fake_run),
-                patch.object(benchmark, "write_benchmark_reports", side_effect=fake_reports),
+                patch.object(
+                    benchmark, "write_benchmark_reports", side_effect=fake_reports
+                ),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
@@ -770,12 +802,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(commands[0][0], "setup-extract")
             self.assertEqual(len(captured["create"]), 3)
             self.assertEqual(len(captured["extract"]), 2)
-            self.assertTrue(
-                all(item.status == "ok" for item in captured["create"])
-            )
-            self.assertTrue(
-                all(item.status == "ok" for item in captured["extract"])
-            )
+            self.assertTrue(all(item.status == "ok" for item in captured["create"]))
+            self.assertTrue(all(item.status == "ok" for item in captured["extract"]))
 
     def test_custom_export_base_cleanup_preserves_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -859,9 +887,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             result = collection / "plain-run" / "results" / "case.json"
             result.parent.mkdir(parents=True)
             result.write_text("{}", encoding="utf-8")
-            (collection / "plain-run" / "run.json").write_text(
-                "{}", encoding="utf-8"
-            )
+            (collection / "plain-run" / "run.json").write_text("{}", encoding="utf-8")
             destination = root / "doc" / "benchmarks"
             calls: list[tuple[list[str], dict[str, object]]] = []
 
@@ -1183,10 +1209,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertNotIn("--collision", extract)
 
     def test_case_insensitive_extraction_forces_overwrites(self) -> None:
-        tools = {
-            name: f"/bin/{name}"
-            for name in ("zarc", "unzip", "7z", "tar", "rar")
-        }
+        tools = {name: f"/bin/{name}" for name in ("zarc", "unzip", "7z", "tar", "rar")}
         archive = Path("/tmp/input.zar")
         destination = Path("/tmp/output")
         with patch.object(benchmark.os, "name", "nt"):
@@ -2492,7 +2515,6 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertNotIn("RAR creation is timed with native `rar`", report)
             self.assertNotIn("Extraction rows compare each selected format", report)
 
-
     def test_archive_defaults_and_multiple_forwarding(self) -> None:
         self.assertEqual(
             benchmark.DEFAULT_ARCHIVE_NAMES,
@@ -2554,9 +2576,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         tools = {"zarc": "/bin/zarc"}
         observed: dict[str, int] = {}
 
-        def fake_benchmark(
-            archive: Path, *args: object, **kwargs: object
-        ) -> int:
+        def fake_benchmark(archive: Path, *args: object, **kwargs: object) -> int:
             collection = kwargs["result_collection"]
             assert isinstance(collection, Path)
             run = collection / f"{archive.stem}-run"
@@ -2610,7 +2630,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             (source / "root.txt").write_bytes(b"root")
             (source / "folder" / "nested" / "file.txt").write_bytes(b"payload")
             try:
-                (source / "linked").symlink_to(source / "folder", target_is_directory=True)
+                (source / "linked").symlink_to(
+                    source / "folder", target_is_directory=True
+                )
             except OSError:
                 pass
 
@@ -2650,7 +2672,6 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(testdata["sourceFolders"], 3)
             self.assertIn("testdata.sourceFolders", page)
             self.assertIn("source${files}${folders}", page)
-
 
     def test_encrypted_command_builders_cover_password_formats(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -20,6 +20,16 @@ use super::common::{ExportReaderPool, export_worker_count, with_export_reader_po
 
 #[cfg(feature = "foreign-archives")]
 pub(super) const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
+#[cfg(not(target_os = "wasi"))]
+const ZIP_TREE_SEQUENTIAL_MIN_FILES: usize = 1024;
+#[cfg(not(target_os = "wasi"))]
+const ZIP_TREE_SEQUENTIAL_MAX_AVERAGE_BYTES: u128 = 1024 * 1024;
+
+#[cfg(not(target_os = "wasi"))]
+pub(super) fn prefer_sequential_zip_tree(file_count: usize, total_size: u128) -> bool {
+    file_count >= ZIP_TREE_SEQUENTIAL_MIN_FILES
+        && total_size <= (file_count as u128) * ZIP_TREE_SEQUENTIAL_MAX_AVERAGE_BYTES
+}
 
 fn zip_options_with_password<'k, 'n>(
     options: ::zip::write::FileOptions<'k, 'n, ()>,
@@ -128,6 +138,25 @@ pub(super) fn write_zip_tree(
                 )
         })
     {
+        if cfg!(windows)
+            && prefer_sequential_zip_tree(
+                file_count,
+                entries
+                    .iter()
+                    .filter(|entry| entry.is_file())
+                    .map(|entry| u128::from(entry.size))
+                    .sum(),
+            )
+        {
+            return write_zip_sequential(
+                output,
+                entries,
+                compression_level,
+                method,
+                password,
+                progress,
+            );
+        }
         return write_zip_parallel_tree(
             output,
             entries,

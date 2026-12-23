@@ -19,6 +19,41 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn zip_tree_prefers_sequential_for_many_small_files() {
+    assert!(!prefer_sequential_zip_tree(1023, 0));
+    assert!(prefer_sequential_zip_tree(1024, 1024 * 1024 * 1024));
+    assert!(!prefer_sequential_zip_tree(1024, 1024 * 1024 * 1024 + 1));
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn zip_tree_many_small_files_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::create_dir(&source).unwrap();
+    for index in 0..1024 {
+        fs::write(source.join(format!("file-{index:04}")), index.to_string()).unwrap();
+    }
+    let output = directory.path().join("output.zip");
+    create_external_archive_with_progress(
+        &output,
+        std::slice::from_ref(&source),
+        ExternalCreateOptions::default(),
+        None,
+        &FilterSet::default(),
+    )
+    .unwrap();
+    let mut archive = ::zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
+    for index in 0..1024 {
+        let mut entry = archive.by_name(&format!("source/file-{index:04}")).unwrap();
+        let mut content = String::new();
+        entry.read_to_string(&mut content).unwrap();
+        assert_eq!(content, index.to_string());
+    }
+}
+
 #[test]
 fn direct_create_outputs_external_formats_without_zar_intermediate() {
     let directory = tempfile::tempdir().unwrap();

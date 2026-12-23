@@ -265,6 +265,8 @@ def print_invocations(
 ) -> None:
     """Print each external command with temporary credentials redacted."""
     for invocation in invocations:
+        if invocation.cwd is not None:
+            print("Working directory:", invocation.cwd, flush=True)
         print(
             "Run command:", format_command(invocation.command, redactions), flush=True
         )
@@ -310,6 +312,7 @@ def report_progress(phase: str, current: int, total: int, message: str) -> None:
 
 def _start_heartbeat(
     task: str | None,
+    monitor: PeakRSSMonitor,
 ) -> tuple[threading.Event, threading.Thread | None]:
     stop = threading.Event()
     if task is None:
@@ -320,8 +323,15 @@ def _start_heartbeat(
     def heartbeat() -> None:
         while not stop.wait(HEARTBEAT_INTERVAL_SECONDS):
             elapsed = time.monotonic() - started
+            sample = monitor.latest_sample
+            resources = ""
+            if sample is not None:
+                resources = f", RSS {sample.rss_bytes / MIB:.1f} MiB"
+                cpu_seconds = monitor.total_cpu_seconds
+                if cpu_seconds is not None:
+                    resources += f", CPU time {cpu_seconds:.1f} s"
             print(
-                f"  still running: {task} ({elapsed:.0f} s elapsed)",
+                f"  still running: {task} ({elapsed:.0f} s elapsed{resources})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -384,6 +394,10 @@ class PeakRSSMonitor:
     @property
     def samples(self) -> list[MonitorSample]:
         return list(self._samples)
+
+    @property
+    def latest_sample(self) -> MonitorSample | None:
+        return self._samples[-1] if self._samples else None
 
     @property
     def total_cpu_seconds(self) -> float | None:
@@ -547,7 +561,7 @@ def _execute(
 ]:
     monitor = PeakRSSMonitor()
     monitor.start()
-    heartbeat = _start_heartbeat(task)
+    heartbeat = _start_heartbeat(task, monitor)
     try:
         if interactive:
             completed = _execute_interactive(
