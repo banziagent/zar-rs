@@ -101,6 +101,7 @@ with types, methods, and examples.
 - [Compatibility matrix for foreign archives and operating systems](./doc/compatibility-matrix.md)
 - [User guide](./doc/user-guide.md)
 - [Development guide](./doc/development.md)
+- [Interactive archive creation and extraction benchmarks](./docs/benchmarks.html)
 - [Benchmark reports and methodology](./doc/benchmarks/README.md)
 - [Changelog](./CHANGELOG.md)
 - [Contributing](./CONTRIBUTING.md)
