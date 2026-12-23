@@ -19,7 +19,9 @@ interactive HTML report with machine, testdata and archive filters, system/tool
 details, and resource timelines. Use `--archives` with one or more source ZARs,
 `--format` or `--formats` with repeated or comma-separated names to benchmark only
 selected archive formats. `--zarc-only` further limits export/create and
-import/extraction to zarc and removes native tool requirements.
+import/extraction to zarc and removes native tool requirements. After all selected
+runs, their staged result JSON is packed into `doc/benchmarks/<machine>.zar`, where
+`<machine>` is the sanitized value of `platform.machine()`.
 """
 
 from __future__ import annotations
@@ -100,8 +102,9 @@ DISK_SPACE_MARGIN_BYTES = 64 * MIB
 RESULT_CACHE_SCHEMA = 3
 RESULT_CACHE_DIRECTORY = ".benchmark_archivers2"
 WEB_REPORT_SCHEMA = 2
-WEB_REPORT_PATH = ROOT / "doc" / "benchmarks" / "benchmarks.html"
-MD_REPORT_PATH = ROOT / "doc" / "benchmarks" / "benchmarks-archivers2.md"
+BENCHMARKS_DIR = ROOT / "doc" / "benchmarks"
+WEB_REPORT_PATH = BENCHMARKS_DIR / "benchmarks.html"
+MD_REPORT_PATH = BENCHMARKS_DIR / "benchmarks-archivers2.md"
 DEFAULT_REPORT = ROOT / "docs" / "benchmarks.html"
 
 
@@ -948,6 +951,61 @@ def finish_result_cache(
         )
     else:
         print(f"Result cache removed: {cache.root}", file=sys.stderr, flush=True)
+
+
+def collect_benchmark_results(cache: ResultCache, destination: Path) -> list[Path]:
+    """Stage run and case JSON before the source cache is cleaned up."""
+    sources = [cache.run_path, *sorted(cache.results.rglob("*.json"))]
+    collected: list[Path] = []
+    for source in sources:
+        if not source.is_file():
+            continue
+        target = destination / cache.root.name / source.relative_to(cache.root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        collected.append(target)
+    return collected
+
+
+def pack_benchmark_results(
+    collection: Path,
+    zarc: str,
+    *,
+    destination_dir: Path = BENCHMARKS_DIR,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> Path | None:
+    """Pack all staged result JSON into one archive named for this machine."""
+    json_files = sorted(path for path in collection.rglob("*.json") if path.is_file())
+    if not json_files:
+        print("No benchmark result JSON files; skipping result archive.", flush=True)
+        return None
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    machine = safe_path_component(platform.machine() or "unknown")
+    archive = destination_dir / f"{machine}.zar"
+    command = [
+        zarc,
+        "create",
+        "--no-config",
+        "--no-progress",
+        "--overwrite",
+        str(archive),
+        collection.name,
+    ]
+    print("Run command:", format_command(command), flush=True)
+    run(
+        command,
+        cwd=collection.parent,
+        timeout=timeout,
+        task=f"packing {len(json_files)} benchmark result JSON files",
+    )
+    if not archive.is_file():
+        raise RuntimeError(f"zarc did not create benchmark result archive: {archive}")
+    print(
+        f"Benchmark results archive written to {archive} "
+        f"({len(json_files)} JSON files)",
+        flush=True,
+    )
+    return archive
 
 
 @contextlib.contextmanager
@@ -3797,6 +3855,7 @@ def benchmark(
     encrypted: bool = False,
     include_encrypted: bool = False,
     commandline: str | None = None,
+    result_collection: Path | None = None,
 ) -> int:
     if include_encrypted:
         selected = normalize_formats(formats)
@@ -3812,6 +3871,7 @@ def benchmark(
             "export_base": export_base,
             "zarc_only": zarc_only,
             "commandline": commandline,
+            "result_collection": result_collection,
         }
         plain_status = benchmark(
             archive, zarc, report, repetitions, encrypted=False, **options
@@ -4032,6 +4092,27 @@ def benchmark(
             report_progress(phase, index, total, f"{fmt}/{tool_name} result: {summary}")
             return result, output, result.status == "ok"
 
+        def extraction_result(
+            fmt: str,
+            creator: str,
+            label: str,
+            input_archive: Path | None = None,
+        ) -> Result:
+            """Build an extraction identity without requiring its input archive."""
+            result_format = (
+                fmt
+                if creator.startswith("native:") or fmt == "zar"
+                else f"{fmt} ({creator})"
+            )
+            return Result(
+                "extract",
+                case_format(result_format),
+                label,
+                archive_bytes=(
+                    input_archive.stat().st_size if input_archive is not None else None
+                ),
+            )
+
         def run_extraction(
             fmt: str,
             creator: str,
@@ -4043,17 +4124,7 @@ def benchmark(
             total: int,
         ) -> None:
             """Run and verify one extraction case, then remove its output tree."""
-            result_format = (
-                fmt
-                if creator.startswith("native:") or fmt == "zar"
-                else f"{fmt} ({creator})"
-            )
-            result = Result(
-                "extract",
-                case_format(result_format),
-                label,
-                archive_bytes=input_archive.stat().st_size,
-            )
+            result = extraction_result(fmt, creator, label, input_archive)
             if encrypted and fmt == "rar" and label == "zarc" and os.name != "posix":
                 result.status = "skipped"
                 result.detail = (
@@ -4311,6 +4382,26 @@ def benchmark(
                 ),
                 None,
             )
+            creator = "zarc create" if zarc_only else native_tool or "native"
+            extractions: list[
+                tuple[str, str, Result, Result | None, bool]
+            ] = []
+            input_needed = False
+            for executable, label in extraction_tools(
+                fmt, tools, zarc_only=zarc_only
+            ):
+                result = extraction_result(fmt, creator, label)
+                special_skip = (
+                    encrypted
+                    and fmt == "rar"
+                    and label == "zarc"
+                    and os.name != "posix"
+                )
+                cached = None if special_skip else load_cached(result)
+                if cached is None and not special_skip:
+                    input_needed = True
+                extractions.append((executable, label, result, cached, special_skip))
+
             native_path: Path | None = None
             native_ready = False
             if not zarc_only and native_tool is not None:
@@ -4320,7 +4411,7 @@ def benchmark(
                     phase="create",
                     index=format_index * creations_per_format + 1,
                     total=len(foreign_formats) * creations_per_format,
-                    archive_needed=True,
+                    archive_needed=input_needed,
                 )
 
             # In the full suite this output is deleted before either extractor runs.
@@ -4331,19 +4422,38 @@ def benchmark(
                 phase="create",
                 index=format_index * creations_per_format + creations_per_format,
                 total=len(foreign_formats) * creations_per_format,
-                archive_needed=zarc_only,
+                archive_needed=zarc_only and input_needed,
             )
             if not zarc_only and zarc_path is not None:
                 _discard_archive(cache, zarc_path)
 
             input_archive = zarc_path if zarc_only else native_path
             input_ready = zarc_ready if zarc_only else native_ready
-            creator = "zarc create" if zarc_only else native_tool or "native"
-            if input_archive is not None and input_ready:
-                for executable, label in extraction_tools(
-                    fmt, tools, zarc_only=zarc_only
-                ):
-                    extraction_index += 1
+            for executable, label, result, cached, special_skip in extractions:
+                extraction_index += 1
+                if special_skip:
+                    result.status = "skipped"
+                    result.detail = (
+                        "zarc RAR source-password prompts require a POSIX terminal"
+                    )
+                    record(extract_results, result)
+                    report_progress(
+                        "extract",
+                        extraction_index,
+                        total_extractions,
+                        f"{fmt}/{label}: SKIPPED ({result.detail})",
+                    )
+                    continue
+                if cached is not None:
+                    extract_results.append(cached)
+                    report_progress(
+                        "extract",
+                        extraction_index,
+                        total_extractions,
+                        f"{fmt}/{label}: CACHED ({cached.status})",
+                    )
+                    continue
+                if input_archive is not None and input_ready:
                     run_extraction(
                         fmt,
                         creator,
@@ -4396,6 +4506,8 @@ def benchmark(
             if result.status == "failed"
         )
         cache.store_run("failed" if failure_reason else "ok", failure_reason)
+        if result_collection is not None:
+            collect_benchmark_results(cache, result_collection)
         finish_result_cache(cache, keep=keep_cache, failed=bool(failure_reason))
         print(f"Web report written to {web_path}", flush=True)
 
@@ -4569,31 +4681,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         started = time.monotonic()
         rc = 0
-        for archive in args.archives:
-            print(f"Benchmark archive: {archive}", flush=True)
-            rc |= benchmark(
-                archive.resolve(),
-                args.zarc,
-                args.report.resolve(),
-                args.iterations,
-                timeout=args.timeout,
-                formats=selected_formats,
-                zarc_only=args.zarc_only,
-                include_encrypted=True,
-                keep_cache=args.keep_cache,
-                cache_base=(
-                    args.cache_base.resolve() if args.cache_base is not None else None
-                ),
-                extract_base=(
-                    args.extract_base.resolve()
-                    if args.extract_base is not None
-                    else None
-                ),
-                export_base=(
-                    args.export_base.resolve() if args.export_base is not None else None
-                ),
-                commandline=invocation,
-            )
+        with tempfile.TemporaryDirectory(prefix="zar-benchmark-results-") as temporary:
+            collection = Path(temporary) / "benchmark-results"
+            collection.mkdir()
+            for archive in args.archives:
+                print(f"Benchmark archive: {archive}", flush=True)
+                rc |= benchmark(
+                    archive.resolve(),
+                    args.zarc,
+                    args.report.resolve(),
+                    args.iterations,
+                    timeout=args.timeout,
+                    formats=selected_formats,
+                    zarc_only=args.zarc_only,
+                    include_encrypted=True,
+                    keep_cache=args.keep_cache,
+                    cache_base=(
+                        args.cache_base.resolve()
+                        if args.cache_base is not None
+                        else None
+                    ),
+                    extract_base=(
+                        args.extract_base.resolve()
+                        if args.extract_base is not None
+                        else None
+                    ),
+                    export_base=(
+                        args.export_base.resolve()
+                        if args.export_base is not None
+                        else None
+                    ),
+                    commandline=invocation,
+                    result_collection=collection,
+                )
+            pack_benchmark_results(collection, tools["zarc"], timeout=args.timeout)
         elapsed = time.monotonic() - started
         print(f"Benchmark finished after (rc={rc}): {elapsed:.2f} seconds", flush=True)
         return rc

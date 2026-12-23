@@ -597,6 +597,126 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(list(export_base.iterdir()), [])
             self.assertEqual(list(extract_base.iterdir()), [])
 
+    def test_cached_cases_skip_commands_when_input_archive_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "input.zar"
+            archive.write_bytes(b"source archive")
+            tools = {
+                "zarc": "/bin/zarc",
+                "zip": "/bin/zip",
+                "unzip": "/bin/unzip",
+            }
+            cache_base = root / "cache"
+            export_base = root / "archives"
+            with (
+                patch.object(benchmark, "tool_cache_metadata", return_value={}),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                cache = benchmark.ResultCache.create(
+                    archive,
+                    1,
+                    10,
+                    tools,
+                    formats=("zip",),
+                    cache_base=cache_base,
+                    export_base=export_base,
+                )
+                for result in (
+                    benchmark.Result(
+                        "create", "zip", "native: zip", status="ok", archive_bytes=123
+                    ),
+                    benchmark.Result(
+                        "create", "zip", "zarc create", status="ok", archive_bytes=123
+                    ),
+                    benchmark.Result(
+                        "create", "zip", "zarc export", status="ok", archive_bytes=123
+                    ),
+                    benchmark.Result(
+                        "extract", "zip", "unzip", status="ok", archive_bytes=123
+                    ),
+                    benchmark.Result(
+                        "extract", "zip", "zarc", status="ok", archive_bytes=123
+                    ),
+                ):
+                    cache.store(result)
+                cache.store_run("ok")
+
+            commands: list[list[str]] = []
+            captured: dict[str, list[benchmark.Result]] = {}
+
+            def fake_setup_command(
+                fmt: str, input_archive: Path, destination: Path, tools: dict[str, str]
+            ) -> tuple[list[str], None]:
+                return ["setup-extract", str(input_archive), str(destination)], None
+
+            def fake_run(command: list[str], **kwargs: object) -> None:
+                commands.append(command)
+                destination = Path(command[-1])
+                (destination / "root").mkdir(parents=True)
+                (destination / "root" / "payload.txt").write_bytes(b"data")
+
+            def fake_reports(
+                report: Path,
+                archive: Path,
+                source: Path,
+                manifest: dict[str, int],
+                creates: list[benchmark.Result],
+                extracts: list[benchmark.Result],
+                tools: dict[str, str],
+                repetitions: int,
+                **kwargs: object,
+            ) -> tuple[Path, Path, Path]:
+                captured["create"] = list(creates)
+                captured["extract"] = list(extracts)
+                return report, report.with_suffix(".md"), report.with_suffix(".svg")
+
+            with (
+                patch.object(benchmark, "locate_tools", return_value=tools),
+                patch.object(benchmark, "tool_cache_metadata", return_value={}),
+                patch.object(
+                    benchmark,
+                    "create_command",
+                    side_effect=AssertionError("cached creation was executed"),
+                ),
+                patch.object(
+                    benchmark, "extraction_command", side_effect=fake_setup_command
+                ),
+                patch.object(
+                    benchmark,
+                    "extraction_command_for_tool",
+                    side_effect=AssertionError("cached extraction was executed"),
+                ),
+                patch.object(benchmark, "run", side_effect=fake_run),
+                patch.object(benchmark, "write_benchmark_reports", side_effect=fake_reports),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                status = benchmark.benchmark(
+                    archive,
+                    None,
+                    root / "report.html",
+                    1,
+                    timeout=10,
+                    formats=("zip",),
+                    keep_cache=True,
+                    cache_base=cache_base,
+                    extract_base=root / "temporary",
+                    export_base=export_base,
+                )
+
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(commands[0][0], "setup-extract")
+            self.assertEqual(len(captured["create"]), 3)
+            self.assertEqual(len(captured["extract"]), 2)
+            self.assertTrue(
+                all(item.status == "ok" for item in captured["create"])
+            )
+            self.assertTrue(
+                all(item.status == "ok" for item in captured["extract"])
+            )
+
     def test_custom_export_base_cleanup_preserves_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -644,6 +764,94 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 benchmark.finish_result_cache(cache, keep=False)
             self.assertFalse(cache.root.exists())
             self.assertIn("Result cache removed", output.getvalue())
+
+    def test_result_collection_survives_cache_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = benchmark.ResultCache(root / "cache" / "plain-run")
+            cache.start_run("python benchmark_archivers2.py")
+            result = benchmark.Result("create", "zip", "zarc create", status="ok")
+            cache.store(result)
+            cache.store_run("ok")
+            (cache.results / "ignored.txt").write_text("not JSON", encoding="utf-8")
+            collection = root / "staging" / "benchmark-results"
+
+            collected = benchmark.collect_benchmark_results(cache, collection)
+
+            self.assertEqual(len(collected), 2)
+            with contextlib.redirect_stderr(io.StringIO()):
+                benchmark.finish_result_cache(cache, keep=False)
+            self.assertFalse(cache.root.exists())
+            for path in collected:
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.relative_to(collection).parts[0], "plain-run")
+            staged_run = collection / "plain-run" / "run.json"
+            self.assertEqual(json.loads(staged_run.read_text())["status"], "ok")
+            self.assertTrue((collection / "plain-run" / "results").is_dir())
+            self.assertFalse(
+                (collection / "plain-run" / "results" / "ignored.txt").exists()
+            )
+
+    def test_pack_benchmark_results_uses_machine_name_and_relative_input(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            collection = root / "staging" / "benchmark-results"
+            result = collection / "plain-run" / "results" / "case.json"
+            result.parent.mkdir(parents=True)
+            result.write_text("{}", encoding="utf-8")
+            (collection / "plain-run" / "run.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            destination = root / "doc" / "benchmarks"
+            calls: list[tuple[list[str], dict[str, object]]] = []
+
+            def fake_run(command: list[str], **kwargs: object) -> None:
+                calls.append((command, kwargs))
+                Path(command[-2]).write_bytes(b"ZAR0")
+
+            with (
+                patch.object(benchmark.platform, "machine", return_value="x86_64"),
+                patch.object(benchmark, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                archive = benchmark.pack_benchmark_results(
+                    collection,
+                    "/bin/zarc",
+                    destination_dir=destination,
+                    timeout=12,
+                )
+
+            self.assertEqual(archive, destination / "x86_64.zar")
+            self.assertEqual(archive.read_bytes(), b"ZAR0")
+            self.assertEqual(len(calls), 1)
+            command, kwargs = calls[0]
+            self.assertEqual(
+                command[:5],
+                [
+                    "/bin/zarc",
+                    "create",
+                    "--no-config",
+                    "--no-progress",
+                    "--overwrite",
+                ],
+            )
+            self.assertEqual(command[-2:], [str(archive), "benchmark-results"])
+            self.assertNotIn(str(result), command)
+            self.assertEqual(kwargs["cwd"], collection.parent)
+            self.assertEqual(kwargs["timeout"], 12)
+
+    def test_pack_benchmark_results_without_json_skips_zarc(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            collection = Path(temporary) / "benchmark-results"
+            collection.mkdir()
+            with (
+                patch.object(benchmark, "run") as run,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertIsNone(
+                    benchmark.pack_benchmark_results(collection, "/bin/zarc")
+                )
+            run.assert_not_called()
 
     def test_safe_path_components_and_disk_space_preflight(self) -> None:
         self.assertEqual(benchmark.safe_path_component("native: rar"), "native-rar")
@@ -2224,6 +2432,57 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         ):
             benchmark.main(["--archive", "old.zar"])
         self.assertEqual(error.exception.code, 2)
+
+    def test_main_packs_results_after_all_archives(self) -> None:
+        tools = {"zarc": "/bin/zarc"}
+        observed: dict[str, int] = {}
+
+        def fake_benchmark(
+            archive: Path, *args: object, **kwargs: object
+        ) -> int:
+            collection = kwargs["result_collection"]
+            assert isinstance(collection, Path)
+            run = collection / f"{archive.stem}-run"
+            (run / "results").mkdir(parents=True)
+            (run / "run.json").write_text("{}", encoding="utf-8")
+            (run / "results" / "case.json").write_text("{}", encoding="utf-8")
+            return 0
+
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(
+                benchmark, "benchmark", side_effect=fake_benchmark
+            ) as run_benchmark,
+            patch.object(benchmark, "pack_benchmark_results") as pack,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            pack.side_effect = lambda collection, zarc, **kwargs: (
+                observed.update(
+                    benchmarks=run_benchmark.call_count,
+                    json_files=len(list(collection.rglob("*.json"))),
+                )
+                or Path("results.zar")
+            )
+            self.assertEqual(
+                benchmark.main(
+                    [
+                        "--format",
+                        "zar",
+                        "--archives",
+                        "first.zar",
+                        "second.zar",
+                        "--timeout",
+                        "12",
+                    ]
+                ),
+                0,
+            )
+
+        self.assertEqual(run_benchmark.call_count, 2)
+        pack.assert_called_once()
+        self.assertEqual(pack.call_args.args[1], "/bin/zarc")
+        self.assertEqual(pack.call_args.kwargs["timeout"], 12)
+        self.assertEqual(observed, {"benchmarks": 2, "json_files": 4})
 
     def test_manifest_folders_and_testdata_encryption_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
