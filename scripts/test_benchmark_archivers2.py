@@ -253,6 +253,26 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertTrue(base.is_dir())
 
+    def test_filesystem_case_sensitivity_probe_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            real_exists = Path.exists
+            for insensitive, expected in ((False, True), (True, False)):
+                with self.subTest(insensitive=insensitive):
+                    directory = root / str(insensitive)
+                    directory.mkdir()
+
+                    def fake_exists(path: Path) -> bool:
+                        if path.name == "CASE-SENSITIVITY":
+                            return insensitive
+                        return real_exists(path)
+
+                    with patch.object(benchmark.Path, "exists", fake_exists):
+                        self.assertEqual(
+                            benchmark.filesystem_is_case_sensitive(directory), expected
+                        )
+                    self.assertEqual(list(directory.iterdir()), [])
+
     def test_result_cache_round_trip_filename_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             cache = benchmark.ResultCache(Path(temporary) / "run")
@@ -413,6 +433,25 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             full_cache.cleanup()
             zarc_cache.cleanup()
 
+    def test_result_cache_separates_case_sensitivity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "source.zar"
+            archive.write_bytes(b"archive")
+            with (
+                patch.object(benchmark.Path, "cwd", return_value=root),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                sensitive = benchmark.ResultCache.create(
+                    archive, 1, 10, {}, case_sensitive=True
+                )
+                insensitive = benchmark.ResultCache.create(
+                    archive, 1, 10, {}, case_sensitive=False
+                )
+            self.assertNotEqual(sensitive.root, insensitive.root)
+            sensitive.cleanup()
+            insensitive.cleanup()
+
     def test_result_cache_uses_custom_base(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -435,6 +474,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             extract_base = root / "temporary"
             export_base = root / "archives"
             events: list[str] = []
+            case_checks: list[Path] = []
+            overwrite_policies: list[bool] = []
             captured: dict[str, list[benchmark.Result]] = {}
 
             def fake_create_command(
@@ -450,8 +491,13 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 return [operation, creator, fmt, str(output)], None
 
             def fake_extraction_command(
-                fmt: str, input_archive: Path, destination: Path, tools: dict[str, str]
+                fmt: str,
+                input_archive: Path,
+                destination: Path,
+                tools: dict[str, str],
+                **kwargs: object,
             ) -> tuple[list[str], None]:
+                overwrite_policies.append(bool(kwargs["force_overwrite"]))
                 return [
                     "extract",
                     "zarc",
@@ -467,7 +513,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 input_archive: Path,
                 destination: Path,
                 tools: dict[str, str],
+                **kwargs: object,
             ) -> tuple[list[str], None]:
+                overwrite_policies.append(bool(kwargs["force_overwrite"]))
                 return [
                     "extract",
                     label,
@@ -475,6 +523,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     str(input_archive),
                     str(destination),
                 ], None
+
+            def fake_case_sensitivity(directory: Path) -> bool:
+                case_checks.append(directory)
+                return False
 
             def fake_run(command: list[str], **kwargs: object) -> int:
                 operation, producer, fmt = command[:3]
@@ -527,6 +579,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     "unzip": "/bin/unzip",
                 },
                 "tool_cache_metadata": lambda tools: {},
+                "filesystem_is_case_sensitive": fake_case_sensitivity,
                 "create_command": fake_create_command,
                 "extraction_command": fake_extraction_command,
                 "extraction_command_for_tool": fake_extraction_for_tool,
@@ -560,6 +613,9 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     )
 
             self.assertEqual(status, 0)
+            self.assertEqual(case_checks, [extract_base])
+            self.assertEqual(len(overwrite_policies), 3)
+            self.assertTrue(all(overwrite_policies))
             self.assertEqual(
                 events,
                 [
@@ -646,7 +702,11 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             captured: dict[str, list[benchmark.Result]] = {}
 
             def fake_setup_command(
-                fmt: str, input_archive: Path, destination: Path, tools: dict[str, str]
+                fmt: str,
+                input_archive: Path,
+                destination: Path,
+                tools: dict[str, str],
+                **kwargs: object,
             ) -> tuple[list[str], None]:
                 return ["setup-extract", str(input_archive), str(destination)], None
 
@@ -1121,6 +1181,63 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 "zar", source_archive, Path("/tmp/extract"), tools
             )
         self.assertNotIn("--collision", extract)
+
+    def test_case_insensitive_extraction_forces_overwrites(self) -> None:
+        tools = {
+            name: f"/bin/{name}"
+            for name in ("zarc", "unzip", "7z", "tar", "rar")
+        }
+        archive = Path("/tmp/input.zar")
+        destination = Path("/tmp/output")
+        with patch.object(benchmark.os, "name", "nt"):
+            command, _ = benchmark.extraction_command(
+                "zar", archive, destination, tools, force_overwrite=True
+            )
+        pairs = [command[index : index + 2] for index in range(len(command) - 1)]
+        self.assertIn(["--collision", "latest"], pairs)
+        self.assertIn(["--existing", "overwrite"], pairs)
+        self.assertNotIn("rename", command)
+
+        with patch.object(benchmark.os, "name", "posix"):
+            default_command, _ = benchmark.extraction_command(
+                "zar", archive, destination, tools
+            )
+        self.assertNotIn("--collision", default_command)
+        self.assertNotIn("--existing", default_command)
+
+        for fmt, overwrite_flag in (
+            ("7z", "-aoa"),
+            ("tar", "--overwrite"),
+            ("tar.gz", "--overwrite"),
+            ("tar.xz", "--overwrite"),
+        ):
+            with self.subTest(fmt=fmt):
+                command, _ = benchmark.extraction_command(
+                    fmt, archive, destination, tools, force_overwrite=True
+                )
+                self.assertIn(overwrite_flag, command)
+
+        zip_command, _ = benchmark.extraction_command(
+            "zip", archive, destination, tools, force_overwrite=True
+        )
+        self.assertIn("-o", zip_command)
+        rar_command, _ = benchmark.extraction_command(
+            "rar", archive, destination, tools, force_overwrite=True
+        )
+        self.assertIn("-o+", rar_command)
+
+        invocations, _ = benchmark.extraction_commands_for_tool(
+            "zip",
+            "zarc",
+            tools["zarc"],
+            archive,
+            destination,
+            tools,
+            force_overwrite=True,
+        )
+        command = invocations[0].command
+        self.assertIn("latest", command)
+        self.assertIn("overwrite", command)
 
     def test_extraction_command_for_tool_matches_label(self) -> None:
         tools = {

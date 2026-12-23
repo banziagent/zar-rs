@@ -707,6 +707,7 @@ class ResultCache:
         export_base: Path | None = None,
         zarc_only: bool = False,
         encrypted: bool = False,
+        case_sensitive: bool = True,
         commandline: str = "",
     ) -> ResultCache:
         archive = archive.resolve()
@@ -728,11 +729,8 @@ class ResultCache:
             "script_sha256": file_sha256(Path(__file__).resolve()),
             "archive_sha256": archive_sha256,
             "archive_size": archive.stat().st_size,
-            "repetitions": repetitions,
-            "timeout": timeout,
-            "formats": selected_formats,
-            "zarc_only": zarc_only,
             "encrypted": encrypted,
+            "case_sensitive": case_sensitive,
             "compression_levels": ZARC_COMPRESSION_LEVELS,
             "platform": platform.platform(),
             "cpu": platform.processor() or platform.machine(),
@@ -980,8 +978,9 @@ def pack_benchmark_results(
         print("No benchmark result JSON files; skipping result archive.", flush=True)
         return None
     destination_dir.mkdir(parents=True, exist_ok=True)
-    machine = safe_path_component(platform.machine() or "unknown")
-    archive = destination_dir / f"{machine}.zar"
+    info = machine_information((Path.cwd(),))
+    filename = info["label"].replace(" · ", "_").replace(" ", "_")
+    archive = destination_dir / f"{filename}.zar"
     command = [
         zarc,
         "create",
@@ -1394,25 +1393,34 @@ def extraction_command(
     *,
     encrypted: bool = False,
     password: str = "",
+    force_overwrite: bool = False,
 ) -> tuple[list[str], Path | None]:
     if encrypted and fmt in TAR_FORMATS:
         raise RuntimeError("encrypted TAR cases require extraction_commands_for_tool")
     if encrypted and not password:
         raise ValueError("an encryption password is required")
     if fmt == "zip":
+        # Unzip already overwrites without prompting.
         command = [tools["unzip"], "-q", "-o"]
         if encrypted:
             command.append(f"-P{password}")
         return [*command, str(archive), "-d", str(destination)], None
     if fmt == "7z":
-        command = [tools["7z"], "x", "-bd", "-y", f"-o{destination}"]
+        command = [tools["7z"], "x", "-bd", "-y"]
+        if force_overwrite:
+            command.append("-aoa")
+        command.append(f"-o{destination}")
         if encrypted:
             command.append(f"-p{password}")
         return [*command, str(archive)], None
     if fmt in TAR_FORMATS:
         flag = "-xf" if fmt == "tar" else "-xzf" if fmt == "tar.gz" else "-xJf"
-        return [tools["tar"], flag, str(archive), "-C", str(destination)], None
+        command = [tools["tar"], flag]
+        if force_overwrite:
+            command.append("--overwrite")
+        return [*command, str(archive), "-C", str(destination)], None
     if fmt == "rar":
+        # RAR extraction already uses -o+ to overwrite without prompting.
         rar = tools.get("unrar") or tools["rar"]
         return (
             rar_extraction_command(
@@ -1424,7 +1432,11 @@ def extraction_command(
         command = [tools["zarc"], "extract", "--no-config", "--no-progress"]
         if encrypted:
             command.append("--password-stdin")
-        if os.name == "nt":
+        if force_overwrite:
+            # Latest replaces case-only archive collisions; existing handles files
+            # already present at the destination on case-insensitive filesystems.
+            command.extend(["--collision", "latest", "--existing", "overwrite"])
+        elif os.name == "nt":
             command.extend(["--collision", "rename"])
         command.extend(["--output", str(destination), str(archive)])
         return command, None
@@ -1441,6 +1453,7 @@ def extraction_command_for_tool(
     *,
     encrypted: bool = False,
     password: str = "",
+    force_overwrite: bool = False,
 ) -> tuple[list[str], Path | None]:
     """Build an extraction command that matches the displayed tool label."""
     if encrypted and fmt in TAR_FORMATS:
@@ -1448,7 +1461,13 @@ def extraction_command_for_tool(
     if encrypted and not password:
         raise ValueError("an encryption password is required")
     if label == "zarc":
-        command, cwd = extraction_command("zar", archive, destination, tools)
+        command, cwd = extraction_command(
+            "zar",
+            archive,
+            destination,
+            tools,
+            force_overwrite=force_overwrite,
+        )
         if encrypted:
             command.append("--rar-password" if fmt == "rar" else "--password-stdin")
         return command, cwd
@@ -1458,7 +1477,13 @@ def extraction_command_for_tool(
             command.append(f"-P{password}")
         return [*command, str(archive), "-d", str(destination)], None
     command, cwd = extraction_command(
-        fmt, archive, destination, tools, encrypted=encrypted, password=password
+        fmt,
+        archive,
+        destination,
+        tools,
+        encrypted=encrypted,
+        password=password,
+        force_overwrite=force_overwrite,
     )
     if fmt == "rar":
         command = rar_extraction_command(
@@ -1477,6 +1502,7 @@ def extraction_commands_for_tool(
     *,
     encrypted: bool = False,
     password: str = "",
+    force_overwrite: bool = False,
     certificate: Path | None = None,
     private_key: Path | None = None,
     temporary_directory: Path | None = None,
@@ -1484,7 +1510,13 @@ def extraction_commands_for_tool(
     """Build extraction steps and return temporary plain files to clean up."""
     if not encrypted:
         command, cwd = extraction_command_for_tool(
-            fmt, label, executable, archive, destination, tools
+            fmt,
+            label,
+            executable,
+            archive,
+            destination,
+            tools,
+            force_overwrite=force_overwrite,
         )
         return [CommandInvocation(command, cwd)], []
     if fmt in TAR_FORMATS:
@@ -1496,7 +1528,13 @@ def extraction_commands_for_tool(
             f"decrypted-{destination.name}-{archive.name.removesuffix('.cms')}"
         )
         command, cwd = extraction_command_for_tool(
-            fmt, label, executable, plain, destination, tools
+            fmt,
+            label,
+            executable,
+            plain,
+            destination,
+            tools,
+            force_overwrite=force_overwrite,
         )
         return [
             CommandInvocation(
@@ -1514,6 +1552,7 @@ def extraction_commands_for_tool(
         tools,
         encrypted=True,
         password=password,
+        force_overwrite=force_overwrite,
     )
     input_data: bytes | None = None
     interactive = False
@@ -1848,6 +1887,17 @@ def cpu_information() -> dict[str, object]:
         "microcode": proc.get("microcode"),
         "virtualization": virtualization,
     }
+
+
+def filesystem_is_case_sensitive(directory: Path) -> bool:
+    """Probe the filesystem containing directory using case-only distinct names."""
+    with tempfile.TemporaryDirectory(
+        prefix=".zar-case-check-", dir=directory
+    ) as temporary:
+        lower = Path(temporary) / "case-sensitivity"
+        upper = Path(temporary) / "CASE-SENSITIVITY"
+        lower.touch()
+        return not upper.exists()
 
 
 def _existing_path(path: Path) -> Path:
@@ -2333,7 +2383,7 @@ def svg_chart(
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description">\n'
-        '<title id="title">Archive creation and extraction benchmark charts</title>\n'
+        '<title id="title">Archivers benchmark charts</title>\n'
         '<desc id="description">Archive size, creation and extraction times, and RAM over time '
         f"for native tools and zarc. Source size: {source_bytes / MIB:.1f} MiB. "
         f"Operating system: {html.escape(operating_system)}. "
@@ -2547,7 +2597,7 @@ def interactive_web_report(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="benchmark-script-sha256" content="__SCRIPT_HASH__">
-<title>Archive creation and extraction benchmark</title>
+<title>Archivers benchmarks</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -2723,7 +2773,7 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 <main>
 <header>
   <div class="header-top">
-    <div><h1>Archive creation and extraction benchmark</h1></div>
+    <div><h1>Archivers benchmarks</h1></div>
   </div>
   <p id="run-subtitle" class="subtitle"></p>
 </header>
@@ -3591,7 +3641,7 @@ def markdown_report(
 ) -> str:
     total_bytes = sum(source_manifest.values())
     lines = [
-        "# Archive creation and extraction benchmark",
+        "# Archivers benchmarks",
         "",
         f"Run date: {dt.datetime.now().astimezone().isoformat(timespec='seconds')}",
         f"- Host: {platform.platform()}",
@@ -3830,12 +3880,17 @@ def write_benchmark_reports(
     return web_path, md_path, chart_path
 
 
+def _benchmark_extract_root(extract_base: Path | None) -> Path:
+    root = extract_base if extract_base is not None else Path.cwd() / "tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def benchmark_temporary_directory(
     extract_base: Path | None = None,
 ) -> tempfile.TemporaryDirectory[str]:
     """Create a benchmark-specific directory below the selected extract base."""
-    root = extract_base if extract_base is not None else Path.cwd() / "tmp"
-    root.mkdir(parents=True, exist_ok=True)
+    root = _benchmark_extract_root(extract_base)
     return tempfile.TemporaryDirectory(prefix="zar-archive-benchmark-", dir=root)
 
 
@@ -3890,6 +3945,22 @@ def benchmark(
     if not archive.is_file():
         raise FileNotFoundError(f"source ZAR does not exist: {archive}")
 
+    extract_root = _benchmark_extract_root(extract_base)
+    case_sensitive = filesystem_is_case_sensitive(extract_root)
+    force_overwrite = not case_sensitive
+    sensitivity = "sensitive" if case_sensitive else "insensitive"
+    print(
+        f"Extraction filesystem is case-{sensitivity}: {extract_root}",
+        file=sys.stderr,
+        flush=True,
+    )
+    if force_overwrite:
+        print(
+            "Case-insensitive filesystem detected; forcing extraction overwrites.",
+            file=sys.stderr,
+            flush=True,
+        )
+
     cache = ResultCache.create(
         archive,
         repetitions,
@@ -3900,6 +3971,7 @@ def benchmark(
         export_base=export_base,
         zarc_only=zarc_only,
         encrypted=encrypted,
+        case_sensitive=case_sensitive,
         commandline=commandline or shlex.join([sys.executable, *sys.argv]),
     )
 
@@ -4185,6 +4257,7 @@ def benchmark(
                             tools,
                             encrypted=encrypted,
                             password=password,
+                            force_overwrite=force_overwrite,
                             certificate=certificate,
                             private_key=private_key,
                             temporary_directory=work,
@@ -4280,7 +4353,11 @@ def benchmark(
                         f"extract source ZAR: {archive.name}",
                     )
                     command, cwd = extraction_command(
-                        "zar", archive, destination, tools
+                        "zar",
+                        archive,
+                        destination,
+                        tools,
+                        force_overwrite=force_overwrite,
                     )
                     if measure_source:
                         _set_command(source_result, command, cwd)
@@ -4383,13 +4460,9 @@ def benchmark(
                 None,
             )
             creator = "zarc create" if zarc_only else native_tool or "native"
-            extractions: list[
-                tuple[str, str, Result, Result | None, bool]
-            ] = []
+            extractions: list[tuple[str, str, Result, Result | None, bool]] = []
             input_needed = False
-            for executable, label in extraction_tools(
-                fmt, tools, zarc_only=zarc_only
-            ):
+            for executable, label in extraction_tools(fmt, tools, zarc_only=zarc_only):
                 result = extraction_result(fmt, creator, label)
                 special_skip = (
                     encrypted
