@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
-from scripts import benchmark_extract_create as benchmark
+from scripts import benchmark_archivers2 as benchmark
 
 
 def _web_payload(page: str) -> dict[str, object]:
@@ -58,6 +58,13 @@ def _web_result(tool: str, seconds: float, fmt: str = "zip") -> benchmark.Result
 
 
 class BenchmarkExtractCreateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = patch.object(
+            benchmark, "DEFAULT_ARCHIVES", (Path("source.zar"),)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_progress_is_flushed_to_stderr(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
@@ -492,10 +499,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 tools: dict[str, str],
                 repetitions: int,
                 **kwargs: object,
-            ) -> tuple[Path, Path]:
+            ) -> tuple[Path, Path, Path]:
                 captured["create"] = list(creates)
                 captured["extract"] = list(extracts)
-                return report.with_suffix(".svg"), report.with_suffix(".html")
+                return report, report.with_suffix(".md"), report.with_suffix(".svg")
 
             original_remove = benchmark.ResultCache.remove_archive
             original_rmtree = benchmark.shutil.rmtree
@@ -1090,7 +1097,11 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         run_benchmark.assert_not_called()
 
     def test_main_forwards_format_filter_and_limits_preflight(self) -> None:
-        tools = {"zarc": "/bin/zarc", "tar": "/bin/tar"}
+        tools = {
+            "zarc": "/bin/zarc",
+            "tar": "/bin/tar",
+            "openssl": "/bin/openssl",
+        }
         with (
             patch.object(benchmark, "locate_tools", return_value=tools),
             patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
@@ -1222,7 +1233,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
         tools = {
             name: f"/bin/{name}"
-            for name in ("zarc", "zip", "unzip", "7z", "tar", "rar")
+            for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "openssl")
         }
         with (
             patch.object(benchmark, "locate_tools", return_value=tools),
@@ -2011,7 +2022,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 "fresh",
             )
 
-    def test_write_benchmark_reports_creates_markdown_svg_and_html(self) -> None:
+    def test_write_benchmark_reports_creates_html_and_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             archive = root / "input.zar"
@@ -2030,7 +2041,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 total_cpu_seconds=1.0,
             )
             report = root / "reports" / "benchmark.md"
-            chart, web = benchmark.write_benchmark_reports(
+            web, md_path, chart_path = benchmark.write_benchmark_reports(
                 report,
                 archive,
                 source,
@@ -2040,21 +2051,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 {},
                 1,
             )
-            self.assertEqual(chart, report.with_suffix(".svg"))
-            self.assertEqual(web, report.parent / benchmark.WEB_REPORT_FILENAME)
-            self.assertTrue(report.is_file())
-            self.assertTrue(chart.is_file())
+            self.assertEqual(md_path, report.parent / benchmark.MD_REPORT_FILENAME)
+            self.assertEqual(chart_path, md_path.with_suffix(".svg"))
+            self.assertEqual(web, report)
             self.assertTrue(web.is_file())
-            markdown = report.read_text(encoding="utf-8")
-            self.assertIn("## Resource totals", markdown)
-            self.assertIn(
-                "| create | zip | zip | 1.000 | 50.0% | 1.0 KiB |",
-                markdown,
-            )
-            self.assertIn(
-                f"[Open the interactive web report](./{benchmark.WEB_REPORT_FILENAME})",
-                markdown,
-            )
             page = web.read_text(encoding="utf-8")
             self.assertIn('id="archive-format"', page)
             self.assertIn('id="cpu-chart"', page)
@@ -2166,6 +2166,376 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn("Extraction rows use only `zarc`'s importer", report)
             self.assertNotIn("RAR creation is timed with native `rar`", report)
             self.assertNotIn("Extraction rows compare each selected format", report)
+
+
+    def test_archive_defaults_and_multiple_forwarding(self) -> None:
+        self.assertEqual(
+            benchmark.DEFAULT_ARCHIVE_NAMES,
+            (
+                "small_archive",
+                "duplicates",
+                "icons",
+                "linux-4.0.1",
+                "linux-6.18.67-built",
+            ),
+        )
+        tools = {"zarc": "/bin/zarc"}
+        with (
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                benchmark.main(
+                    [
+                        "--format",
+                        "zar",
+                        "--archives",
+                        "first.zar",
+                        "second.zar",
+                    ]
+                ),
+                0,
+            )
+        self.assertEqual(run_benchmark.call_count, 2)
+        self.assertEqual(
+            [call.args[0] for call in run_benchmark.call_args_list],
+            [Path("first.zar").resolve(), Path("second.zar").resolve()],
+        )
+        for call in run_benchmark.call_args_list:
+            self.assertTrue(call.kwargs["include_encrypted"])
+
+        with (
+            patch.object(
+                benchmark,
+                "DEFAULT_ARCHIVES",
+                (Path("default-one.zar"), Path("default-two.zar")),
+            ),
+            patch.object(benchmark, "locate_tools", return_value=tools),
+            patch.object(benchmark, "benchmark", return_value=0) as run_benchmark,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(benchmark.main(["--format", "zar"]), 0)
+        self.assertEqual(run_benchmark.call_count, 2)
+
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            benchmark.main(["--archive", "old.zar"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_manifest_folders_and_testdata_encryption_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            (source / "folder" / "nested").mkdir(parents=True)
+            (source / "empty").mkdir()
+            (source / "root.txt").write_bytes(b"root")
+            (source / "folder" / "nested" / "file.txt").write_bytes(b"payload")
+            try:
+                (source / "linked").symlink_to(source / "folder", target_is_directory=True)
+            except OSError:
+                pass
+
+            files, folders = benchmark.manifest_and_folders(source)
+            self.assertEqual(folders, 3)
+            self.assertEqual(benchmark.count_folders(source), folders)
+            self.assertEqual(
+                files,
+                {"root.txt": 4, "folder/nested/file.txt": 7},
+            )
+            self.assertEqual(benchmark.manifest(source), files)
+
+            archive = root / "input.zar"
+            archive.write_bytes(b"archive")
+            plain = benchmark.testdata_information(
+                archive, files, source_folders=folders
+            )
+            encrypted = benchmark.testdata_information(
+                archive, files, source_folders=folders, encrypted=True
+            )
+            self.assertEqual(plain["sourceFolders"], 3)
+            self.assertEqual(encrypted["sourceFolders"], 3)
+            self.assertNotEqual(plain["id"], encrypted["id"])
+            self.assertFalse(plain["encrypted"])
+            self.assertTrue(encrypted["encrypted"])
+            self.assertTrue(encrypted["name"].endswith("(encrypted)"))
+
+            page = benchmark.interactive_web_report(
+                [],
+                [],
+                sum(files.values()),
+                machine=_web_machine("machine-a"),
+                testdata=encrypted,
+            )
+            payload = _web_payload(page)
+            testdata = payload["machines"][0]["testdata"][0]
+            self.assertEqual(testdata["sourceFolders"], 3)
+            self.assertIn("testdata.sourceFolders", page)
+            self.assertIn("source${files}${folders}", page)
+
+
+    def test_encrypted_command_builders_cover_password_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            tools = {
+                name: f"/bin/{name}"
+                for name in (
+                    "zarc",
+                    "zip",
+                    "unzip",
+                    "7z",
+                    "tar",
+                    "rar",
+                    "unrar",
+                    "openssl",
+                )
+            }
+            password = "test-secret"
+
+            zip_create = benchmark.creation_commands(
+                "zip",
+                root / "a.zip",
+                source,
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertEqual(len(zip_create), 1)
+            self.assertIn(f"-P{password}", zip_create[0].command)
+            self.assertIsNone(zip_create[0].input_data)
+            self.assertNotIn(
+                password,
+                benchmark.format_command(zip_create[0].command, (password,)),
+            )
+
+            seven_create = benchmark.creation_commands(
+                "7z",
+                root / "a.7z",
+                source,
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn("-mhe=on", seven_create[0].command)
+            self.assertIn(f"-p{password}", seven_create[0].command)
+            self.assertNotIn(
+                password,
+                benchmark.format_command(seven_create[0].command, (password,)),
+            )
+
+            rar_create = benchmark.creation_commands(
+                "rar",
+                root / "a.rar",
+                source,
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertTrue(
+                any(
+                    argument.startswith(f"-hp{password}")
+                    for argument in rar_create[0].command
+                )
+            )
+            self.assertNotIn(
+                password,
+                benchmark.format_command(rar_create[0].command, (password,)),
+            )
+
+            zar_create = benchmark.creation_commands(
+                "zar",
+                root / "a.zar",
+                source,
+                tools,
+                creator="zarc create",
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn("--password-stdin", zar_create[0].command)
+            self.assertIn("aes-256-gcm", zar_create[0].command)
+            self.assertEqual(zar_create[0].input_data, b"test-secret\n")
+
+            export_create = benchmark.creation_commands(
+                "zip",
+                root / "export.zip",
+                source,
+                tools,
+                creator="zarc export",
+                source_archive=root / "input.zar",
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn("--output-password-stdin", export_create[0].command)
+            self.assertEqual(export_create[0].input_data, b"test-secret\n")
+
+            zip_extract, _ = benchmark.extraction_commands_for_tool(
+                "zip",
+                "unzip",
+                tools["unzip"],
+                root / "a.zip",
+                root / "out-zip",
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn(f"-P{password}", zip_extract[0].command)
+            self.assertIsNone(zip_extract[0].input_data)
+
+            seven_extract, _ = benchmark.extraction_commands_for_tool(
+                "7z",
+                "7z",
+                tools["7z"],
+                root / "a.7z",
+                root / "out-7z",
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn(f"-p{password}", seven_extract[0].command)
+
+            rar_extract, _ = benchmark.extraction_commands_for_tool(
+                "rar",
+                "unrar",
+                tools["unrar"],
+                root / "a.rar",
+                root / "out-rar",
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn(f"-p{password}", rar_extract[0].command)
+
+            zarc_rar_extract, _ = benchmark.extraction_commands_for_tool(
+                "rar",
+                "zarc",
+                tools["zarc"],
+                root / "a.rar",
+                root / "out-zarc-rar",
+                tools,
+                encrypted=True,
+                password=password,
+            )
+            self.assertIn("--rar-password", zarc_rar_extract[0].command)
+            self.assertTrue(zarc_rar_extract[0].interactive)
+            self.assertEqual(zarc_rar_extract[0].input_data, b"test-secret\n")
+
+    def test_encrypted_tar_commands_use_cms_before_and_after_tar(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            tools = {
+                "tar": "/bin/tar",
+                "zarc": "/bin/zarc",
+                "openssl": "/bin/openssl",
+            }
+            password = "test-secret"
+            certificate = root / "cert.pem"
+            private_key = root / "key.pem"
+
+            created = benchmark.creation_commands(
+                "tar.gz",
+                root / "a.tar.gz.cms",
+                source,
+                tools,
+                encrypted=True,
+                password=password,
+                certificate=certificate,
+                private_key=private_key,
+                temporary_directory=root,
+            )
+            self.assertEqual(len(created), 2)
+            self.assertEqual(created[0].command[0], tools["tar"])
+            self.assertIn("cms", created[1].command)
+            self.assertIn("-encrypt", created[1].command)
+
+            extracted, temporary_files = benchmark.extraction_commands_for_tool(
+                "tar.gz",
+                "tar",
+                tools["tar"],
+                root / "a.tar.gz.cms",
+                root / "out-tar",
+                tools,
+                encrypted=True,
+                password=password,
+                certificate=certificate,
+                private_key=private_key,
+                temporary_directory=root,
+            )
+            self.assertEqual(len(extracted), 2)
+            self.assertIn("-decrypt", extracted[0].command)
+            self.assertEqual(extracted[1].command[0], tools["tar"])
+            self.assertEqual(len(temporary_files), 1)
+            self.assertTrue(temporary_files[0].name.startswith("decrypted-"))
+
+    def test_run_invocations_combines_resources_and_redacts_errors(self) -> None:
+        calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_execute(
+            command: list[str], **kwargs: object
+        ) -> tuple[object, int, list[object], benchmark.ProcessTotals]:
+            calls.append((command, kwargs))
+            first = command == ["first"]
+            return (
+                subprocess.CompletedProcess(command, 0, ""),
+                100 if first else 200,
+                [benchmark.MonitorSample(0.05, 100)],
+                benchmark.ProcessTotals(total_cpu_seconds=1.0 if first else 2.0),
+            )
+
+        invocations = [
+            benchmark.CommandInvocation(["first"]),
+            benchmark.CommandInvocation(
+                ["second"], input_data=b"test-secret\n", interactive=True
+            ),
+        ]
+        samples: list[benchmark.MonitorSample | tuple[float, int]] = []
+        totals = benchmark.ProcessTotals()
+        with (
+            patch.object(benchmark, "_execute", side_effect=fake_execute),
+            patch.object(
+                benchmark.time,
+                "perf_counter",
+                side_effect=(0.0, 0.1, 0.2, 0.4, 0.5, 0.6),
+            ),
+        ):
+            elapsed, peak = benchmark.run_invocations(
+                invocations,
+                timeout=10,
+                task=None,
+                memory_samples=samples,
+                resource_totals=totals,
+                redactions=("test-secret",),
+            )
+        self.assertAlmostEqual(elapsed, 0.6)
+        self.assertEqual(peak, 200)
+        self.assertEqual(totals.total_cpu_seconds, 3.0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1]["input_data"], b"test-secret\n")
+        self.assertTrue(calls[1][1]["interactive"])
+        self.assertEqual(
+            [sample.elapsed for sample in samples],
+            [0.05, 0.15000000000000002],
+        )
+
+        with patch.object(
+            benchmark,
+            "_execute",
+            return_value=(
+                subprocess.CompletedProcess(["bad"], 1, "test-secret"),
+                None,
+                [],
+                benchmark.ProcessTotals(),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as error:
+                benchmark.run(["bad"], redactions=("test-secret",))
+        self.assertNotIn("test-secret", str(error.exception))
+        self.assertIn("[redacted]", str(error.exception))
 
 
 if __name__ == "__main__":

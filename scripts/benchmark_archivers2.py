@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Benchmark native archive creation and extraction tools against one ZAR dataset.
+"""Benchmark native archive creation and extraction tools against ZAR datasets.
 
-The script extracts the source ZAR, creates a ZAR, then benchmarks each foreign
+The script extracts each source ZAR, creates a ZAR, then benchmarks each foreign
 format in a self-contained lifecycle: native creation, direct `zarc create`,
 native and `zarc` extraction of the native archive, and cleanup after every
 step. Only after all source trees are removed does it export each foreign format
-from the source ZAR with `zarc export` and delete that output. TGZ and TXZ aliases
-are not benchmarked separately. Extraction is checked against the source tree's
-regular-file paths and sizes after each timed run. Timings are wall-clock
-measurements; cache state is not forcibly changed. Process-tree RSS and CPU time
-are sampled where supported. In addition to Markdown and
-SVG reports, the script writes a mergeable interactive HTML report with machine,
-testdata and archive filters, system/tool details, and resource timelines. Use
+from the source ZAR with `zarc export` and delete that output. Plain and
+encrypted cases are benchmarked separately. ZIP uses ZipCrypto, 7z and RAR
+encrypt data and headers, ZAR uses AES-256-GCM, and TAR variants use a timed
+OpenSSL CMS AES-256-GCM wrapper around creation and decryption before extraction.
+Encrypted RAR imports through `zarc` need a POSIX terminal and are skipped elsewhere.
+Temporary random passwords are redacted from logs and reports. TGZ and TXZ aliases
+are not benchmarked separately. Extraction is checked against
+the source tree's regular-file paths and sizes after each timed run. Timings are
+wall-clock measurements; cache state is not forcibly changed. Process-tree RSS
+and CPU time are sampled where supported. The script writes a mergeable
+interactive HTML report with machine, testdata and archive filters, system/tool
+details, and resource timelines. Use `--archives` with one or more source ZARs,
 `--format` or `--formats` with repeated or comma-separated names to benchmark only
 selected archive formats. `--zarc-only` further limits export/create and
 import/extraction to zarc and removes native tool requirements.
@@ -28,6 +33,7 @@ import json
 import os
 import platform
 import re
+import secrets as random_secrets
 import shlex
 import shutil
 import statistics
@@ -42,18 +48,31 @@ from pathlib import Path
 
 import psutil
 
+if os.name == "posix":
+    import fcntl
+    import pty
+    import select
+    import termios
+
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ARCHIVE = ROOT / "testdata" / "linux-6.18.67-built.zar"
+DEFAULT_ARCHIVE_NAMES = (
+    "small_archive",
+    "duplicates",
+    "icons",
+    "linux-4.0.1",
+    "linux-6.18.67-built",
+)
+DEFAULT_ARCHIVES = tuple(
+    ROOT / "testdata" / f"{name}.zar" for name in DEFAULT_ARCHIVE_NAMES
+)
 DEFAULT_ZARC = ROOT / "target" / "release" / ("zarc.exe" if os.name == "nt" else "zarc")
 if not DEFAULT_ZARC.is_file():
     DEFAULT_ZARC = (
         ROOT / "target" / "debug" / ("zarc.exe" if os.name == "nt" else "zarc")
     )
-DEFAULT_REPORT = (
-    ROOT / "doc" / "benchmarks" / "benchmark-extract-create-linux-6.18.67-built.md"
-)
 MIB = 1024 * 1024
 SUPPORTED_FORMATS = ("zip", "7z", "tar", "tar.gz", "tar.xz", "rar")
+TAR_FORMATS = ("tar", "tar.gz", "tar.xz")
 BENCHMARK_FORMATS = (*SUPPORTED_FORMATS, "zar")
 ZARC_EXPORT_FORMATS = SUPPORTED_FORMATS
 FORMAT_COLORS = {
@@ -79,9 +98,11 @@ MEMORY_SAMPLE_INTERVAL_SECONDS = 0.1
 DEFAULT_TIMEOUT_SECONDS = 7200.0
 DISK_SPACE_MARGIN_BYTES = 64 * MIB
 RESULT_CACHE_SCHEMA = 3
-RESULT_CACHE_DIRECTORY = ".benchmark_extract_create"
+RESULT_CACHE_DIRECTORY = ".benchmark_archivers2"
 WEB_REPORT_SCHEMA = 2
-WEB_REPORT_FILENAME = "benchmark-extract-create.html"
+WEB_REPORT_PATH = ROOT / "doc" / "benchmarks" / "benchmarks.html"
+MD_REPORT_PATH = ROOT / "doc" / "benchmarks" / "benchmarks-archivers2.md"
+DEFAULT_REPORT = ROOT / "docs" / "benchmarks.html"
 
 
 def normalize_formats(formats: Collection[str] | None) -> tuple[str, ...]:
@@ -107,6 +128,16 @@ def normalize_formats(formats: Collection[str] | None) -> tuple[str, ...]:
         )
     selected = set(requested)
     return tuple(fmt for fmt in BENCHMARK_FORMATS if fmt in selected)
+
+
+@dataclass(frozen=True)
+class CommandInvocation:
+    """One external command, including optional standard input."""
+
+    command: list[str]
+    cwd: Path | None = None
+    input_data: bytes | None = None
+    interactive: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,10 +216,55 @@ class Result:
         return f"{self.operation}:{self.format_id}"
 
 
-def _set_command(result: Result, command: Sequence[str], cwd: Path | None) -> None:
-    """Record the exact command line for the current or failed iteration."""
-    result.commandline = shlex.join([str(part) for part in command])
+def redact_text(value: str, redactions: Sequence[str] = ()) -> str:
+    """Remove temporary passwords from logs, errors, and cached commands."""
+    for secret in redactions:
+        if secret:
+            value = value.replace(secret, "[redacted]")
+    return value
+
+
+def format_command(command: Sequence[str], redactions: Sequence[str] = ()) -> str:
+    """Render a shell command without exposing temporary credentials."""
+    rendered = shlex.join([str(part) for part in command])
+    return redact_text(rendered, redactions)
+
+
+def _set_command(
+    result: Result,
+    command: Sequence[str],
+    cwd: Path | None,
+    redactions: Sequence[str] = (),
+) -> None:
+    """Record the command line for the current or failed iteration."""
+    result.commandline = format_command(command, redactions)
     result.cwd = str(cwd) if cwd is not None else None
+
+
+def _set_command_sequence(
+    result: Result,
+    invocations: Sequence[CommandInvocation],
+    redactions: Sequence[str] = (),
+) -> None:
+    """Record every step of a multi-command creation or extraction case."""
+    result.commandline = " && ".join(
+        format_command(invocation.command, redactions) for invocation in invocations
+    )
+    cwd = next(
+        (invocation.cwd for invocation in invocations if invocation.cwd is not None),
+        None,
+    )
+    result.cwd = str(cwd) if cwd is not None else None
+
+
+def print_invocations(
+    invocations: Sequence[CommandInvocation], redactions: Sequence[str] = ()
+) -> None:
+    """Print each external command with temporary credentials redacted."""
+    for invocation in invocations:
+        print(
+            "Run command:", format_command(invocation.command, redactions), flush=True
+        )
 
 
 def _record_peak(result: Result, peak_rss_bytes: int | None) -> None:
@@ -369,12 +445,97 @@ class PeakRSSMonitor:
             self._error = error
 
 
+def _execute_interactive(
+    command: Sequence[str],
+    *,
+    cwd: Path | None,
+    timeout: float,
+    input_data: bytes | None,
+) -> subprocess.CompletedProcess[str]:
+    """Answer one hidden password prompt through a POSIX pseudo-terminal."""
+    if os.name != "posix":
+        raise RuntimeError("interactive password entry is only supported on POSIX")
+    if input_data is None:
+        raise ValueError("interactive password input is required")
+    master_fd, slave_fd = pty.openpty()
+    attributes = termios.tcgetattr(slave_fd)
+    attributes[3] &= ~termios.ECHO
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attributes)
+
+    def attach_controlling_terminal() -> None:
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+    try:
+        process = subprocess.Popen(
+            list(map(str, command)),
+            cwd=cwd,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+            preexec_fn=attach_controlling_terminal,
+            close_fds=True,
+        )
+    except OSError:
+        os.close(master_fd)
+        os.close(slave_fd)
+        raise
+    os.close(slave_fd)
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    password_sent = False
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                process.kill()
+                process.wait()
+                raise subprocess.TimeoutExpired(command, timeout, bytes(output))
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    output.extend(chunk)
+                    if not password_sent and b"password" in output.lower():
+                        os.write(master_fd, input_data)
+                        password_sent = True
+            if process.poll() is not None:
+                while True:
+                    ready, _, _ = select.select([master_fd], [], [], 0)
+                    if not ready:
+                        break
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                break
+        if not password_sent:
+            raise RuntimeError("command did not request its encryption password")
+        return subprocess.CompletedProcess(
+            list(map(str, command)),
+            process.wait(),
+            output.decode("utf-8", errors="replace"),
+        )
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master_fd)
+
+
 def _execute(
     command: Sequence[str],
     *,
     cwd: Path | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     task: str | None = None,
+    input_data: bytes | None = None,
+    interactive: bool = False,
 ) -> tuple[
     subprocess.CompletedProcess[str],
     int | None,
@@ -385,17 +546,25 @@ def _execute(
     monitor.start()
     heartbeat = _start_heartbeat(task)
     try:
-        completed = subprocess.run(
-            list(map(str, command)),
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            check=False,
-            timeout=timeout,
-        )
+        if interactive:
+            completed = _execute_interactive(
+                command, cwd=cwd, timeout=timeout, input_data=input_data
+            )
+        else:
+            options: dict[str, object] = {
+                "cwd": cwd,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "errors": "replace",
+                "check": False,
+                "timeout": timeout,
+            }
+            if input_data is None:
+                options["stdin"] = subprocess.DEVNULL
+            else:
+                options["input"] = input_data.decode("utf-8")
+            completed = subprocess.run(list(map(str, command)), **options)
     finally:
         _stop_heartbeat(heartbeat)
         peak_rss_bytes = monitor.stop()
@@ -403,6 +572,32 @@ def _execute(
         total_cpu_seconds=getattr(monitor, "total_cpu_seconds", None),
     )
     return completed, peak_rss_bytes, monitor.samples, totals
+
+
+def _offset_samples(
+    samples: Sequence[MonitorSample | tuple[float, int]], offset: float
+) -> list[MonitorSample | tuple[float, int]]:
+    """Place samples from a later command on the combined case timeline."""
+    adjusted: list[MonitorSample | tuple[float, int]] = []
+    for sample in samples:
+        if isinstance(sample, MonitorSample):
+            adjusted.append(
+                MonitorSample(
+                    sample.elapsed + offset, sample.rss_bytes, sample.cpu_percent
+                )
+            )
+        else:
+            elapsed, rss_bytes = sample
+            adjusted.append((elapsed + offset, rss_bytes))
+    return adjusted
+
+
+def _accumulate_totals(target: ProcessTotals | None, totals: ProcessTotals) -> None:
+    """Accumulate CPU time when one case contains multiple commands."""
+    if target is not None and totals.total_cpu_seconds is not None:
+        target.total_cpu_seconds = (
+            target.total_cpu_seconds or 0.0
+        ) + totals.total_cpu_seconds
 
 
 def run(
@@ -413,19 +608,28 @@ def run(
     task: str | None = None,
     memory_samples: list[MonitorSample | tuple[float, int]] | None = None,
     resource_totals: ProcessTotals | None = None,
+    input_data: bytes | None = None,
+    sample_offset: float = 0.0,
+    redactions: Sequence[str] = (),
+    interactive: bool = False,
 ) -> int | None:
     completed, peak_rss_bytes, samples, totals = _execute(
-        command, cwd=cwd, timeout=timeout, task=task
+        command,
+        cwd=cwd,
+        timeout=timeout,
+        task=task,
+        input_data=input_data,
+        interactive=interactive,
     )
     if memory_samples is not None:
-        memory_samples.extend(samples)
-    if resource_totals is not None:
-        resource_totals.total_cpu_seconds = totals.total_cpu_seconds
+        memory_samples.extend(_offset_samples(samples, sample_offset))
+    _accumulate_totals(resource_totals, totals)
     if completed.returncode:
         output = completed.stdout[-4000:]
-        raise RuntimeError(
+        message = (
             f"exit {completed.returncode}: {' '.join(map(str, command))}\n{output}"
         )
+        raise RuntimeError(redact_text(message, redactions))
     return peak_rss_bytes
 
 
@@ -499,14 +703,22 @@ class ResultCache:
         cache_base: Path | None = None,
         export_base: Path | None = None,
         zarc_only: bool = False,
+        encrypted: bool = False,
         commandline: str = "",
     ) -> ResultCache:
         archive = archive.resolve()
         archive_sha256 = file_sha256(archive)
+        selected_formats = normalize_formats(formats)
         cache_tools = {
             name: executable
             for name, executable in tools.items()
-            if not zarc_only or name == "zarc"
+            if not zarc_only
+            or name == "zarc"
+            or (
+                encrypted
+                and name == "openssl"
+                and any(fmt in selected_formats for fmt in TAR_FORMATS)
+            )
         }
         metadata = {
             "schema": RESULT_CACHE_SCHEMA,
@@ -515,8 +727,9 @@ class ResultCache:
             "archive_size": archive.stat().st_size,
             "repetitions": repetitions,
             "timeout": timeout,
-            "formats": normalize_formats(formats),
+            "formats": selected_formats,
             "zarc_only": zarc_only,
+            "encrypted": encrypted,
             "compression_levels": ZARC_COMPRESSION_LEVELS,
             "platform": platform.platform(),
             "cpu": platform.processor() or platform.machine(),
@@ -525,7 +738,8 @@ class ResultCache:
         }
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
         fingerprint = hashlib.sha256(encoded).hexdigest()[:16]
-        name = f"{safe_path_component(archive.stem)}-{fingerprint}"
+        mode = "encrypted" if encrypted else "plain"
+        name = f"{mode}-{safe_path_component(archive.stem)}-{fingerprint}"
         base = cache_base if cache_base is not None else Path.cwd()
         root = base / RESULT_CACHE_DIRECTORY / name
         cache = cls(root, export_base=export_base)
@@ -761,17 +975,21 @@ def _record_benchmark_failure(cache: ResultCache) -> Iterator[None]:
         raise
 
 
-def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
-    """Return regular-file paths and sizes without following directory symlinks."""
+def manifest_and_folders(
+    root: Path, *, progress_task: str | None = None
+) -> tuple[dict[str, int], int]:
+    """Return regular files and real subfolder count in one tree walk."""
     if not root.is_dir():
         raise ValueError(f"source tree is not a directory: {root}")
     files: dict[str, int] = {}
+    folders = 0
     started = time.monotonic()
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(directory)
         dirnames[:] = sorted(
             name for name in dirnames if not (current / name).is_symlink()
         )
+        folders += len(dirnames)
         for name in filenames:
             path = current / name
             if path.is_symlink():
@@ -785,7 +1003,17 @@ def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
                         file=sys.stderr,
                         flush=True,
                     )
-    return files
+    return files, folders
+
+
+def manifest(root: Path, *, progress_task: str | None = None) -> dict[str, int]:
+    """Return regular-file paths and sizes without following directory symlinks."""
+    return manifest_and_folders(root, progress_task=progress_task)[0]
+
+
+def count_folders(root: Path) -> int:
+    """Count real subfolders, excluding the root and directory symlinks."""
+    return manifest_and_folders(root)[1]
 
 
 def verify_tree(
@@ -842,9 +1070,15 @@ def create_command(
     *,
     creator: str = "native",
     source_archive: Path | None = None,
+    encrypted: bool = False,
+    password: str = "",
 ) -> tuple[list[str], Path | None]:
     parent = source.parent
     name = source.name
+    if encrypted and fmt in TAR_FORMATS:
+        raise RuntimeError("encrypted TAR cases require creation_commands")
+    if encrypted and not password:
+        raise ValueError("an encryption password is required")
     if creator == "zarc":
         creator = "zarc export" if fmt in ZARC_EXPORT_FORMATS else "zarc create"
     if creator == "zarc export":
@@ -862,6 +1096,8 @@ def create_command(
         ]
         if os.name == "nt":
             command.extend(["--collision", "rename"])
+        if encrypted:
+            command.append("--output-password-stdin")
         level = zarc_compression_level(fmt)
         if level is not None:
             command.extend(["--compression-level", str(level)])
@@ -871,6 +1107,10 @@ def create_command(
         if fmt not in BENCHMARK_FORMATS:
             raise ValueError(f"unsupported creation format: {fmt}")
         command = [tools["zarc"], "create", "--no-config", "--no-progress"]
+        if encrypted:
+            command.append("--password-stdin")
+            if fmt == "zar":
+                command.extend(["--aead", "aes-256-gcm"])
         level = zarc_compression_level(fmt)
         if level is not None:
             command.extend(["--compression-level", str(level)])
@@ -880,29 +1120,19 @@ def create_command(
         command = [tools["zip"], "-q", "-r", "-6"]
         if os.name != "nt":
             command.append("-y")
+        if encrypted:
+            command.append(f"-P{password}")
         return [*command, str(archive), name], parent
     if fmt == "7z":
-        return [
-            tools["7z"],
-            "a",
-            "-t7z",
-            "-mx=5",
-            "-bd",
-            "-snl",
-            str(archive),
-            name,
-        ], parent
+        command = [tools["7z"], "a", "-t7z", "-mx=5", "-bd", "-snl"]
+        if encrypted:
+            command.extend(["-mhe=on", f"-p{password}"])
+        return [*command, str(archive), name], parent
     if fmt == "rar":
-        return [
-            tools["rar"],
-            "a",
-            "-r",
-            "-idq",
-            "-m3",
-            "-ol",
-            str(archive),
-            name,
-        ], parent
+        command = [tools["rar"], "a", "-r", "-idq", "-m3", "-ol"]
+        if encrypted:
+            command.append(f"-hp{password}")
+        return [*command, str(archive), name], parent
     if fmt == "tar":
         return [tools["tar"], "-cf", str(archive), "-C", str(parent), name], None
     if fmt == "tar.gz":
@@ -910,15 +1140,142 @@ def create_command(
     if fmt == "tar.xz":
         return [tools["tar"], "-cJf", str(archive), "-C", str(parent), name], None
     if fmt == "zar":
-        return [
-            tools["zarc"],
-            "create",
-            "--no-config",
-            "--no-progress",
-            str(archive),
-            name,
-        ], parent
+        command = [tools["zarc"], "create", "--no-config", "--no-progress"]
+        if encrypted:
+            command.extend(["--password-stdin", "--aead", "aes-256-gcm"])
+        return [*command, str(archive), name], parent
     raise ValueError(f"unsupported creation format: {fmt}")
+
+
+def ensure_certificate(
+    tools: dict[str, str],
+    certificate: Path,
+    private_key: Path,
+    *,
+    timeout: float,
+) -> None:
+    """Create the temporary CMS recipient once per encrypted benchmark run."""
+    if certificate.is_file() and private_key.is_file():
+        return
+    run(
+        [
+            tools["openssl"],
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(private_key),
+            "-out",
+            str(certificate),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=zar-benchmark-temporary",
+        ],
+        timeout=timeout,
+        task="creating temporary OpenSSL certificate",
+    )
+
+
+def cms_encryption_command(
+    tools: dict[str, str], plain: Path, output: Path, certificate: Path
+) -> list[str]:
+    """Wrap a plain TAR variant in an OpenSSL CMS AES-256-GCM envelope."""
+    return [
+        tools["openssl"],
+        "cms",
+        "-encrypt",
+        "-binary",
+        "-stream",
+        "-aes-256-gcm",
+        "-in",
+        str(plain),
+        "-out",
+        str(output),
+        "-outform",
+        "DER",
+        str(certificate),
+    ]
+
+
+def cms_decryption_command(
+    tools: dict[str, str],
+    encrypted: Path,
+    plain: Path,
+    certificate: Path,
+    private_key: Path,
+) -> list[str]:
+    """Decrypt a CMS envelope before handing the plain TAR to an extractor."""
+    return [
+        tools["openssl"],
+        "cms",
+        "-decrypt",
+        "-binary",
+        "-in",
+        str(encrypted),
+        "-inform",
+        "DER",
+        "-recip",
+        str(certificate),
+        "-inkey",
+        str(private_key),
+        "-out",
+        str(plain),
+    ]
+
+
+def creation_commands(
+    fmt: str,
+    archive: Path,
+    source: Path,
+    tools: dict[str, str],
+    *,
+    creator: str = "native",
+    source_archive: Path | None = None,
+    encrypted: bool = False,
+    password: str = "",
+    certificate: Path | None = None,
+    private_key: Path | None = None,
+    temporary_directory: Path | None = None,
+) -> list[CommandInvocation]:
+    """Build one creation case, including the external TAR encryption step."""
+    if not encrypted:
+        command, cwd = create_command(
+            fmt, archive, source, tools, creator=creator, source_archive=source_archive
+        )
+        return [CommandInvocation(command, cwd)]
+    if fmt in TAR_FORMATS:
+        if certificate is None or private_key is None or temporary_directory is None:
+            raise RuntimeError(
+                "encrypted TAR requires a certificate and work directory"
+            )
+        plain = temporary_directory / f"plain-{archive.name.removesuffix('.cms')}"
+        command, cwd = create_command(
+            fmt, plain, source, tools, creator=creator, source_archive=source_archive
+        )
+        return [
+            CommandInvocation(command, cwd),
+            CommandInvocation(
+                cms_encryption_command(tools, plain, archive, certificate)
+            ),
+        ]
+
+    command, cwd = create_command(
+        fmt,
+        archive,
+        source,
+        tools,
+        creator=creator,
+        source_archive=source_archive,
+        encrypted=True,
+        password=password,
+    )
+    input_data: bytes | None = None
+    if creator.startswith("zarc") or fmt == "zar":
+        input_data = f"{password}\n".encode()
+    return [CommandInvocation(command, cwd, input_data)]
 
 
 def creation_specs(
@@ -958,35 +1315,57 @@ def creation_specs(
 
 
 def rar_extraction_command(
-    executable: str, archive: Path, destination: Path
+    executable: str,
+    archive: Path,
+    destination: Path,
+    *,
+    password: str | None = None,
 ) -> list[str]:
     """Extract RAR without prompts, including on repeated benchmark runs."""
-    return [
-        executable,
-        "x",
-        "-idq",
-        "-y",
-        "-o+",
-        str(archive),
-        f"{destination}{os.sep}",
-    ]
+    command = [executable, "x", "-idq", "-y", "-o+"]
+    if password is not None:
+        command.append(f"-p{password}")
+    return [*command, str(archive), f"{destination}{os.sep}"]
 
 
 def extraction_command(
-    fmt: str, archive: Path, destination: Path, tools: dict[str, str]
+    fmt: str,
+    archive: Path,
+    destination: Path,
+    tools: dict[str, str],
+    *,
+    encrypted: bool = False,
+    password: str = "",
 ) -> tuple[list[str], Path | None]:
+    if encrypted and fmt in TAR_FORMATS:
+        raise RuntimeError("encrypted TAR cases require extraction_commands_for_tool")
+    if encrypted and not password:
+        raise ValueError("an encryption password is required")
     if fmt == "zip":
-        return [tools["unzip"], "-q", "-o", str(archive), "-d", str(destination)], None
+        command = [tools["unzip"], "-q", "-o"]
+        if encrypted:
+            command.append(f"-P{password}")
+        return [*command, str(archive), "-d", str(destination)], None
     if fmt == "7z":
-        return [tools["7z"], "x", "-bd", "-y", f"-o{destination}", str(archive)], None
-    if fmt in ("tar", "tar.gz", "tar.xz"):
+        command = [tools["7z"], "x", "-bd", "-y", f"-o{destination}"]
+        if encrypted:
+            command.append(f"-p{password}")
+        return [*command, str(archive)], None
+    if fmt in TAR_FORMATS:
         flag = "-xf" if fmt == "tar" else "-xzf" if fmt == "tar.gz" else "-xJf"
         return [tools["tar"], flag, str(archive), "-C", str(destination)], None
     if fmt == "rar":
         rar = tools.get("unrar") or tools["rar"]
-        return rar_extraction_command(rar, archive, destination), None
+        return (
+            rar_extraction_command(
+                rar, archive, destination, password=password if encrypted else None
+            ),
+            None,
+        )
     if fmt == "zar":
         command = [tools["zarc"], "extract", "--no-config", "--no-progress"]
+        if encrypted:
+            command.append("--password-stdin")
         if os.name == "nt":
             command.extend(["--collision", "rename"])
         command.extend(["--output", str(destination), str(archive)])
@@ -1001,23 +1380,89 @@ def extraction_command_for_tool(
     archive: Path,
     destination: Path,
     tools: dict[str, str],
+    *,
+    encrypted: bool = False,
+    password: str = "",
 ) -> tuple[list[str], Path | None]:
     """Build an extraction command that matches the displayed tool label."""
+    if encrypted and fmt in TAR_FORMATS:
+        raise RuntimeError("encrypted TAR cases require extraction_commands_for_tool")
+    if encrypted and not password:
+        raise ValueError("an encryption password is required")
     if label == "zarc":
-        return extraction_command("zar", archive, destination, tools)
+        command, cwd = extraction_command("zar", archive, destination, tools)
+        if encrypted:
+            command.append("--rar-password" if fmt == "rar" else "--password-stdin")
+        return command, cwd
     if label == "unzip (zip fallback)":
-        return [
-            executable,
-            "-q",
-            "-o",
-            str(archive),
-            "-d",
-            str(destination),
-        ], None
-    command, cwd = extraction_command(fmt, archive, destination, tools)
+        command = [executable, "-q", "-o"]
+        if encrypted:
+            command.append(f"-P{password}")
+        return [*command, str(archive), "-d", str(destination)], None
+    command, cwd = extraction_command(
+        fmt, archive, destination, tools, encrypted=encrypted, password=password
+    )
     if fmt == "rar":
-        command = rar_extraction_command(executable, archive, destination)
+        command = rar_extraction_command(
+            executable, archive, destination, password=password if encrypted else None
+        )
     return command, cwd
+
+
+def extraction_commands_for_tool(
+    fmt: str,
+    label: str,
+    executable: str,
+    archive: Path,
+    destination: Path,
+    tools: dict[str, str],
+    *,
+    encrypted: bool = False,
+    password: str = "",
+    certificate: Path | None = None,
+    private_key: Path | None = None,
+    temporary_directory: Path | None = None,
+) -> tuple[list[CommandInvocation], list[Path]]:
+    """Build extraction steps and return temporary plain files to clean up."""
+    if not encrypted:
+        command, cwd = extraction_command_for_tool(
+            fmt, label, executable, archive, destination, tools
+        )
+        return [CommandInvocation(command, cwd)], []
+    if fmt in TAR_FORMATS:
+        if certificate is None or private_key is None or temporary_directory is None:
+            raise RuntimeError(
+                "encrypted TAR requires a certificate and work directory"
+            )
+        plain = temporary_directory / (
+            f"decrypted-{destination.name}-{archive.name.removesuffix('.cms')}"
+        )
+        command, cwd = extraction_command_for_tool(
+            fmt, label, executable, plain, destination, tools
+        )
+        return [
+            CommandInvocation(
+                cms_decryption_command(tools, archive, plain, certificate, private_key)
+            ),
+            CommandInvocation(command, cwd),
+        ], [plain]
+
+    command, cwd = extraction_command_for_tool(
+        fmt,
+        label,
+        executable,
+        archive,
+        destination,
+        tools,
+        encrypted=True,
+        password=password,
+    )
+    input_data: bytes | None = None
+    interactive = False
+    if label == "zarc":
+        input_data = f"{password}\n".encode()
+        interactive = fmt == "rar"
+    return [CommandInvocation(command, cwd, input_data, interactive)], []
 
 
 def extraction_tools(
@@ -1052,18 +1497,21 @@ def run_7z_extract(
     command: list[str],
     *,
     expected_link_warnings: int,
+    cwd: Path | None = None,
     task: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     memory_samples: list[MonitorSample | tuple[float, int]] | None = None,
     resource_totals: ProcessTotals | None = None,
+    input_data: bytes | None = None,
+    sample_offset: float = 0.0,
+    redactions: Sequence[str] = (),
 ) -> int | None:
     completed, peak_rss_bytes, samples, totals = _execute(
-        command, timeout=timeout, task=task
+        command, cwd=cwd, timeout=timeout, task=task, input_data=input_data
     )
     if memory_samples is not None:
-        memory_samples.extend(samples)
-    if resource_totals is not None:
-        resource_totals.total_cpu_seconds = totals.total_cpu_seconds
+        memory_samples.extend(_offset_samples(samples, sample_offset))
+    _accumulate_totals(resource_totals, totals)
     if completed.returncode == 0:
         return peak_rss_bytes
     warnings = [
@@ -1082,15 +1530,60 @@ def run_7z_extract(
         and f"Sub items Errors: {len(warnings)}" in completed.stdout
     ):
         return peak_rss_bytes
-    raise RuntimeError(
+    message = (
         f"7z extraction exited {completed.returncode}: {' '.join(command)}\n"
         f"{completed.stdout[-4000:]}"
     )
+    raise RuntimeError(redact_text(message, redactions))
+
+
+def run_invocations(
+    invocations: Sequence[CommandInvocation],
+    *,
+    timeout: float,
+    task: str | None,
+    memory_samples: list[MonitorSample | tuple[float, int]],
+    resource_totals: ProcessTotals,
+    redactions: Sequence[str] = (),
+    runner: Callable[..., int | None] | None = None,
+    expected_link_warnings: int | None = None,
+) -> tuple[float, int | None]:
+    """Run one case's commands and return combined wall time and peak RSS."""
+    selected_runner = runner or run
+    started = time.perf_counter()
+    sample_offset = 0.0
+    peak_rss_bytes: int | None = None
+    for index, invocation in enumerate(invocations):
+        command_started = time.perf_counter()
+        step_task = (
+            f"{task} (step {index + 1}/{len(invocations)})"
+            if task is not None and len(invocations) > 1
+            else task
+        )
+        kwargs: dict[str, object] = {
+            "cwd": invocation.cwd,
+            "timeout": timeout,
+            "task": step_task,
+            "memory_samples": memory_samples,
+            "resource_totals": resource_totals,
+            "input_data": invocation.input_data,
+            "sample_offset": sample_offset,
+            "redactions": redactions,
+        }
+        if expected_link_warnings is not None:
+            kwargs["expected_link_warnings"] = expected_link_warnings
+        if invocation.interactive:
+            kwargs["interactive"] = True
+        current_peak = selected_runner(invocation.command, **kwargs)
+        if current_peak is not None:
+            peak_rss_bytes = max(peak_rss_bytes or 0, current_peak)
+        sample_offset += time.perf_counter() - command_started
+    return time.perf_counter() - started, peak_rss_bytes
 
 
 def locate_tools(zarc: str | None = None) -> dict[str, str]:
     tools: dict[str, str] = {}
-    for name in ("zip", "unzip", "7z", "tar", "rar", "unrar"):
+    for name in ("zip", "unzip", "7z", "tar", "rar", "unrar", "openssl"):
         found = shutil.which(name)
         if found:
             tools[name] = found
@@ -1106,19 +1599,26 @@ def locate_tools(zarc: str | None = None) -> dict[str, str]:
 
 
 def required_tools(
-    formats: Collection[str] | None = None, *, zarc_only: bool = False
+    formats: Collection[str] | None = None,
+    *,
+    zarc_only: bool = False,
+    encrypted: bool = False,
 ) -> tuple[str, ...]:
     """Return utilities needed by the selected formats, in preflight order."""
     selected = normalize_formats(formats)
     required = ["zarc"]
     if zarc_only:
+        if encrypted and any(fmt in selected for fmt in TAR_FORMATS):
+            required.append("openssl")
         return tuple(required)
     if "zip" in selected:
         required.extend(("zip", "unzip"))
     if "7z" in selected:
         required.append("7z")
-    if any(fmt in selected for fmt in ("tar", "tar.gz", "tar.xz")):
+    if any(fmt in selected for fmt in TAR_FORMATS):
         required.append("tar")
+        if encrypted:
+            required.append("openssl")
     # RAR's `x` command also extracts, so a separate unrar executable is optional.
     if "rar" in selected:
         required.append("rar")
@@ -1130,13 +1630,39 @@ def missing_tools(
     formats: Collection[str] | None = None,
     *,
     zarc_only: bool = False,
+    encrypted: bool = False,
 ) -> list[str]:
     """Check all requested archiver utilities before touching the benchmark data."""
     return [
         name
-        for name in required_tools(formats, zarc_only=zarc_only)
+        for name in required_tools(formats, zarc_only=zarc_only, encrypted=encrypted)
         if name not in tools
     ]
+
+
+def require_benchmark_tools(
+    tools: dict[str, str],
+    formats: Collection[str],
+    *,
+    zarc_only: bool,
+    encrypted: bool,
+) -> None:
+    """Fail before any benchmark work when required utilities are absent."""
+    absent = missing_tools(tools, formats, zarc_only=zarc_only, encrypted=encrypted)
+    if not absent:
+        return
+    formatted = "\n".join(f"  - {name}" for name in absent)
+    message = (
+        "Missing required benchmark tools (no benchmarks were started):\n"
+        f"{formatted}\n"
+        "Install the missing tools and rerun."
+    )
+    if "rar" in formats and not zarc_only:
+        message += (
+            " rar can also extract RAR archives; "
+            "unrar is an optional preferred extractor."
+        )
+    raise RuntimeError(message)
 
 
 def tool_version(executable: str, args: Sequence[str]) -> str:
@@ -1379,17 +1905,27 @@ def testdata_information(
     archive: Path,
     source_manifest: dict[str, int],
     archive_sha256: str | None = None,
+    *,
+    source_folders: int | None = None,
+    encrypted: bool = False,
 ) -> dict[str, object]:
     """Return a content-addressed identity and details for the used testdata."""
     archive = archive.resolve()
     digest = archive_sha256 or file_sha256(archive)
+    testdata_id = digest[:16]
+    name = archive.name
+    if encrypted:
+        testdata_id = hashlib.sha256(f"{digest}:encrypted".encode()).hexdigest()[:16]
+        name = f"{name} (encrypted)"
     return {
-        "id": digest[:16],
-        "name": archive.name,
+        "id": testdata_id,
+        "name": name,
         "archive": str(archive),
         "archiveBytes": archive.stat().st_size,
         "sha256": digest,
         "sourceFiles": len(source_manifest),
+        "sourceFolders": source_folders,
+        "encrypted": encrypted,
     }
 
 
@@ -1398,10 +1934,11 @@ def used_tool_information(
     formats: Collection[str] | None,
     *,
     zarc_only: bool = False,
+    encrypted: bool = False,
 ) -> dict[str, object]:
     """Return paths and versions for tools used by the selected formats."""
     selected = normalize_formats(formats)
-    names = set(required_tools(selected, zarc_only=zarc_only))
+    names = set(required_tools(selected, zarc_only=zarc_only, encrypted=encrypted))
     if not zarc_only and "rar" in selected and "unrar" in tools:
         names.add("unrar")
     return tool_cache_metadata(
@@ -1884,6 +2421,7 @@ def interactive_web_report(
         }
     )
     current_testdata.setdefault("sourceFiles", None)
+    current_testdata.setdefault("sourceFolders", None)
     testdata_id = str(current_testdata.get("id", "default"))
     current_machine = dict(machine or machine_information((Path.cwd(),)))
     machine_id = str(current_machine.get("id", "default"))
@@ -1987,7 +2525,7 @@ header::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 5px;
 .eyebrow { margin: 0 0 6px; color: var(--accent); font-size: 11px; font-weight: 750; letter-spacing: 0.13em; text-transform: uppercase; }
 .report-badge { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border: 1px solid var(--border); border-radius: 999px; background: var(--input); color: var(--muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
 .live-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.13); animation: pulse 2.4s ease-in-out infinite; }
-h1 { margin: 0; max-width: 24ch; font-size: clamp(1.65rem, 3vw, 2.35rem); line-height: 1.12; letter-spacing: -0.035em; }
+h1 { margin: 0; max-width: 48ch; font-size: clamp(1.65rem, 3vw, 2.35rem); line-height: 1.12; letter-spacing: -0.035em; }
 h2 { margin: 26px 0 12px; font-size: 20px; line-height: 1.25; letter-spacing: -0.02em; }
 h3 { display: flex; align-items: center; gap: 9px; margin: 0 0 6px; font-size: 15px; line-height: 1.3; }
 h3::before { content: ""; flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 0 0 4px var(--accent-soft); }
@@ -2844,8 +3382,10 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     if (testdata && machine) {
       const files = testdata.sourceFiles === null || testdata.sourceFiles === undefined
         ? '' : ` · ${testdata.sourceFiles} files`;
+      const folders = testdata.sourceFolders === null || testdata.sourceFolders === undefined
+        ? '' : ` · ${testdata.sourceFolders} ${testdata.sourceFolders === 1 ? 'folder' : 'folders'}`;
       const osName = machine.os && machine.os.pretty_name ? machine.os.pretty_name : machine.label;
-      runSubtitle.textContent = `${testdata.name || testdata.id} · ${formatBytes(testdata.sourceBytes)} source${files} · ${osName}`;
+      runSubtitle.textContent = `${testdata.name || testdata.id} · ${formatBytes(testdata.sourceBytes)} source${files}${folders} · ${osName}`;
       const formatLabel = currentFormat === 'all' ? 'All archive types' : currentFormat;
       summary.textContent = `${testdata.name || testdata.id} · ${formatLabel}: ${creations} creation and ${extractions} extraction results`;
     } else {
@@ -3036,6 +3576,7 @@ def markdown_report(
         "tar": ["--version"],
         "rar": [],
         "unrar": [],
+        "openssl": ["version"],
     }
     for name in version_specs:
         if zarc_only and name != "zarc":
@@ -3176,18 +3717,27 @@ def write_benchmark_reports(
     zarc_only: bool = False,
     archive_sha256: str | None = None,
     machine_paths: Sequence[Path] | None = None,
-) -> tuple[Path, Path]:
+    source_folders: int | None = None,
+    encrypted: bool = False,
+) -> tuple[Path, Path, Path]:
     """Write Markdown/SVG and merge the fixed-name interactive HTML report."""
-    chart_path = report.with_suffix(".svg")
-    web_path = report.parent / WEB_REPORT_FILENAME
+    md_path = MD_REPORT_PATH
+    chart_path = md_path.with_suffix(".svg")
+    web_path = report
     report.parent.mkdir(parents=True, exist_ok=True)
-    chart_path.write_text(
-        svg_chart(create_results, extract_results, sum(source_manifest.values())),
-        encoding="utf-8",
-    )
     machine = machine_information([*(machine_paths or ()), archive, report.parent])
-    testdata = testdata_information(archive, source_manifest, archive_sha256)
-    tool_information = used_tool_information(tools, formats, zarc_only=zarc_only)
+    if source_folders is None and source.is_dir():
+        source_folders = count_folders(source)
+    testdata = testdata_information(
+        archive,
+        source_manifest,
+        archive_sha256,
+        source_folders=source_folders,
+        encrypted=encrypted,
+    )
+    tool_information = used_tool_information(
+        tools, formats, zarc_only=zarc_only, encrypted=encrypted
+    )
     web_path.write_text(
         interactive_web_report(
             create_results,
@@ -3200,22 +3750,26 @@ def write_benchmark_reports(
         ),
         encoding="utf-8",
     )
-    report.write_text(
-        markdown_report(
-            archive,
-            source,
-            source_manifest,
-            create_results,
-            extract_results,
-            tools,
-            repetitions,
-            chart_path=chart_path,
-            web_path=web_path,
-            zarc_only=zarc_only,
-        ),
-        encoding="utf-8",
-    )
-    return chart_path, web_path
+    # md_path.write_text(
+    #    markdown_report(
+    #        archive,
+    #        source,
+    #        source_manifest,
+    #        create_results,
+    #        extract_results,
+    #        tools,
+    #        repetitions,
+    #        chart_path=chart_path,
+    #        web_path=web_path,
+    #        zarc_only=zarc_only,
+    #    ),
+    #    encoding="utf-8",
+    # )
+    # chart_path.write_text(
+    #    svg_chart(create_results, extract_results, sum(source_manifest.values())),
+    #    encoding="utf-8",
+    # )
+    return web_path, md_path, chart_path
 
 
 def benchmark_temporary_directory(
@@ -3240,26 +3794,39 @@ def benchmark(
     extract_base: Path | None = None,
     export_base: Path | None = None,
     zarc_only: bool = False,
+    encrypted: bool = False,
+    include_encrypted: bool = False,
     commandline: str | None = None,
 ) -> int:
+    if include_encrypted:
+        selected = normalize_formats(formats)
+        require_benchmark_tools(
+            locate_tools(zarc), selected, zarc_only=zarc_only, encrypted=True
+        )
+        options = {
+            "timeout": timeout,
+            "formats": formats,
+            "keep_cache": keep_cache,
+            "cache_base": cache_base,
+            "extract_base": extract_base,
+            "export_base": export_base,
+            "zarc_only": zarc_only,
+            "commandline": commandline,
+        }
+        plain_status = benchmark(
+            archive, zarc, report, repetitions, encrypted=False, **options
+        )
+        encrypted_status = benchmark(
+            archive, zarc, report, repetitions, encrypted=True, **options
+        )
+        return plain_status | encrypted_status
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
     selected_formats = normalize_formats(formats)
     tools = locate_tools(zarc)
-    absent = missing_tools(tools, selected_formats, zarc_only=zarc_only)
-    if absent:
-        formatted = "\n".join(f"  - {name}" for name in absent)
-        message = (
-            "Missing required benchmark tools (no benchmarks were started):\n"
-            f"{formatted}\n"
-            "Install the missing tools and rerun."
-        )
-        if "rar" in selected_formats and not zarc_only:
-            message += (
-                " rar can also extract RAR archives; "
-                "unrar is an optional preferred extractor."
-            )
-        raise RuntimeError(message)
+    require_benchmark_tools(
+        tools, selected_formats, zarc_only=zarc_only, encrypted=encrypted
+    )
     if not archive.is_file():
         raise FileNotFoundError(f"source ZAR does not exist: {archive}")
 
@@ -3272,6 +3839,7 @@ def benchmark(
         cache_base=cache_base,
         export_base=export_base,
         zarc_only=zarc_only,
+        encrypted=encrypted,
         commandline=commandline or shlex.join([sys.executable, *sys.argv]),
     )
 
@@ -3296,6 +3864,14 @@ def benchmark(
         benchmark_temporary_directory(extract_base) as temporary,
     ):
         work = Path(temporary)
+        password = random_secrets.token_urlsafe(24) if encrypted else ""
+        redactions = (password,) if password else ()
+        certificate = work / "benchmark-cert.pem"
+        private_key = work / "benchmark-key.pem"
+
+        def case_format(fmt: str) -> str:
+            return f"{fmt} (encrypted)" if encrypted else fmt
+
         specs = {
             (fmt, tool_name): (command_format, required)
             for fmt, tool_name, command_format, required in creation_specs(
@@ -3314,7 +3890,9 @@ def benchmark(
         ) -> tuple[Result, Path | None, bool]:
             """Run one creation case and report whether its output is usable."""
             command_format, required = specs[(fmt, tool_name)]
-            result = Result("create", fmt, tool_name)
+            result = Result("create", case_format(fmt), tool_name)
+            if encrypted and command_format in TAR_FORMATS:
+                required = [*required, "openssl"]
             missing = [name for name in required if name not in tools]
             if missing:
                 result.status = "skipped"
@@ -3330,7 +3908,11 @@ def benchmark(
                 if tool_name.startswith("native:")
                 else safe_path_component(tool_name)
             )
-            output = cache.archive(f"source-{creator_filename}.{fmt}")
+            mode_prefix = "encrypted-" if encrypted else ""
+            cms_suffix = ".cms" if encrypted and command_format in TAR_FORMATS else ""
+            output = cache.archive(
+                f"{mode_prefix}source-{creator_filename}.{command_format}{cms_suffix}"
+            )
             zarc_export = tool_name == "zarc export"
             cached = load_cached(result)
             if cached is not None:
@@ -3366,6 +3948,8 @@ def benchmark(
                 f"{fmt} with {tool_name} ({repetitions} iteration{'s' if repetitions != 1 else ''})",
             )
             try:
+                if encrypted and command_format in TAR_FORMATS:
+                    ensure_certificate(tools, certificate, private_key, timeout=timeout)
                 for iteration in range(repetitions):
                     report_progress(
                         phase,
@@ -3376,28 +3960,42 @@ def benchmark(
                     # Export exercises its overwrite policy; other creators need a clean path.
                     if not zarc_export:
                         output.unlink(missing_ok=True)
-                    command, cwd = create_command(
-                        command_format,
-                        output,
-                        source,
-                        tools,
-                        creator=tool_name if tool_name.startswith("zarc") else "native",
-                        source_archive=archive,
+                    temporary_files = (
+                        [work / f"plain-{output.name.removesuffix('.cms')}"]
+                        if encrypted and command_format in TAR_FORMATS
+                        else []
                     )
-                    _set_command(result, command, cwd)
-                    print("Run command:", " ".join(command), flush=True)
-                    start = time.perf_counter()
-                    iteration_memory: list[MonitorSample | tuple[float, int]] = []
-                    iteration_totals = ProcessTotals()
-                    peak_rss_bytes = run(
-                        command,
-                        cwd=cwd,
-                        timeout=timeout,
-                        task=f"creating {fmt} with {tool_name} ({iteration + 1}/{repetitions})",
-                        memory_samples=iteration_memory,
-                        resource_totals=iteration_totals,
-                    )
-                    elapsed = time.perf_counter() - start
+                    try:
+                        invocations = creation_commands(
+                            command_format,
+                            output,
+                            source,
+                            tools,
+                            creator=(
+                                tool_name if tool_name.startswith("zarc") else "native"
+                            ),
+                            source_archive=archive,
+                            encrypted=encrypted,
+                            password=password,
+                            certificate=certificate,
+                            private_key=private_key,
+                            temporary_directory=work,
+                        )
+                        _set_command_sequence(result, invocations, redactions)
+                        print_invocations(invocations, redactions)
+                        iteration_memory: list[MonitorSample | tuple[float, int]] = []
+                        iteration_totals = ProcessTotals()
+                        elapsed, peak_rss_bytes = run_invocations(
+                            invocations,
+                            timeout=timeout,
+                            task=f"creating {case_format(fmt)} with {tool_name} ({iteration + 1}/{repetitions})",
+                            memory_samples=iteration_memory,
+                            resource_totals=iteration_totals,
+                            redactions=redactions,
+                        )
+                    finally:
+                        for path in temporary_files:
+                            path.unlink(missing_ok=True)
                     result.seconds.append(elapsed)
                     _record_memory(
                         result,
@@ -3414,10 +4012,15 @@ def benchmark(
                     )
                 result.status = "ok"
                 result.archive_bytes = output.stat().st_size
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                subprocess.TimeoutExpired,
+            ) as error:
                 _discard_archive(cache, output)
                 result.status = "failed"
-                result.detail = str(error)
+                result.detail = redact_text(str(error), redactions)
             record(create_results, result)
             summary = result.status.upper()
             if result.median is not None:
@@ -3447,10 +4050,20 @@ def benchmark(
             )
             result = Result(
                 "extract",
-                result_format,
+                case_format(result_format),
                 label,
                 archive_bytes=input_archive.stat().st_size,
             )
+            if encrypted and fmt == "rar" and label == "zarc" and os.name != "posix":
+                result.status = "skipped"
+                result.detail = (
+                    "zarc RAR source-password prompts require a POSIX terminal"
+                )
+                record(extract_results, result)
+                report_progress(
+                    "extract", index, total, f"{fmt}/{label}: SKIPPED ({result.detail})"
+                )
+                return
             cached = load_cached(result)
             if cached is not None:
                 extract_results.append(cached)
@@ -3483,6 +4096,7 @@ def benchmark(
                             f"{safe_path_component(label)}-{iteration}"
                         )
                     )
+                    temporary_files: list[Path] = []
                     try:
                         shutil.rmtree(destination, ignore_errors=True)
                         destination.mkdir(parents=True)
@@ -3491,34 +4105,37 @@ def benchmark(
                             sum(expected.values()) + DISK_SPACE_MARGIN_BYTES,
                             f"{fmt}/{label} extraction",
                         )
-                        command, cwd = extraction_command_for_tool(
-                            fmt, label, executable, input_archive, destination, tools
+                        invocations, temporary_files = extraction_commands_for_tool(
+                            fmt,
+                            label,
+                            executable,
+                            input_archive,
+                            destination,
+                            tools,
+                            encrypted=encrypted,
+                            password=password,
+                            certificate=certificate,
+                            private_key=private_key,
+                            temporary_directory=work,
                         )
-                        _set_command(result, command, cwd)
-                        print("Run command:", " ".join(command), flush=True)
-                        start = time.perf_counter()
-                        task = f"extracting {fmt} with {label} ({iteration + 1}/{repetitions})"
+                        _set_command_sequence(result, invocations, redactions)
+                        print_invocations(invocations, redactions)
+                        task = f"extracting {case_format(fmt)} with {label} ({iteration + 1}/{repetitions})"
                         iteration_memory: list[MonitorSample | tuple[float, int]] = []
                         iteration_totals = ProcessTotals()
-                        if fmt == "7z" and label == "7z":
-                            peak_rss_bytes = run_7z_extract(
-                                command,
-                                expected_link_warnings=expected_link_warnings,
-                                task=task,
-                                timeout=timeout,
-                                memory_samples=iteration_memory,
-                                resource_totals=iteration_totals,
-                            )
-                        else:
-                            peak_rss_bytes = run(
-                                command,
-                                cwd=cwd,
-                                timeout=timeout,
-                                task=task,
-                                memory_samples=iteration_memory,
-                                resource_totals=iteration_totals,
-                            )
-                        elapsed = time.perf_counter() - start
+                        special_7z = fmt == "7z" and label == "7z"
+                        elapsed, peak_rss_bytes = run_invocations(
+                            invocations,
+                            timeout=timeout,
+                            task=task,
+                            memory_samples=iteration_memory,
+                            resource_totals=iteration_totals,
+                            redactions=redactions,
+                            runner=run_7z_extract if special_7z else run,
+                            expected_link_warnings=(
+                                expected_link_warnings if special_7z else None
+                            ),
+                        )
                         result.seconds.append(elapsed)
                         _record_memory(
                             result,
@@ -3539,6 +4156,8 @@ def benchmark(
                             f"{fmt}/{label} iteration {iteration + 1}: {elapsed:.3f} s; verified",
                         )
                     finally:
+                        for path in temporary_files:
+                            path.unlink(missing_ok=True)
                         if destination.exists():
                             shutil.rmtree(destination)
                 result.status = "ok"
@@ -3549,7 +4168,7 @@ def benchmark(
                 ValueError,
             ) as error:
                 result.status = "failed"
-                result.detail = str(error)
+                result.detail = redact_text(str(error), redactions)
             record(extract_results, result)
             summary = result.status.upper()
             if result.median is not None:
@@ -3562,7 +4181,7 @@ def benchmark(
         # cases; additional measured repetitions are verified and removed at once.
         source_extract = work / "source"
         source_result = Result(
-            "extract", "zar", "zarc", archive_bytes=archive.stat().st_size
+            "extract", case_format("zar"), "zarc", archive_bytes=archive.stat().st_size
         )
         source_case_enabled = "zar" in selected_formats
         cached_source = load_cached(source_result) if source_case_enabled else None
@@ -3571,6 +4190,7 @@ def benchmark(
         measure_source = source_case_enabled and cached_source is None
         source_iterations = repetitions if measure_source else 1
         expected: dict[str, int] = {}
+        expected_folders = 0
         expected_link_warnings = 0
         source = source_extract
         try:
@@ -3608,7 +4228,7 @@ def benchmark(
                     elapsed = time.perf_counter() - start
                     if iteration == 0:
                         source = source_root(destination)
-                        expected = manifest(
+                        expected, expected_folders = manifest_and_folders(
                             source, progress_task="building source manifest"
                         )
                         expected_link_warnings = count_symlinks(source)
@@ -3616,6 +4236,7 @@ def benchmark(
                             raise RuntimeError("source ZAR extracted no regular files")
                         print(
                             f"  source ready: {len(expected):,} regular files, "
+                            f"{expected_folders:,} folders, "
                             f"{sum(expected.values()) / MIB:.1f} MiB, "
                             f"{expected_link_warnings:,} symlinks",
                             file=sys.stderr,
@@ -3752,10 +4373,8 @@ def benchmark(
             if output is not None:
                 _discard_archive(cache, output)
 
-        report_progress(
-            "report", 1, 1, f"write results, SVG, and web report to {report}"
-        )
-        chart_path, web_path = write_benchmark_reports(
+        report_progress("report", 1, 1, f"write interactive web report to {report}")
+        web_path, md_path, chart_path = write_benchmark_reports(
             report,
             archive,
             source,
@@ -3768,6 +4387,8 @@ def benchmark(
             zarc_only=zarc_only,
             archive_sha256=cache.archive_sha256,
             machine_paths=(archive, report.parent, cache.root, cache.archives, work),
+            source_folders=expected_folders,
+            encrypted=encrypted,
         )
         failure_reason = "\n".join(
             f"{cache.identity(result)}: {result.detail or 'No failure reason recorded.'}"
@@ -3776,7 +4397,6 @@ def benchmark(
         )
         cache.store_run("failed" if failure_reason else "ok", failure_reason)
         finish_result_cache(cache, keep=keep_cache, failed=bool(failure_reason))
-        print(f"Chart written to {chart_path}", flush=True)
         print(f"Web report written to {web_path}", flush=True)
 
     failures = sum(
@@ -3799,19 +4419,28 @@ def benchmark(
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     invocation = shlex.join([sys.executable, sys.argv[0], *arguments])
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--archive",
+        "--archives",
         type=Path,
-        default=DEFAULT_ARCHIVE,
-        help="source ZAR archive (default: %(default)s)",
+        nargs="+",
+        default=DEFAULT_ARCHIVES,
+        metavar="ZAR",
+        help=(
+            "source ZAR archives (default: "
+            + ", ".join(f"{name}.zar" for name in DEFAULT_ARCHIVE_NAMES)
+            + ")"
+        ),
     )
     parser.add_argument(
         "--zarc",
         help="zarc executable (default: repository target/release, target/debug, then PATH)",
     )
     parser.add_argument(
-        "--report", type=Path, default=DEFAULT_REPORT, help="Markdown report path"
+        "--report",
+        type=Path,
+        default=DEFAULT_REPORT,
+        help="interactive HTML report path",
     )
     parser.add_argument(
         "--iterations",
@@ -3901,10 +4530,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     tools = locate_tools(args.zarc)
-    absent = missing_tools(tools, selected_formats, zarc_only=args.zarc_only)
+    absent = missing_tools(
+        tools, selected_formats, zarc_only=args.zarc_only, encrypted=True
+    )
     print("Benchmark tool preflight:", flush=True)
-    required = required_tools(selected_formats, zarc_only=args.zarc_only)
-    for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar"):
+    required = required_tools(
+        selected_formats, zarc_only=args.zarc_only, encrypted=True
+    )
+    for name in ("zarc", "zip", "unzip", "7z", "tar", "rar", "unrar", "openssl"):
         if name == "unrar":
             if "rar" not in selected_formats or args.zarc_only:
                 continue
@@ -3935,26 +4568,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         started = time.monotonic()
-        rc = benchmark(
-            args.archive.resolve(),
-            args.zarc,
-            args.report.resolve(),
-            args.iterations,
-            timeout=args.timeout,
-            formats=selected_formats,
-            zarc_only=args.zarc_only,
-            keep_cache=args.keep_cache,
-            cache_base=(
-                args.cache_base.resolve() if args.cache_base is not None else None
-            ),
-            extract_base=(
-                args.extract_base.resolve() if args.extract_base is not None else None
-            ),
-            export_base=(
-                args.export_base.resolve() if args.export_base is not None else None
-            ),
-            commandline=invocation,
-        )
+        rc = 0
+        for archive in args.archives:
+            print(f"Benchmark archive: {archive}", flush=True)
+            rc |= benchmark(
+                archive.resolve(),
+                args.zarc,
+                args.report.resolve(),
+                args.iterations,
+                timeout=args.timeout,
+                formats=selected_formats,
+                zarc_only=args.zarc_only,
+                include_encrypted=True,
+                keep_cache=args.keep_cache,
+                cache_base=(
+                    args.cache_base.resolve() if args.cache_base is not None else None
+                ),
+                extract_base=(
+                    args.extract_base.resolve()
+                    if args.extract_base is not None
+                    else None
+                ),
+                export_base=(
+                    args.export_base.resolve() if args.export_base is not None else None
+                ),
+                commandline=invocation,
+            )
         elapsed = time.monotonic() - started
         print(f"Benchmark finished after (rc={rc}): {elapsed:.2f} seconds", flush=True)
         return rc
