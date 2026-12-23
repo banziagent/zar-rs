@@ -18,6 +18,31 @@ language bindings.
   [user guide](../doc/user-guide.md#supported-import-formats).
 - Streaming APIs for regular files and lower-level format and framing types.
 
+### Cargo features
+
+The [`Cargo.toml`](./Cargo.toml) feature list controls optional functionality.
+No optional features are enabled by default (`default = []`); plain ZAR creation,
+inspection, and extraction remain available.
+
+| Feature | Description |
+| --- | --- |
+| `default` | Empty feature set; no optional functionality is enabled. |
+| `foreign-archives` | Enables foreign archive import and extraction for ZIP, 7z, RAR, ISO 9660, TAR-family, and supported standalone compressed files. Also enables creation and export to ZIP, 7z, RAR5, and TAR variants, with the required codecs. |
+| `encryption` | Enables ZAR encryption and decryption, plus encryption support for enabled ZIP, 7z, and RAR formats. It does not enable foreign archive support by itself. |
+| `archive-export` | Backward-compatible alias for `foreign-archives`, including both import and export support. |
+
+`foreign-archives` does not imply `encryption`. When encryption is disabled,
+cryptographic operations return `EncryptionDisabled`, and password-protected
+foreign exports are rejected. Applications and bindings in this workspace
+explicitly enable `archive-export`, `foreign-archives`, and `encryption`.
+
+For example, enable both optional capabilities with:
+
+```toml
+[dependencies]
+zarlib = { path = "../zarlib", features = ["foreign-archives", "encryption"] }
+```
+
 ## Installation
 
 Add the crate to your Rust project:
