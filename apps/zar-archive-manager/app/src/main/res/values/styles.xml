@@ -1,0 +1,92 @@
+<resources>
+    <style name="Theme.ZarManager" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/zar_window</item>
+        <item name="android:colorBackground">@color/zar_window</item>
+        <item name="colorSurface">@color/zar_surface</item>
+        <item name="colorOnSurface">@color/zar_text</item>
+        <item name="colorOnSurfaceVariant">@color/zar_muted</item>
+        <item name="colorPrimary">@color/zar_primary</item>
+        <item name="colorOnPrimary">@color/zar_on_primary</item>
+        <item name="colorOutline">@color/zar_outline</item>
+        <item name="android:colorAccent">?attr/colorPrimary</item>
+        <item name="android:windowLightStatusBar">?attr/isLightTheme</item>
+        <item name="android:statusBarColor">@color/zar_window</item>
+        <item name="android:navigationBarColor">@color/zar_window</item>
+        <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.Zar.Small</item>
+        <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Zar.Medium</item>
+        <item name="materialButtonStyle">@style/Widget.Zar.Button</item>
+    </style>
+
+    <style name="Widget.Zar.Button" parent="Widget.Material3.Button">
+        <item name="shapeAppearance">@style/ShapeAppearance.Zar.Small</item>
+    </style>
+
+    <style name="ShapeAppearance.Zar.Small" parent="ShapeAppearance.Material3.SmallComponent">
+        <item name="cornerSize">2dp</item>
+    </style>
+    <style name="ShapeAppearance.Zar.Medium" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerSize">3dp</item>
+    </style>
+
+    <style name="Theme.ZarManager.Latte" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#EFF1F5</item>
+        <item name="android:colorBackground">#EFF1F5</item>
+        <item name="colorSurface">#DCE0E8</item>
+        <item name="colorOnSurface">#4C4F69</item>
+        <item name="colorOnSurfaceVariant">#6C6F85</item>
+        <item name="colorPrimary">#1E66F5</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#CCD0DA</item>
+        <item name="colorOnSecondaryContainer">#4C4F69</item>
+        <item name="colorOutline">#9CA0B0</item>
+        <item name="android:statusBarColor">#EFF1F5</item>
+        <item name="android:navigationBarColor">#EFF1F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <style name="Theme.ZarManager.Frappe" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#303446</item>
+        <item name="android:colorBackground">#303446</item>
+        <item name="colorSurface">#232634</item>
+        <item name="colorOnSurface">#C6D0F5</item>
+        <item name="colorOnSurfaceVariant">#A5ADCE</item>
+        <item name="colorPrimary">#8CAAEE</item>
+        <item name="colorOnPrimary">#232634</item>
+        <item name="colorSecondaryContainer">#414559</item>
+        <item name="colorOnSecondaryContainer">#C6D0F5</item>
+        <item name="colorOutline">#626880</item>
+        <item name="android:statusBarColor">#303446</item>
+        <item name="android:navigationBarColor">#303446</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Theme.ZarManager.Macchiato" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#24273A</item>
+        <item name="android:colorBackground">#24273A</item>
+        <item name="colorSurface">#181926</item>
+        <item name="colorOnSurface">#CAD3F5</item>
+        <item name="colorOnSurfaceVariant">#A5ADCB</item>
+        <item name="colorPrimary">#8AADF4</item>
+        <item name="colorOnPrimary">#181926</item>
+        <item name="colorSecondaryContainer">#363A4F</item>
+        <item name="colorOnSecondaryContainer">#CAD3F5</item>
+        <item name="colorOutline">#6E738D</item>
+        <item name="android:statusBarColor">#24273A</item>
+        <item name="android:navigationBarColor">#24273A</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Theme.ZarManager.Mocha" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#1E1E2E</item>
+        <item name="android:colorBackground">#1E1E2E</item>
+        <item name="colorSurface">#11111B</item>
+        <item name="colorOnSurface">#CDD6F4</item>
+        <item name="colorOnSurfaceVariant">#A6ADC8</item>
+        <item name="colorPrimary">#89B4FA</item>
+        <item name="colorOnPrimary">#11111B</item>
+        <item name="colorSecondaryContainer">#313244</item>
+        <item name="colorOnSecondaryContainer">#CDD6F4</item>
+        <item name="colorOutline">#6C7086</item>
+        <item name="android:statusBarColor">#1E1E2E</item>
+        <item name="android:navigationBarColor">#1E1E2E</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

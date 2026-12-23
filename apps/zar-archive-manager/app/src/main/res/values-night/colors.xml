@@ -1,0 +1,9 @@
+<resources>
+    <color name="zar_window">#353535</color>
+    <color name="zar_surface">#232323</color>
+    <color name="zar_text">#FFFFFF</color>
+    <color name="zar_muted">#D0D0D0</color>
+    <color name="zar_primary">#5AA0F0</color>
+    <color name="zar_on_primary">#10233A</color>
+    <color name="zar_outline">#4A4A4A</color>
+</resources>

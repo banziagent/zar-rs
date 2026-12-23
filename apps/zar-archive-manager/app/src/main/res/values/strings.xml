@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">ZAR Archive Manager</string>
+    <string name="home">Home</string>
+    <string name="contents">Contents</string>
+    <string name="history">History</string>
+    <string name="tools">Tools</string>
+    <string name="settings">Settings</string>
+</resources>
