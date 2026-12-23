@@ -4,6 +4,9 @@
 //! operations. Use [`operations`] for public create, add, remove, join,
 //! encrypt/decrypt, check, info, list, grep, and extract APIs; the CLI is a
 //! presentation layer over them.
+//!
+//! Foreign archive support and encryption are opt-in through the
+//! `foreign-archives` and `encryption` Cargo features. Both are disabled by default.
 
 use std::io::{self, Read, Write};
 
@@ -211,6 +214,7 @@ pub enum FramingError {
     AuthenticationFailed,
     InvalidDescriptor,
     InvalidLogicalHeader(String),
+    EncryptionDisabled,
     UnsupportedEncryption,
 }
 
@@ -227,6 +231,12 @@ impl std::fmt::Display for FramingError {
             Self::AuthenticationFailed => write!(f, "encrypted payload authentication failed"),
             Self::InvalidDescriptor => write!(f, "invalid encryption descriptor"),
             Self::InvalidLogicalHeader(message) => write!(f, "invalid logical header: {message}"),
+            Self::EncryptionDisabled => {
+                write!(
+                    f,
+                    "encryption support is disabled; enable the `encryption` feature"
+                )
+            }
             Self::UnsupportedEncryption => {
                 write!(f, "unsupported encrypted frame for this operation")
             }
@@ -256,5 +266,5 @@ pub fn read_container_magic(reader: &mut impl Read) -> Result<(), FramingError> 
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests;

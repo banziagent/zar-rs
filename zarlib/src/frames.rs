@@ -1018,7 +1018,7 @@ fn read_u64(reader: &mut impl Read) -> Result<u64, FramingError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};

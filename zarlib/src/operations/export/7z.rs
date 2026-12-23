@@ -1,46 +1,51 @@
 //! 7-Zip archive writer implementations.
 
 use crate::operations::common::{Progress, available_compression_workers, available_memory_bytes};
+#[cfg(feature = "encryption")]
+use sevenz_turbo::encoder_options::AesEncoderOptions;
 use sevenz_turbo::encoder_options::{
-    AesEncoderOptions, BrotliOptions, Bzip2Options, DeflateOptions, Lz4Options, Lzma2Options,
-    LzmaOptions, PpmdOptions, ZstandardOptions,
+    BrotliOptions, Bzip2Options, DeflateOptions, Lz4Options, Lzma2Options, LzmaOptions,
+    PpmdOptions, ZstandardOptions,
 };
 use sevenz_turbo::{EncoderConfiguration, EncoderMethod};
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+#[cfg(not(target_os = "wasi"))]
 use super::common::{
-    ExportChunkReader, ExportCompressionMethod, ExportEntry, ExportEntryKind, ExportFormat,
-    ExportReaderPool, SevenZipFilter, export_worker_count, with_export_reader_pool,
+    ExportChunkReader, ExportReaderPool, export_worker_count, with_export_reader_pool,
+};
+use super::common::{
+    ExportCompressionMethod, ExportEntry, ExportEntryKind, ExportFormat, SevenZipFilter,
 };
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_SOLID_FOLDER_SIZE: u64 = 1024 * 1024 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_SOLID_FILE_SIZE: u64 = 64 * 1024 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_LZMA2_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_SOLID_FOLDER_FILES: usize = 65_536;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 // Additional block/finder threads beyond this point increased memory without
 // improving wall time on large solid folders.
 pub(super) const SEVEN_Z_MAX_LZMA2_THREADS: usize = 16;
-#[cfg(feature = "archive-export")]
+#[cfg(all(feature = "foreign-archives", target_pointer_width = "64"))]
 pub(super) const SEVEN_Z_MAX_LZMA2_MEMORY: usize = 8 * 1024 * 1024 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_MIN_LZMA2_DICTIONARY: usize = 64 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 // Independent 16 MiB chunks scaled better than larger dictionaries while
 // retaining most of the compression ratio on large, mixed-content archives.
 pub(super) const SEVEN_Z_MAX_LZMA2_DICTIONARY: usize = 16 * 1024 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_BATCH_FILES: usize = 64;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const SEVEN_Z_SOLID_GROUP_MIN_FILES: usize = 4;
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_thread_budget(level: u8) -> (u32, u64, u32) {
     seven_zip_thread_budget_for(
         level,
@@ -49,7 +54,7 @@ pub(super) fn seven_zip_thread_budget(level: u8) -> (u32, u64, u32) {
     )
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_thread_budget_for(
     level: u8,
     available_workers: usize,
@@ -61,7 +66,10 @@ pub(super) fn seven_zip_thread_budget_for(
     // the match finder and range coder can keep the logical CPUs busy, capped
     // where additional threads no longer improve wall time. The memory budget
     // below remains the hard cap against oversubscription.
+    #[cfg(target_pointer_width = "64")]
     let memory_budget = (available_memory / 2).min(SEVEN_Z_MAX_LZMA2_MEMORY);
+    #[cfg(not(target_pointer_width = "64"))]
+    let memory_budget = available_memory / 2;
     let dictionary_bytes = seven_zip_dictionary_size(level)
         .min(SEVEN_Z_MAX_LZMA2_DICTIONARY)
         .min((memory_budget / 16).max(SEVEN_Z_MIN_LZMA2_DICTIONARY))
@@ -78,7 +86,7 @@ pub(super) fn seven_zip_thread_budget_for(
     )
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_methods(
     method: ExportCompressionMethod,
     compression_level: u8,
@@ -87,6 +95,11 @@ pub(super) fn seven_zip_methods(
     threads: u32,
 ) -> Result<Vec<EncoderConfiguration>, Box<dyn std::error::Error>> {
     let mut methods = Vec::with_capacity(3);
+    #[cfg(not(feature = "encryption"))]
+    if password.is_some() {
+        return Err("encryption support is disabled for 7z export".into());
+    }
+    #[cfg(feature = "encryption")]
     if let Some(password) = password {
         methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
     }
@@ -117,7 +130,7 @@ pub(super) fn seven_zip_methods(
     Ok(methods)
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_folder_threads(
     folder_bytes: u64,
     compression_level: u8,
@@ -132,7 +145,7 @@ pub(super) fn seven_zip_folder_threads(
         .max(1)
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_dictionary_size(level: u8) -> usize {
     match level {
         0 => 64 * 1024,
@@ -144,7 +157,7 @@ pub(super) fn seven_zip_dictionary_size(level: u8) -> usize {
     }
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_compression(
     method: ExportCompressionMethod,
     level: u8,
@@ -393,7 +406,7 @@ pub(super) fn write_7z_tree(
     )
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn entry_can_join_solid_folder(entry: &ExportEntry) -> bool {
     matches!(
         entry.kind,
@@ -402,7 +415,7 @@ pub(super) fn entry_can_join_solid_folder(entry: &ExportEntry) -> bool {
         || entry.size <= SEVEN_Z_SOLID_FILE_SIZE && entry.payload.is_none())
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn seven_zip_source_reader<'a>(
     entry: &'a ExportEntry,
     progress: Option<&'a dyn Progress>,
@@ -439,7 +452,7 @@ pub(super) fn seven_zip_source_reader_pooled<'a>(
     seven_zip_source_reader(entry, progress)
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) enum SevenZipInputReader<'a> {
     File(File),
     Payload(Cursor<&'a [u8]>),
@@ -448,7 +461,7 @@ pub(super) enum SevenZipInputReader<'a> {
     Channel(ExportChunkReader),
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 impl Read for SevenZipInputReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -461,14 +474,14 @@ impl Read for SevenZipInputReader<'_> {
     }
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) struct ProgressCallbackReader<'a, R = SevenZipInputReader<'a>> {
     pub(super) inner: R,
     pub(super) progress: Option<&'a dyn Progress>,
     pub(super) cancelled: bool,
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 impl<R: Read> Read for ProgressCallbackReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.cancelled || self.progress.is_some_and(Progress::is_cancelled) {

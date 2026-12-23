@@ -446,7 +446,7 @@ impl ExportEntry {
         0
     }
 
-    #[cfg(feature = "archive-export")]
+    #[cfg(feature = "foreign-archives")]
     pub(super) fn zip_data_with_progress(
         &self,
         progress: Option<&dyn Progress>,
@@ -559,6 +559,10 @@ pub(super) fn validate_export_options(
     }
     if options.password.is_some_and(str::is_empty) {
         return Err("export password must not be empty".into());
+    }
+    #[cfg(not(feature = "encryption"))]
+    if options.password.is_some() {
+        return Err("encryption support is disabled for foreign archive export".into());
     }
     if options.password.is_some() && !format.supports_password() {
         return Err("password encryption is supported only for ZIP, 7-Zip, and RAR exports".into());

@@ -65,7 +65,11 @@ indicatif.workspace = true
 zstd = "0.14.3"
 scandir = "4.0"
 
-zarlib = { version = "0.22.0", path = "../../zarlib" }
+zarlib = { version = "0.22.0", path = "../../zarlib", features = [
+    "archive-export",
+    "foreign-archives",
+    "encryption",
+] }
 
 [dev-dependencies]
 rcgen = "0.14"

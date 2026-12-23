@@ -1503,7 +1503,7 @@ fn join_archive_to_writer(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod bounded_output_tests {
     use super::*;
 

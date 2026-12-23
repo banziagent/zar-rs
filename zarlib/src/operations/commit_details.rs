@@ -104,7 +104,7 @@ pub(crate) fn apply_update(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
 

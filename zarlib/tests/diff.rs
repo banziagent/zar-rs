@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use zarlib::ArchivePath;
+#[cfg(feature = "encryption")]
+use zarlib::operations::create_archive_with_password;
 use zarlib::operations::{
-    EncodingOptions, add_archive, create_archive, create_archive_with_password, diff_archive,
-    remove_archive,
+    EncodingOptions, add_archive, create_archive, diff_archive, remove_archive,
 };
 
 #[test]
@@ -66,6 +67,7 @@ fn detects_same_size_content_changes_and_non_file_entries() {
     );
 }
 
+#[cfg(feature = "encryption")]
 #[test]
 fn encrypted_snapshots_require_passwords() {
     let temp = tempfile::tempdir().unwrap();

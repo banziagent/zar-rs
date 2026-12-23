@@ -2459,7 +2459,7 @@ pub(super) fn replace_archive(source: &Path, destination: &Path) -> io::Result<(
     std::fs::rename(source, destination)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::{
         CommitRangeOptions, change_encryption_for_commits, decrypt_archive_commits,

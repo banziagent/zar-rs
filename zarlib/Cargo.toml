@@ -10,7 +10,18 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-archive-export = [
+default = []
+# Import, create, extract, and export ZIP, 7z, RAR, ISO, and TAR-family archives.
+foreign-archives = [
+    "dep:bzip2",
+    "dep:flate2",
+    "dep:lzma-turbo",
+    "dep:tar",
+    "dep:sevenz-turbo",
+    "dep:rars",
+    "dep:libmkiso",
+    "dep:zip",
+    "dep:rapidgzip-core",
     "sevenz-turbo/compress",
     "sevenz-turbo/util",
     "lzma-turbo/enc",
@@ -23,11 +34,21 @@ archive-export = [
     "rars/write",
     "rars/parallel",
 ]
+# Backward-compatible alias for the complete foreign-archive feature.
+archive-export = ["foreign-archives"]
+# Enable ZAR encryption and encryption for enabled foreign archive formats.
+encryption = [
+    "dep:aes-gcm",
+    "dep:chacha20poly1305",
+    "sevenz-turbo?/aes256",
+    "rars?/encryption",
+    "zip?/aes-crypto",
+]
 
 [dependencies]
-aes-gcm.workspace = true
+aes-gcm = { workspace = true, optional = true }
 argon2.workspace = true
-chacha20poly1305.workspace = true
+chacha20poly1305 = { workspace = true, optional = true }
 getrandom.workspace = true
 globset.workspace = true
 xxhash-rust.workspace = true
@@ -35,14 +56,13 @@ xxh3.workspace = true
 zeroize.workspace = true
 rayon.workspace = true
 fancy-regex = "0.22.0"
-bzip2 = "0.6.1"
-lzma-turbo = { version = "0.12.4", default-features = false, features = [
+bzip2 = { version = "0.6.1", optional = true }
+lzma-turbo = { version = "0.12.4", default-features = false, optional = true, features = [
     "std",
     "asm",
-    "enc",
     "xz",
 ] }
-flate2 = { version = "1.1", default-features = false, features = [
+flate2 = { version = "1.1", default-features = false, optional = true, features = [
     "rust_backend",
 ] }
 sysinfo = "0.40"
@@ -52,9 +72,8 @@ omnizip-codecs = { version = "0.21.126", optional = true }
 omnizip-deflate64 = { version = "0.21.126", optional = true }
 crc32fast = { version = "1.5", optional = true }
 tempfile = "3"
-tar = { version = "0.4", default-features = false }
-sevenz-turbo = { version = "0.31.5", default-features = false, features = [
-    "aes256",
+tar = { version = "0.4", default-features = false, optional = true }
+sevenz-turbo = { version = "0.31.5", default-features = false, optional = true, features = [
     "native-crypto",
     "bzip2",
     "ppmd",
@@ -62,12 +81,9 @@ sevenz-turbo = { version = "0.31.5", default-features = false, features = [
     "lz4",
     "zstd",
 ] }
-rars = { version = "0.13.0", default-features = false, features = [
-    "encryption",
-] }
-libmkiso = { version = "0.1.5", default-features = false }
-zip = { path = "../vendor/zip", default-features = false, features = [
-    "aes-crypto",
+rars = { version = "0.13.0", default-features = false, optional = true }
+libmkiso = { version = "0.1.5", default-features = false, optional = true }
+zip = { path = "../vendor/zip", default-features = false, optional = true, features = [
     "bzip2",
     "deflate",
     "deflate64",
@@ -76,6 +92,18 @@ zip = { path = "../vendor/zip", default-features = false, features = [
     "xz",
     "zstd",
 ] }
+
+[[test]]
+name = "commit_details"
+required-features = ["encryption"]
+
+[[test]]
+name = "feature_combinations"
+required-features = ["encryption"]
+
+[[test]]
+name = "grep"
+required-features = ["encryption"]
 
 [dev-dependencies]
 clap.workspace = true
@@ -104,7 +132,7 @@ gzp = { version = "2.0.4", default-features = false, features = [
 ], optional = true }
 crossbeam-channel = "0.5"
 memmap2 = "0.9"
-rapidgzip-core = "0.3.2"
+rapidgzip-core = { version = "0.3.2", optional = true }
 rayon.workspace = true
 rustls = { version = "0.23", default-features = false, features = [
     "aws_lc_rs",

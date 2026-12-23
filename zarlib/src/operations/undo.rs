@@ -111,7 +111,7 @@ pub fn remove_commits(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::remove_commits;
     use crate::operations::{add_archive, create_archive};

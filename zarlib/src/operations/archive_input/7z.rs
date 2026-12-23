@@ -65,7 +65,7 @@ fn collected_7z_entry(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 pub(in crate::operations) fn extract_7z(
     source: &Path,
     destination: &Path,

@@ -14,7 +14,7 @@ mod rar;
 #[path = "7z.rs"]
 mod seven_zip;
 mod tar;
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests;
 mod zip;
 

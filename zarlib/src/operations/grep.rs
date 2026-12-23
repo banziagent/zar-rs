@@ -302,7 +302,7 @@ impl<F: Fn(&ArchivePath, GrepLine) -> io::Result<()>> Write for SearchWriter<'_,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

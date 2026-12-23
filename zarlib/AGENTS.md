@@ -8,6 +8,13 @@
 - **Lint**: `cargo clippy -p zarlib`
 - **Format**: `cargo fmt`
 
+## Cargo Features
+- Default features are empty. Plain ZAR creation, extraction, and inspection work without optional features.
+- `foreign-archives` enables foreign archive import, creation, extraction, and export. The older `archive-export` feature remains as a backward-compatible alias.
+- `encryption` enables ZAR encryption/decryption and encryption for enabled foreign formats. Cryptographic entry points return `EncryptionDisabled` when this feature is disabled.
+- Applications and bindings explicitly enable `archive-export`, `foreign-archives`, and `encryption` to preserve their full functionality.
+- Check the feature matrix with `cargo check -p zarlib --no-default-features`, `--features foreign-archives`, `--features encryption`, and `--all-features`.
+
 ## Architecture & Core Modules
 
 ### 1. Format & Framing

@@ -434,7 +434,7 @@ fn read_bytes(reader: &mut Cursor<&[u8]>, max_len: usize) -> Result<Vec<u8>, Fra
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use super::*;
 

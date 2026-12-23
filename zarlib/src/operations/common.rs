@@ -722,7 +722,7 @@ pub fn accessed_unix_millis(metadata: &std::fs::Metadata) -> Option<i64> {
     system_time_unix_millis(metadata.accessed().ok()?)
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(crate) fn unix_millis_to_system_time(millis: i64) -> Option<std::time::SystemTime> {
     let duration = std::time::Duration::from_millis(millis.unsigned_abs());
     if millis >= 0 {
@@ -1250,7 +1250,7 @@ pub fn encryption_algorithm(descriptor: &EncryptionDescriptor) -> Option<Content
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
     use crate::UNENCRYPTED_DESCRIPTOR;

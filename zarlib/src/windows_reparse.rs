@@ -109,6 +109,7 @@ pub(crate) fn validate(tag: u32, data: &[u8]) -> Result<(), &'static str> {
     link_targets(tag, data).map(|_| ())
 }
 
+#[cfg(feature = "foreign-archives")]
 pub(crate) fn payload_from_target(tag: u32, target: &str) -> Result<Vec<u8>, &'static str> {
     if target.is_empty() || target.contains('\0') {
         return Err("empty or NUL-containing Windows reparse target");
@@ -164,7 +165,7 @@ pub(crate) fn payload_from_target(tag: u32, target: &str) -> Result<Vec<u8>, &'s
     Ok(data)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives"))]
 mod tests {
     use super::*;
 

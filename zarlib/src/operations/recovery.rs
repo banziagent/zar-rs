@@ -331,7 +331,7 @@ fn decode_block(encoded: &[u8]) -> io::Result<(StreamBlockId, Vec<u8>)> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
 

@@ -4,23 +4,24 @@ use crate::operations::common::Progress;
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
+#[cfg(feature = "encryption")]
 use zeroize::Zeroizing;
 
 use super::common::{ExportCompressionMethod, ExportEntry, ExportEntryKind};
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn rar_compression_level(level: u8) -> u8 {
     // RAR accepts levels 0 through 5. Round the shared 0-through-9 setting
     // onto that scale; the default level 6 therefore matches native `rar -m3`.
     u8::try_from((u16::from(level) * 5 + 4) / 9).unwrap_or(5)
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn rar_timestamp(time: Option<SystemTime>) -> Option<rars::Timestamp> {
     time.and_then(|time| rars::Timestamp::try_from(time).ok())
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn set_rar_times(
     builder: &mut rars::Builder,
     name: &[u8],
@@ -36,12 +37,12 @@ pub(super) fn set_rar_times(
     )
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) struct RarWriteProgress<'a> {
     pub(super) progress: Option<&'a dyn Progress>,
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 impl rars::WriteProgress for RarWriteProgress<'_> {
     fn report(&self, event: rars::WriteProgressEvent<'_>) {
         let Some(progress) = self.progress else {
@@ -66,7 +67,7 @@ impl rars::WriteProgress for RarWriteProgress<'_> {
     }
 }
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) fn write_rar(
     output: &Path,
     entries: &[ExportEntry],
@@ -88,12 +89,20 @@ pub(super) fn write_rar(
         return Err("RAR export does not support Windows reparse points".into());
     }
 
-    let password = password.map(|value| Zeroizing::new(value.as_bytes().to_vec()));
+    #[cfg(not(feature = "encryption"))]
+    if password.is_some() {
+        return Err("encryption support is disabled for RAR export".into());
+    }
     let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50)
         .compression_level(Some(rar_compression_level(compression_level)))
-        .store(method == ExportCompressionMethod::Copy || compression_level == 0)
-        .password(password.as_ref().map(|value| value.to_vec()))
-        .header_encryption(password.is_some());
+        .store(method == ExportCompressionMethod::Copy || compression_level == 0);
+    #[cfg(feature = "encryption")]
+    {
+        let password = password.map(|value| Zeroizing::new(value.as_bytes().to_vec()));
+        builder = builder
+            .password(password.as_ref().map(|value| value.to_vec()))
+            .header_encryption(password.is_some());
+    }
     let progress = RarWriteProgress { progress };
     for entry in entries {
         if progress.progress.is_some_and(Progress::is_cancelled) {

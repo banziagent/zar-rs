@@ -1,15 +1,27 @@
+#[cfg(feature = "encryption")]
 use aes_gcm::aead::{Aead, KeyInit, Payload};
+#[cfg(feature = "encryption")]
 use aes_gcm::{Aes256Gcm, Nonce};
+#[cfg(feature = "encryption")]
 use argon2::{Algorithm, Argon2, Params, Version};
+#[cfg(feature = "encryption")]
 use chacha20poly1305::ChaCha20Poly1305;
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(feature = "encryption")]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::{ContentAead, FramingError, PasswordKeyWrap};
 
 pub const DEK_SIZE: usize = 32;
 pub const AEAD_NONCE_SIZE: usize = 12;
 
+#[cfg(not(feature = "encryption"))]
+pub fn generate_dek() -> Result<[u8; DEK_SIZE], FramingError> {
+    Err(FramingError::EncryptionDisabled)
+}
+
 /// Generates a cryptographically random 256-bit data-encryption key.
+#[cfg(feature = "encryption")]
 pub fn generate_dek() -> Result<[u8; DEK_SIZE], FramingError> {
     let mut key = [0; DEK_SIZE];
     if let Err(error) = getrandom::fill(&mut key) {
@@ -19,14 +31,33 @@ pub fn generate_dek() -> Result<[u8; DEK_SIZE], FramingError> {
     Ok(key)
 }
 
+#[cfg(not(feature = "encryption"))]
+pub fn generate_nonce() -> Result<[u8; AEAD_NONCE_SIZE], FramingError> {
+    Err(FramingError::EncryptionDisabled)
+}
+
 /// Generates a cryptographically random nonce for content encryption.
+#[cfg(feature = "encryption")]
 pub fn generate_nonce() -> Result<[u8; AEAD_NONCE_SIZE], FramingError> {
     let mut nonce = [0; AEAD_NONCE_SIZE];
     getrandom::fill(&mut nonce).map_err(|error| FramingError::Io(error.to_string()))?;
     Ok(nonce)
 }
 
+#[cfg(not(feature = "encryption"))]
+pub fn encrypt_content(
+    algorithm: ContentAead,
+    key: &[u8; DEK_SIZE],
+    nonce: &[u8; AEAD_NONCE_SIZE],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, FramingError> {
+    let _ = (algorithm, key, nonce, aad, plaintext);
+    Err(FramingError::EncryptionDisabled)
+}
+
 /// Encrypts one independently-nonced compressed content payload.
+#[cfg(feature = "encryption")]
 pub fn encrypt_content(
     algorithm: ContentAead,
     key: &[u8; DEK_SIZE],
@@ -50,7 +81,20 @@ pub fn encrypt_content(
     .map_err(|_| FramingError::AuthenticationFailed)
 }
 
+#[cfg(not(feature = "encryption"))]
+pub fn derive_password_key(
+    password: &[u8],
+    salt: &[u8; 16],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> Result<[u8; DEK_SIZE], FramingError> {
+    let _ = (password, salt, memory_kib, iterations, parallelism);
+    Err(FramingError::EncryptionDisabled)
+}
+
 /// Derives a wrapping key using Argon2id v1.3 and the supplied bounded parameters.
+#[cfg(feature = "encryption")]
 pub fn derive_password_key(
     password: &[u8],
     salt: &[u8; 16],
@@ -75,7 +119,20 @@ pub fn derive_password_key(
     Ok(key)
 }
 
+#[cfg(not(feature = "encryption"))]
+pub fn decrypt_content(
+    algorithm: ContentAead,
+    key: &[u8; DEK_SIZE],
+    nonce: &[u8; AEAD_NONCE_SIZE],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, FramingError> {
+    let _ = (algorithm, key, nonce, aad, ciphertext);
+    Err(FramingError::EncryptionDisabled)
+}
+
 /// Authenticates and decrypts one content payload.
+#[cfg(feature = "encryption")]
 pub fn decrypt_content(
     algorithm: ContentAead,
     key: &[u8; DEK_SIZE],
@@ -99,7 +156,28 @@ pub fn decrypt_content(
     .map_err(|_| FramingError::AuthenticationFailed)
 }
 
+#[cfg(not(feature = "encryption"))]
+pub fn wrap_dek_with_password(
+    password: &[u8],
+    dek: &[u8; DEK_SIZE],
+    algorithm: ContentAead,
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> Result<PasswordKeyWrap, FramingError> {
+    let _ = (
+        password,
+        dek,
+        algorithm,
+        memory_kib,
+        iterations,
+        parallelism,
+    );
+    Err(FramingError::EncryptionDisabled)
+}
+
 /// Wraps a per-commit DEK with a password-derived key and fresh random salt/nonce.
+#[cfg(feature = "encryption")]
 pub fn wrap_dek_with_password(
     password: &[u8],
     dek: &[u8; DEK_SIZE],
@@ -128,6 +206,16 @@ pub fn wrap_dek_with_password(
 /// Recovers and authenticates a password-wrapped DEK.
 ///
 /// Prefer [`unwrap_dek_with_password_zeroizing`] when the key can remain in a zeroizing buffer.
+#[cfg(not(feature = "encryption"))]
+pub fn unwrap_dek_with_password(
+    password: &[u8],
+    wrap: &PasswordKeyWrap,
+) -> Result<[u8; DEK_SIZE], FramingError> {
+    let _ = (password, wrap);
+    Err(FramingError::EncryptionDisabled)
+}
+
+#[cfg(feature = "encryption")]
 pub fn unwrap_dek_with_password(
     password: &[u8],
     wrap: &PasswordKeyWrap,
@@ -136,6 +224,16 @@ pub fn unwrap_dek_with_password(
 }
 
 /// Recovers a password-wrapped DEK in a buffer that is zeroized on drop.
+#[cfg(not(feature = "encryption"))]
+pub fn unwrap_dek_with_password_zeroizing(
+    password: &[u8],
+    wrap: &PasswordKeyWrap,
+) -> Result<Zeroizing<[u8; DEK_SIZE]>, FramingError> {
+    let _ = (password, wrap);
+    Err(FramingError::EncryptionDisabled)
+}
+
+#[cfg(feature = "encryption")]
 pub fn unwrap_dek_with_password_zeroizing(
     password: &[u8],
     wrap: &PasswordKeyWrap,
@@ -167,13 +265,14 @@ pub fn unwrap_dek_with_password_zeroizing(
     Ok(dek)
 }
 
+#[cfg(feature = "encryption")]
 fn random_array<const N: usize>() -> Result<[u8; N], FramingError> {
     let mut value = [0; N];
     getrandom::fill(&mut value).map_err(|error| FramingError::Io(error.to_string()))?;
     Ok(value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use super::*;
 

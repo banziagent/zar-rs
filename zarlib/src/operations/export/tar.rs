@@ -1,9 +1,12 @@
 //! TAR archive writers and compression backends.
 
+#[cfg(not(target_os = "wasi"))]
 use super::common::{
-    EXPORT_READ_QUEUE_CHUNKS, ExportChunkReader, ExportCompressionMethod, ExportEntry,
-    ExportEntryKind, ExportReaderPool, export_mode, export_mtime, export_worker_count,
+    EXPORT_READ_QUEUE_CHUNKS, ExportChunkReader, ExportReaderPool, export_worker_count,
     read_export_file_chunks, with_export_reader_pool,
+};
+use super::common::{
+    ExportCompressionMethod, ExportEntry, ExportEntryKind, export_mode, export_mtime,
 };
 use crate::DeviceKind;
 use crate::operations::common::{
@@ -23,13 +26,13 @@ use std::io::Cursor;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-#[cfg(feature = "archive-export")]
+#[cfg(all(feature = "foreign-archives", not(target_os = "wasi")))]
 // Smaller independent blocks improved worker utilization and reduced tail latency.
 // The encoder raises this to the preset dictionary size when necessary.
 pub(super) const TAR_XZ_BLOCK_SIZE: u64 = 8 * 1024 * 1024;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const TAR_XZ_MAX_WORKERS: usize = 64;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const TAR_GZIP_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 pub(super) fn tar_gzip_worker_count(compression_level: u8) -> usize {

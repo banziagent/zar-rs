@@ -10,7 +10,7 @@ mod commit_selection;
 pub mod common;
 pub mod create;
 pub mod diff;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub mod export;
 pub mod extract;
 mod extraction_checksum;
@@ -30,7 +30,7 @@ pub mod transform;
 pub mod undo;
 mod worker_priority;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod coverage_tests;
 
 pub use add::*;
@@ -44,7 +44,7 @@ pub use commit_selection::CommitSelection;
 pub use common::*;
 pub use create::*;
 pub use diff::*;
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub use export::*;
 pub use extract::*;
 pub use extraction_checksum::extraction_needs_checksum_recheck;

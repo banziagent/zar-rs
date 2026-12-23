@@ -9,7 +9,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-zarlib = { path = "../zarlib" }
+zarlib = { path = "../zarlib", features = [
+    "archive-export",
+    "foreign-archives",
+    "encryption",
+] }
 
 [workspace]
 members = ["."]

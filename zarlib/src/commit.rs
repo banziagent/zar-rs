@@ -399,7 +399,7 @@ impl EncryptionDescriptor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use super::*;
     use std::io::Cursor;

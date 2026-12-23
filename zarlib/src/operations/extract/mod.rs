@@ -1,14 +1,16 @@
 //! Archive extraction and filesystem restoration.
 
 use super::InputArchivePasswords;
+use super::archive_input::{ImportArchiveKind, import_archive_kind};
+#[cfg(feature = "foreign-archives")]
 use super::archive_input::{
-    ImportArchiveKind, complete_external_tree_entries, extract_7z_with_password,
-    extract_7z_with_password_and_entries, extract_compressed_file, extract_iso,
-    extract_rar_with_password, extract_tar, extract_tar_gzip, extract_tar_xz,
-    extract_zip_parallel_with_password, import_archive_kind, open_xz_reader,
+    complete_external_tree_entries, extract_7z_with_password, extract_7z_with_password_and_entries,
+    extract_compressed_file, extract_iso, extract_rar_with_password, extract_tar, extract_tar_gzip,
+    extract_tar_xz, extract_zip_parallel_with_password, open_xz_reader,
 };
 use super::common::*;
 use super::filters::FilterSet;
+#[cfg(feature = "foreign-archives")]
 use super::pipeline::{TreeEntryKind, filter_tree_entries, scan_tree};
 use crate::{
     ArchivePath, BlockFrame, CommitHeader, CommitValidationLimits, ContentAead, DEK_SIZE,
@@ -1284,12 +1286,14 @@ pub fn extract_archive_with_source_passwords_progress_and_filters(
     )
 }
 
+#[cfg(feature = "foreign-archives")]
 struct DirectExtractionGuard {
     destination: PathBuf,
     existed: bool,
     armed: bool,
 }
 
+#[cfg(feature = "foreign-archives")]
 impl DirectExtractionGuard {
     fn new(destination: &Path, existed: bool) -> Self {
         Self {
@@ -1304,6 +1308,7 @@ impl DirectExtractionGuard {
     }
 }
 
+#[cfg(feature = "foreign-archives")]
 impl Drop for DirectExtractionGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -1327,6 +1332,7 @@ impl Drop for DirectExtractionGuard {
     }
 }
 
+#[cfg(feature = "foreign-archives")]
 fn direct_external_destination(
     destination: &Path,
     options: ExtractionOptions<'_>,
@@ -1368,6 +1374,7 @@ fn direct_external_destination(
     Ok(Some((destination.canonicalize()?, existed)))
 }
 
+#[cfg(feature = "foreign-archives")]
 fn finish_direct_external_extraction(
     destination: &Path,
     entries: Vec<super::pipeline::TreeEntry>,
@@ -1431,6 +1438,32 @@ fn finish_direct_external_extraction(
     })
 }
 
+#[cfg(not(feature = "foreign-archives"))]
+#[allow(clippy::too_many_arguments)]
+fn extract_external_archive(
+    archive: &Path,
+    destination: &Path,
+    options: ExtractionOptions<'_>,
+    passwords: &PasswordSet,
+    source_passwords: &super::InputArchivePasswords,
+    callback: Option<&dyn Progress>,
+    filters: &FilterSet,
+    kind: ImportArchiveKind,
+) -> Result<ExtractionPlan, Box<dyn std::error::Error>> {
+    let _ = (
+        archive,
+        destination,
+        options,
+        passwords,
+        source_passwords,
+        callback,
+        filters,
+        kind,
+    );
+    Err("foreign archive support is disabled".into())
+}
+
+#[cfg(feature = "foreign-archives")]
 #[allow(clippy::too_many_arguments)]
 fn extract_external_archive(
     archive: &Path,
@@ -2918,6 +2951,7 @@ impl ExtractionReader {
     }
 
     /// Decodes a block once before a same-block group is split across workers.
+    #[cfg(not(target_os = "wasi"))]
     fn decode_group_block(
         &mut self,
         block: &ExtractedBlock,
@@ -2989,7 +3023,13 @@ impl ExtractionReader {
 
     /// Drops decoded blocks that no later file in this worker can reuse.
     /// Used by cache-invalidation tests; production eviction is byte-bounded LRU.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        any(
+            not(test),
+            not(all(feature = "foreign-archives", feature = "encryption"))
+        ),
+        allow(dead_code)
+    )]
     fn clear_block_cache(&mut self) {
         self.block_cache.clear();
         self.block_cache_order.clear();
@@ -6046,5 +6086,5 @@ fn reject_symlink_components_cached(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests;

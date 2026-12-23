@@ -71,6 +71,8 @@ serde_json.workspace = true
 zeroize.workspace = true
 zarlib = { version = "0.22.0", path = "../zarlib", features = [
     "archive-export",
+    "foreign-archives",
+    "encryption",
 ] }
 
 [dev-dependencies]

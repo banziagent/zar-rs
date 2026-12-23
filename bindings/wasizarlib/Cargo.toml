@@ -8,11 +8,17 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["recovery"]
+default = ["recovery", "archive-export", "foreign-archives", "encryption"]
 streaming = []
 recovery = ["streaming"]
 controls = ["streaming"]
-archive-export = ["czarlib/archive-export", "zarlib/archive-export"]
+archive-export = ["czarlib/archive-export", "zarlib/foreign-archives"]
+foreign-archives = [
+    "archive-export",
+    "czarlib/foreign-archives",
+    "zarlib/foreign-archives",
+]
+encryption = ["czarlib/encryption", "zarlib/encryption"]
 
 [dependencies]
 czarlib = { path = "../czarlib", default-features = false }

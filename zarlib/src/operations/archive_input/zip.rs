@@ -24,7 +24,7 @@ pub(super) fn import_zip_special_entry(
     Ok(Some(imported_unix_special_entry(path, kind, &payload)?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 pub(in crate::operations) fn extract_zip(
     source: &Path,
     destination: &Path,
@@ -40,6 +40,8 @@ pub(super) fn extract_zip_with_password(
     password: Option<&[u8]>,
     workers: usize,
 ) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    #[cfg(target_os = "wasi")]
+    let _ = workers;
     #[cfg(not(target_os = "wasi"))]
     if workers > 1 {
         return extract_zip_parallel_workers(source, destination, progress, password, workers);
@@ -79,7 +81,7 @@ pub(in crate::operations) fn extract_zip_parallel_with_password(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 #[cfg(not(target_os = "wasi"))]
 pub(super) fn extract_zip_with_workers(
     source: &Path,

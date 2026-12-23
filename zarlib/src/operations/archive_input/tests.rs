@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::common::*;
 use super::seven_zip::*;
+use super::types::TarImportMetadata;
 use super::zip::*;
 use super::*;
 
@@ -692,7 +693,7 @@ mod import_tests {
         }
     }
 
-    #[cfg(feature = "archive-export")]
+    #[cfg(feature = "foreign-archives")]
     #[test]
     fn imports_deflate64_zip_exported_by_zarlib() {
         let directory = tempfile::tempdir().unwrap();

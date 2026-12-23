@@ -252,7 +252,7 @@ pub fn remove_archive_commits_with_passwords(
     Ok(RemoveCommitsResult { replay_validated })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
     use crate::operations::{

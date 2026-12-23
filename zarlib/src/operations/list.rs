@@ -519,7 +519,7 @@ fn load_toc_with_initial_state(
     Ok(toc)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
     use crate::{EntryMetadata, FileEntry};

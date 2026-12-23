@@ -13,7 +13,11 @@ rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
-zarlib = { path = "../../zarlib" }
+zarlib = { path = "../../zarlib", features = [
+    "archive-export",
+    "foreign-archives",
+    "encryption",
+] }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -6,17 +6,42 @@ use crate::operations::worker_priority::{worker_pool, worker_priority};
 use omnizip_codecs::Codec;
 #[cfg(not(target_os = "wasi"))]
 use rayon::prelude::*;
-use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Seek, Write};
+#[cfg(not(target_os = "wasi"))]
+use std::fs;
+use std::fs::File;
+#[cfg(not(target_os = "wasi"))]
+use std::io::Read;
+use std::io::{self, Cursor, Seek, Write};
 use std::path::Path;
 
-use super::common::{
-    ExportCompressionMethod, ExportEntry, ExportEntryKind, ExportReaderPool, export_worker_count,
-    with_export_reader_pool,
-};
+use super::common::{ExportCompressionMethod, ExportEntry, ExportEntryKind};
+#[cfg(not(target_os = "wasi"))]
+use super::common::{ExportReaderPool, export_worker_count, with_export_reader_pool};
 
-#[cfg(feature = "archive-export")]
+#[cfg(feature = "foreign-archives")]
 pub(super) const MAX_DEFLATE64_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
+
+fn zip_options_with_password<'k, 'n>(
+    options: ::zip::write::FileOptions<'k, 'n, ()>,
+    password: Option<&'k str>,
+) -> io::Result<::zip::write::FileOptions<'k, 'n, ()>> {
+    #[cfg(feature = "encryption")]
+    {
+        Ok(password.map_or(options, |password| {
+            options.with_aes_encryption(::zip::AesMode::Aes256, password)
+        }))
+    }
+    #[cfg(not(feature = "encryption"))]
+    {
+        if password.is_some() {
+            Err(io::Error::other(
+                "encryption support is disabled for ZIP export",
+            ))
+        } else {
+            Ok(options)
+        }
+    }
+}
 
 pub(super) fn write_zip(
     output: &Path,
@@ -389,9 +414,7 @@ pub(super) fn write_zip_sequential(
         if matches!(entry.kind, ExportEntryKind::Directory) {
             writer.add_directory(&entry.archive_path, options)?;
         } else {
-            let file_options = password.map_or(options, |password| {
-                options.with_aes_encryption(::zip::AesMode::Aes256, password)
-            });
+            let file_options = zip_options_with_password(options, password)?;
             writer.start_file(&entry.archive_path, file_options)?;
             if let ExportEntryKind::Symlink(target) = &entry.kind {
                 let mut cursor = Cursor::new(target.as_bytes());
@@ -448,9 +471,7 @@ pub(super) fn write_zip_sequential_tree(
             if matches!(entry.kind, ExportEntryKind::Directory) {
                 writer.add_directory(&entry.archive_path, options)?;
             } else {
-                let file_options = password.map_or(options, |password| {
-                    options.with_aes_encryption(::zip::AesMode::Aes256, password)
-                });
+                let file_options = zip_options_with_password(options, password)?;
                 writer.start_file(&entry.archive_path, file_options)?;
                 if let ExportEntryKind::Symlink(target) = &entry.kind {
                     let mut cursor = Cursor::new(target.as_bytes());
@@ -616,9 +637,7 @@ pub(super) fn write_zip_entry_spool(
 ) -> io::Result<()> {
     let mut writer = ::zip::ZipWriter::new(File::create(output)?);
     let options = entry.zip_options(options.get_compression_level().unwrap_or(0) as u8, method);
-    let options = password.map_or(options, |password| {
-        options.with_aes_encryption(::zip::AesMode::Aes256, password)
-    });
+    let options = zip_options_with_password(options, password)?;
     writer
         .start_file(&entry.archive_path, options)
         .map_err(io::Error::other)?;
@@ -646,9 +665,7 @@ pub(super) fn write_zip_entry_spool_channel<R: Read>(
 ) -> io::Result<()> {
     let mut writer = ::zip::ZipWriter::new(File::create(output)?);
     let options = entry.zip_options(options.get_compression_level().unwrap_or(0) as u8, method);
-    let options = password.map_or(options, |password| {
-        options.with_aes_encryption(::zip::AesMode::Aes256, password)
-    });
+    let options = zip_options_with_password(options, password)?;
     writer
         .start_file(&entry.archive_path, options)
         .map_err(io::Error::other)?;

@@ -87,6 +87,8 @@ tempfile = "3"
 zeroize.workspace = true
 zarlib = { version = "0.22.0", path = "../zarlib", features = [
     "archive-export",
+    "foreign-archives",
+    "encryption",
 ] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

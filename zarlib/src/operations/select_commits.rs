@@ -385,7 +385,7 @@ pub fn copy_selected_commits_from_bytes_with_limits(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
     use crate::CommitValidationLimits;

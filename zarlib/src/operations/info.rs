@@ -590,6 +590,8 @@ fn scan_commit_blocks(
         limits,
         mmap,
     } = params;
+    #[cfg(target_os = "wasi")]
+    let _ = (workers, mmap);
     let max_block_index = header
         .and_then(|h| h.block_index.as_ref())
         .and_then(|entries| entries.iter().map(|e| e.index).max())
@@ -1076,7 +1078,7 @@ pub fn summarize_commit_files(
     Ok(stats)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
     use crate::operations::{EncodingOptions, create_archive_with_password};

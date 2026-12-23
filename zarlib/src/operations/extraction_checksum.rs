@@ -223,7 +223,7 @@ fn needs_recheck(_path: &Path) -> std::io::Result<bool> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
 

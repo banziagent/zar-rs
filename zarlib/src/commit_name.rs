@@ -62,7 +62,7 @@ pub(crate) fn descriptor_with_name(
     descriptor.encode_with_extensions(&extensions)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use super::*;
     use crate::operations::{

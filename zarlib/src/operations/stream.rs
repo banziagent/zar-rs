@@ -300,7 +300,7 @@ impl<S: Read> Read for CompressedStream<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::*;
 

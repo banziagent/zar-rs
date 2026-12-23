@@ -416,6 +416,8 @@ fn classify_scanned_entry(
     is_directory: bool,
     is_file: bool,
 ) -> Result<TreeEntryKind, Box<dyn std::error::Error>> {
+    #[cfg(target_os = "wasi")]
+    let _ = metadata;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -2155,7 +2157,7 @@ fn open_input_file(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "foreign-archives", feature = "encryption"))]
 mod tests {
     use super::{
         ScanContext, ScanPolicy, SmallFilePacker, TreeEntry, TreeEntryKind, archive_entry_metadata,
