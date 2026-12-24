@@ -1,0 +1,272 @@
+<resources>
+    <style name="Theme.ZarManager" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/zar_window</item>
+        <item name="android:colorBackground">@color/zar_window</item>
+        <item name="colorSurface">@color/zar_surface</item>
+        <item name="colorSurfaceVariant">@color/zar_surface_variant</item>
+        <item name="colorSurfaceDim">@color/zar_surface_dim</item>
+        <item name="colorSurfaceBright">@color/zar_surface_bright</item>
+        <item name="colorSurfaceContainerLowest">@color/zar_surface_container_lowest</item>
+        <item name="colorSurfaceContainerLow">@color/zar_surface_container_low</item>
+        <item name="colorSurfaceContainer">@color/zar_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/zar_surface_container_high</item>
+        <item name="colorSurfaceContainerHighest">@color/zar_surface_container_highest</item>
+        <item name="colorOnSurface">@color/zar_text</item>
+        <item name="colorOnSurfaceVariant">@color/zar_muted</item>
+        <item name="colorPrimary">@color/zar_primary</item>
+        <item name="colorOnPrimary">@color/zar_on_primary</item>
+        <item name="colorPrimaryContainer">@color/zar_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/zar_on_primary_container</item>
+        <item name="colorSecondary">@color/zar_secondary</item>
+        <item name="colorOnSecondary">@color/zar_on_secondary</item>
+        <item name="colorSecondaryContainer">@color/zar_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/zar_on_secondary_container</item>
+        <item name="colorTertiary">@color/zar_tertiary</item>
+        <item name="colorOnTertiary">@color/zar_on_tertiary</item>
+        <item name="colorTertiaryContainer">@color/zar_tertiary_container</item>
+        <item name="colorOnTertiaryContainer">@color/zar_on_tertiary_container</item>
+        <item name="colorError">@color/zar_error</item>
+        <item name="colorOnError">@color/zar_on_error</item>
+        <item name="colorErrorContainer">@color/zar_error_container</item>
+        <item name="colorOnErrorContainer">@color/zar_on_error_container</item>
+        <item name="colorOutline">@color/zar_outline</item>
+        <item name="colorOutlineVariant">@color/zar_outline_variant</item>
+        <item name="colorSurfaceInverse">@color/zar_surface_inverse</item>
+        <item name="colorOnSurfaceInverse">@color/zar_on_surface_inverse</item>
+        <item name="colorPrimaryInverse">@color/zar_primary_inverse</item>
+        <item name="colorControlNormal">@color/zar_muted</item>
+        <item name="colorControlActivated">@color/zar_primary</item>
+        <item name="colorControlHighlight">@color/zar_primary_container</item>
+        <item name="android:colorAccent">?attr/colorPrimary</item>
+        <item name="android:windowLightStatusBar">?attr/isLightTheme</item>
+        <item name="android:windowLightNavigationBar">?attr/isLightTheme</item>
+        <item name="android:statusBarColor">@color/zar_window</item>
+        <item name="android:navigationBarColor">@color/zar_window</item>
+        <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.Zar.Small</item>
+        <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Zar.Medium</item>
+        <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.Zar.Large</item>
+        <item name="materialButtonStyle">@style/Widget.Zar.Button</item>
+        <item name="textInputStyle">@style/Widget.Zar.TextInputLayout</item>
+        <item name="materialCardViewStyle">@style/Widget.Zar.Card</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Zar.Dialog</item>
+        <item name="bottomNavigationStyle">@style/Widget.Zar.BottomNavigation</item>
+    </style>
+
+    <style name="Widget.Zar.Button" parent="Widget.Material3.Button">
+        <item name="shapeAppearance">@style/ShapeAppearance.Zar.Small</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+    <style name="Widget.Zar.TextInputLayout" parent="Widget.Material3.TextInputLayout.OutlinedBox">
+        <item name="shapeAppearance">@style/ShapeAppearance.Zar.Small</item>
+        <item name="android:minHeight">56dp</item>
+    </style>
+    <style name="Widget.Zar.Card" parent="Widget.Material3.CardView.Outlined">
+        <item name="shapeAppearance">@style/ShapeAppearance.Zar.Medium</item>
+        <item name="cardBackgroundColor">?attr/colorSurface</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="strokeColor">?attr/colorOutlineVariant</item>
+    </style>
+    <style name="Widget.Zar.BottomNavigation" parent="Widget.Material3.BottomNavigationView">
+        <item name="android:background">?attr/colorSurface</item>
+        <item name="android:elevation">0dp</item>
+        <item name="itemIconTint">@color/zar_nav_tint</item>
+        <item name="itemTextColor">@color/zar_nav_tint</item>
+        <item name="itemActiveIndicatorStyle">@style/Widget.Zar.BottomNavigation.ActiveIndicator</item>
+        <item name="itemRippleColor">?attr/colorPrimaryContainer</item>
+    </style>
+    <style name="Widget.Zar.BottomNavigation.ActiveIndicator" parent="Widget.Material3.BottomNavigationView.ActiveIndicator">
+        <item name="android:color">?attr/colorPrimaryContainer</item>
+    </style>
+    <style name="ThemeOverlay.Zar.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Zar.Dialog</item>
+        <item name="materialButtonStyle">@style/Widget.Zar.Button</item>
+    </style>
+
+    <style name="ShapeAppearance.Zar.Small" parent="ShapeAppearance.Material3.SmallComponent">
+        <item name="cornerSize">12dp</item>
+    </style>
+    <style name="ShapeAppearance.Zar.Medium" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerSize">16dp</item>
+    </style>
+    <style name="ShapeAppearance.Zar.Large" parent="ShapeAppearance.Material3.LargeComponent">
+        <item name="cornerSize">24dp</item>
+    </style>
+    <style name="ShapeAppearance.Zar.Dialog" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerSize">28dp</item>
+    </style>
+
+    <style name="Theme.ZarManager.Latte" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#EFF1F5</item>
+        <item name="android:colorBackground">#EFF1F5</item>
+        <item name="colorSurface">#E6E9EF</item>
+        <item name="colorSurfaceVariant">#DCE0E8</item>
+        <item name="colorSurfaceDim">#DCE0E8</item>
+        <item name="colorSurfaceBright">#EFF1F5</item>
+        <item name="colorSurfaceContainerLowest">#EFF1F5</item>
+        <item name="colorSurfaceContainerLow">#E6E9EF</item>
+        <item name="colorSurfaceContainer">#E6E9EF</item>
+        <item name="colorSurfaceContainerHigh">#DCE0E8</item>
+        <item name="colorSurfaceContainerHighest">#CCD0DA</item>
+        <item name="colorOnSurface">#4C4F69</item>
+        <item name="colorOnSurfaceVariant">#5C5F77</item>
+        <item name="colorPrimary">#1B5FCF</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">#CCD0DA</item>
+        <item name="colorOnPrimaryContainer">#4C4F69</item>
+        <item name="colorSecondary">#177D82</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#CCD0DA</item>
+        <item name="colorOnSecondaryContainer">#4C4F69</item>
+        <item name="colorTertiary">#9C5B00</item>
+        <item name="colorOnTertiary">#FFFFFF</item>
+        <item name="colorTertiaryContainer">#DCE0E8</item>
+        <item name="colorOnTertiaryContainer">#4C4F69</item>
+        <item name="colorError">#D20F39</item>
+        <item name="colorOnError">#FFFFFF</item>
+        <item name="colorErrorContainer">#F2D5DB</item>
+        <item name="colorOnErrorContainer">#5C1528</item>
+        <item name="colorOutline">#7C7F93</item>
+        <item name="colorOutlineVariant">#BCC0CC</item>
+        <item name="colorSurfaceInverse">#4C4F69</item>
+        <item name="colorOnSurfaceInverse">#EFF1F5</item>
+        <item name="colorPrimaryInverse">#8CAAEE</item>
+        <item name="colorControlNormal">#5C5F77</item>
+        <item name="colorControlActivated">#1B5FCF</item>
+        <item name="colorControlHighlight">#CCD0DA</item>
+        <item name="android:statusBarColor">#EFF1F5</item>
+        <item name="android:navigationBarColor">#EFF1F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="Theme.ZarManager.Frappe" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#303446</item>
+        <item name="android:colorBackground">#303446</item>
+        <item name="colorSurface">#232634</item>
+        <item name="colorSurfaceVariant">#414559</item>
+        <item name="colorSurfaceDim">#303446</item>
+        <item name="colorSurfaceBright">#414559</item>
+        <item name="colorSurfaceContainerLowest">#303446</item>
+        <item name="colorSurfaceContainerLow">#232634</item>
+        <item name="colorSurfaceContainer">#232634</item>
+        <item name="colorSurfaceContainerHigh">#414559</item>
+        <item name="colorSurfaceContainerHighest">#51576D</item>
+        <item name="colorOnSurface">#C6D0F5</item>
+        <item name="colorOnSurfaceVariant">#B5BFE2</item>
+        <item name="colorPrimary">#8CAAEE</item>
+        <item name="colorOnPrimary">#232634</item>
+        <item name="colorPrimaryContainer">#414559</item>
+        <item name="colorOnPrimaryContainer">#C6D0F5</item>
+        <item name="colorSecondary">#81C8BE</item>
+        <item name="colorOnSecondary">#232634</item>
+        <item name="colorSecondaryContainer">#51576D</item>
+        <item name="colorOnSecondaryContainer">#C6D0F5</item>
+        <item name="colorTertiary">#E5C890</item>
+        <item name="colorOnTertiary">#232634</item>
+        <item name="colorTertiaryContainer">#51576D</item>
+        <item name="colorOnTertiaryContainer">#C6D0F5</item>
+        <item name="colorError">#E78284</item>
+        <item name="colorOnError">#232634</item>
+        <item name="colorErrorContainer">#5B3A4A</item>
+        <item name="colorOnErrorContainer">#F5D7DE</item>
+        <item name="colorOutline">#949DBB</item>
+        <item name="colorOutlineVariant">#626880</item>
+        <item name="colorSurfaceInverse">#C6D0F5</item>
+        <item name="colorOnSurfaceInverse">#303446</item>
+        <item name="colorPrimaryInverse">#1E66F5</item>
+        <item name="colorControlNormal">#B5BFE2</item>
+        <item name="colorControlActivated">#8CAAEE</item>
+        <item name="colorControlHighlight">#414559</item>
+        <item name="android:statusBarColor">#303446</item>
+        <item name="android:navigationBarColor">#303446</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="Theme.ZarManager.Macchiato" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#24273A</item>
+        <item name="android:colorBackground">#24273A</item>
+        <item name="colorSurface">#181926</item>
+        <item name="colorSurfaceVariant">#363A4F</item>
+        <item name="colorSurfaceDim">#24273A</item>
+        <item name="colorSurfaceBright">#363A4F</item>
+        <item name="colorSurfaceContainerLowest">#24273A</item>
+        <item name="colorSurfaceContainerLow">#181926</item>
+        <item name="colorSurfaceContainer">#181926</item>
+        <item name="colorSurfaceContainerHigh">#363A4F</item>
+        <item name="colorSurfaceContainerHighest">#494D64</item>
+        <item name="colorOnSurface">#CAD3F5</item>
+        <item name="colorOnSurfaceVariant">#B8C0E0</item>
+        <item name="colorPrimary">#8AADF4</item>
+        <item name="colorOnPrimary">#181926</item>
+        <item name="colorPrimaryContainer">#363A4F</item>
+        <item name="colorOnPrimaryContainer">#CAD3F5</item>
+        <item name="colorSecondary">#8BD5CA</item>
+        <item name="colorOnSecondary">#181926</item>
+        <item name="colorSecondaryContainer">#494D64</item>
+        <item name="colorOnSecondaryContainer">#CAD3F5</item>
+        <item name="colorTertiary">#EED49F</item>
+        <item name="colorOnTertiary">#181926</item>
+        <item name="colorTertiaryContainer">#494D64</item>
+        <item name="colorOnTertiaryContainer">#CAD3F5</item>
+        <item name="colorError">#ED8796</item>
+        <item name="colorOnError">#181926</item>
+        <item name="colorErrorContainer">#5A3542</item>
+        <item name="colorOnErrorContainer">#F5D7DE</item>
+        <item name="colorOutline">#939AB7</item>
+        <item name="colorOutlineVariant">#5B6078</item>
+        <item name="colorSurfaceInverse">#CAD3F5</item>
+        <item name="colorOnSurfaceInverse">#24273A</item>
+        <item name="colorPrimaryInverse">#1E66F5</item>
+        <item name="colorControlNormal">#B8C0E0</item>
+        <item name="colorControlActivated">#8AADF4</item>
+        <item name="colorControlHighlight">#363A4F</item>
+        <item name="android:statusBarColor">#24273A</item>
+        <item name="android:navigationBarColor">#24273A</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="Theme.ZarManager.Mocha" parent="Theme.ZarManager">
+        <item name="android:windowBackground">#1E1E2E</item>
+        <item name="android:colorBackground">#1E1E2E</item>
+        <item name="colorSurface">#11111B</item>
+        <item name="colorSurfaceVariant">#313244</item>
+        <item name="colorSurfaceDim">#1E1E2E</item>
+        <item name="colorSurfaceBright">#313244</item>
+        <item name="colorSurfaceContainerLowest">#1E1E2E</item>
+        <item name="colorSurfaceContainerLow">#11111B</item>
+        <item name="colorSurfaceContainer">#11111B</item>
+        <item name="colorSurfaceContainerHigh">#313244</item>
+        <item name="colorSurfaceContainerHighest">#45475A</item>
+        <item name="colorOnSurface">#CDD6F4</item>
+        <item name="colorOnSurfaceVariant">#BAC2DE</item>
+        <item name="colorPrimary">#89B4FA</item>
+        <item name="colorOnPrimary">#11111B</item>
+        <item name="colorPrimaryContainer">#313244</item>
+        <item name="colorOnPrimaryContainer">#CDD6F4</item>
+        <item name="colorSecondary">#94E2D5</item>
+        <item name="colorOnSecondary">#11111B</item>
+        <item name="colorSecondaryContainer">#45475A</item>
+        <item name="colorOnSecondaryContainer">#CDD6F4</item>
+        <item name="colorTertiary">#F9E2AF</item>
+        <item name="colorOnTertiary">#11111B</item>
+        <item name="colorTertiaryContainer">#45475A</item>
+        <item name="colorOnTertiaryContainer">#CDD6F4</item>
+        <item name="colorError">#F38BA8</item>
+        <item name="colorOnError">#11111B</item>
+        <item name="colorErrorContainer">#5E3A4C</item>
+        <item name="colorOnErrorContainer">#F5D7DE</item>
+        <item name="colorOutline">#9399B2</item>
+        <item name="colorOutlineVariant">#585B70</item>
+        <item name="colorSurfaceInverse">#CDD6F4</item>
+        <item name="colorOnSurfaceInverse">#1E1E2E</item>
+        <item name="colorPrimaryInverse">#1E66F5</item>
+        <item name="colorControlNormal">#BAC2DE</item>
+        <item name="colorControlActivated">#89B4FA</item>
+        <item name="colorControlHighlight">#313244</item>
+        <item name="android:statusBarColor">#1E1E2E</item>
+        <item name="android:navigationBarColor">#1E1E2E</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

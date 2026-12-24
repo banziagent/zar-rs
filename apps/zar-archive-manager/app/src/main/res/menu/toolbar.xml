@@ -1,0 +1,26 @@
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/action_open"
+        android:icon="@drawable/ic_folder_flat"
+        android:title="@string/open_archive"
+        app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_new"
+        android:icon="@drawable/ic_add"
+        android:title="@string/new_archive"
+        app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_save"
+        android:icon="@drawable/ic_save"
+        android:title="@string/save_changes"
+        app:showAsAction="ifRoom" />
+    <item android:id="@+id/action_save_as" android:title="@string/save_as" app:showAsAction="never" />
+    <item android:id="@+id/action_close" android:title="@string/close_archive" app:showAsAction="never" />
+    <item
+        android:id="@+id/action_settings"
+        android:icon="@drawable/ic_settings"
+        android:title="@string/settings"
+        app:showAsAction="never" />
+    <item android:id="@+id/action_about" android:title="@string/about" app:showAsAction="never" />
+</menu>
