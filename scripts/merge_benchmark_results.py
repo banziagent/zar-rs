@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = ROOT / "doc" / "benchmarks"
 DEFAULT_OUTPUT = ROOT / "docs" / "benchmarks.html"
 DATA_PATTERN = re.compile(
-    r'(<script type="application/json" id="benchmark-data">).*?(</script>)',
+    r'(<script\b[^>]*\bid="benchmark-data"[^>]*>).*?(</script>)',
     re.DOTALL,
 )
 PALETTE = (
@@ -472,7 +472,13 @@ def read_payload(path: Path) -> tuple[dict[str, object], str]:
     if match is None:
         raise ValueError(f"no benchmark-data script found in {path}")
     try:
-        payload = json.loads(match.group(0)[len(match.group(1)) : -len(match.group(2))])
+        encoded = match.group(0)[len(match.group(1)) : -len(match.group(2))]
+        encoding = re.search(
+            r'<meta name="benchmark-data-encoding" content="([^"]+)">', text
+        )
+        payload = benchmark._decode_web_payload(
+            encoded, encoding.group(1) if encoding is not None else None
+        )
     except ValueError as error:
         raise ValueError(f"invalid benchmark-data JSON in {path}: {error}") from error
     if payload.get("schema") != benchmark.WEB_REPORT_SCHEMA or not isinstance(
@@ -483,22 +489,32 @@ def read_payload(path: Path) -> tuple[dict[str, object], str]:
 
 
 def replace_payload(text: str, payload: dict[str, object]) -> str:
-    encoded = (
-        json.dumps(payload, separators=(",", ":"))
-        .replace("&", "\\u0026")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    encoded, encoding = benchmark._encode_web_payload(payload)
     updated, replacements = DATA_PATTERN.subn(
-        lambda match: match.group(1) + encoded + match.group(2),
+        lambda match: (
+            '<script type="application/octet-stream" id="benchmark-data">'
+            + encoded
+            + match.group(2)
+        ),
         text,
         count=1,
     )
     if replacements != 1:
         raise ValueError("expected exactly one benchmark-data script")
-    return updated
+    updated, replacements = re.subn(
+        r'<meta name="benchmark-data-encoding" content="[^"]+">',
+        f'<meta name="benchmark-data-encoding" content="{encoding}">',
+        updated,
+        count=1,
+    )
+    if replacements == 0:
+        updated = re.sub(
+            r'(<meta name="viewport"[^>]*>)',
+            rf'\1\n<meta name="benchmark-data-encoding" content="{encoding}">',
+            updated,
+            count=1,
+        )
+    return benchmark._upgrade_web_report_loader(updated)
 
 
 def write_payload(

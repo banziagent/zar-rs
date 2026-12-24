@@ -24,13 +24,18 @@ from scripts import benchmark_archivers2 as benchmark
 
 def _web_payload(page: str) -> dict[str, object]:
     match = re.search(
-        r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+        r'<script\b[^>]*\bid="benchmark-data"[^>]*>(.*?)</script>',
         page,
         re.DOTALL,
     )
     if match is None:
         raise AssertionError("embedded benchmark data is missing")
-    return json.loads(match.group(1))
+    encoding = re.search(
+        r'<meta name="benchmark-data-encoding" content="([^"]+)">', page
+    )
+    return benchmark._decode_web_payload(
+        match.group(1), encoding.group(1) if encoding is not None else None
+    )
 
 
 def _web_machine(identifier: str) -> dict[str, object]:
@@ -2178,15 +2183,13 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         )
         self.assertEqual(parser.external, [])
         match = re.search(
-            r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+            r'<script\b[^>]*\bid="benchmark-data"[^>]*>(.*?)</script>',
             page,
             re.DOTALL,
         )
         self.assertIsNotNone(match)
         assert match is not None
-        raw_json = match.group(1)
-        self.assertNotIn("</script>", raw_json)
-        payload = json.loads(raw_json)
+        payload = _web_payload(page)
         machine = payload["machines"][0]
         testdata = machine["testdata"][0]
         self.assertEqual(testdata["formats"], ["zip", "tar"])
@@ -2265,14 +2268,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             cwd="/tmp/source parent",
         )
         page = benchmark.interactive_web_report([failed], [], 1024)
-        match = re.search(
-            r'<script type="application/json" id="benchmark-data">(.*?)</script>',
-            page,
-            re.DOTALL,
-        )
-        assert match is not None
-        self.assertNotIn("</script>", match.group(1))
-        result = json.loads(match.group(1))["machines"][0]["testdata"][0]["results"][0]
+        result = _web_payload(page)["machines"][0]["testdata"][0]["results"][0]
         self.assertEqual(result["failureReason"], failure)
         self.assertEqual(result["commandline"], commandline)
         self.assertEqual(result["cwd"], "/tmp/source parent")
@@ -2298,7 +2294,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
     def test_web_report_merges_matching_hash_and_preserves_template(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
+            output = Path(temporary) / "benchmarks.html"
             with patch.object(benchmark, "file_sha256", return_value="a" * 64):
                 first = benchmark.interactive_web_report(
                     [_web_result("old", 1.0)],
@@ -2322,7 +2318,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     testdata={"id": "data-b", "name": "Dataset B"},
                     tools={"tar": {"version": "2"}},
                 )
-                marker = '<script type="application/json" id="benchmark-data">'
+                marker = '<script type="application/octet-stream" id="benchmark-data">'
                 self.assertEqual(
                     second.split(marker, 1)[0], customized.split(marker, 1)[0]
                 )
@@ -2376,7 +2372,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
     def test_web_report_recreates_when_script_hash_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
+            output = Path(temporary) / "benchmarks.html"
             with patch.object(benchmark, "file_sha256", return_value="a" * 64):
                 first = benchmark.interactive_web_report(
                     [_web_result("old", 1.0)],
@@ -2411,7 +2407,7 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
     def test_web_report_recreates_invalid_embedded_data(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / benchmark.WEB_REPORT_FILENAME
+            output = Path(temporary) / "benchmarks.html"
             script_hash = "a" * 64
             invalid = {
                 "schema": benchmark.WEB_REPORT_SCHEMA,
@@ -2419,8 +2415,13 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             }
             output.write_text(
                 f'<meta name="benchmark-script-sha256" content="{script_hash}">\n'
+                '<meta name="benchmark-data-encoding" content="json">\n'
                 '<script type="application/json" id="benchmark-data">'
-                f"{json.dumps(invalid)}</script>",
+                f"{json.dumps(invalid)}</script>\n"
+                '<script>\n(() => {\n  \'use strict\';\n'
+                "  const data = JSON.parse(document.getElementById('benchmark-data').textContent);\n"
+                '  document.body.dataset.renderState = data.schema;\n'
+                '})();\n</script>',
                 encoding="utf-8",
             )
             with patch.object(benchmark, "file_sha256", return_value=script_hash):
@@ -2470,8 +2471,8 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                 {},
                 1,
             )
-            self.assertEqual(md_path, report.parent / benchmark.MD_REPORT_FILENAME)
-            self.assertEqual(chart_path, md_path.with_suffix(".svg"))
+            self.assertEqual(md_path, benchmark.MD_REPORT_PATH)
+            self.assertEqual(chart_path, benchmark.MD_REPORT_PATH.with_suffix(".svg"))
             self.assertEqual(web, report)
             self.assertTrue(web.is_file())
             page = web.read_text(encoding="utf-8")
@@ -2480,6 +2481,10 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertIn('id="ram-chart"', page)
             self.assertNotIn('id="read-chart"', page)
             self.assertNotIn('id="write-chart"', page)
+            self.assertIn(
+                'name="benchmark-data-encoding" content="gzip+base64"', page
+            )
+            self.assertIn("DecompressionStream('gzip')", page)
             payload = _web_payload(page)
             self.assertEqual(payload["schema"], benchmark.WEB_REPORT_SCHEMA)
             testdata = payload["machines"][0]["testdata"][0]

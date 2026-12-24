@@ -28,8 +28,10 @@ filesystem types.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime as dt
+import gzip
 import hashlib
 import html
 import json
@@ -103,6 +105,7 @@ DISK_SPACE_MARGIN_BYTES = 64 * MIB
 RESULT_CACHE_SCHEMA = 3
 RESULT_CACHE_DIRECTORY = ".benchmark_archivers2"
 WEB_REPORT_SCHEMA = 2
+WEB_DATA_ENCODING = "gzip+base64"
 BENCHMARKS_DIR = ROOT / "doc" / "benchmarks"
 WEB_REPORT_PATH = BENCHMARKS_DIR / "benchmarks.html"
 MD_REPORT_PATH = BENCHMARKS_DIR / "benchmarks-archivers2.md"
@@ -2475,10 +2478,46 @@ def _web_result_data(result: Result) -> dict[str, object]:
     }
 
 
+def _encode_web_payload(payload: dict[str, object]) -> tuple[str, str]:
+    """Return compact gzip/Base64 payload and its declared encoding."""
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.b64encode(gzip.compress(raw, compresslevel=9, mtime=0)).decode("ascii"), WEB_DATA_ENCODING
+
+
+def _decode_web_payload(encoded: str, encoding: str | None = None) -> dict[str, object]:
+    """Decode compressed benchmark JSON or legacy inline JSON."""
+    if encoding is None or encoding == "json":
+        payload = json.loads(encoded)
+    elif encoding == WEB_DATA_ENCODING:
+        payload = json.loads(gzip.decompress(base64.b64decode(encoded)).decode("utf-8"))
+    else:
+        raise ValueError(f"unsupported benchmark data encoding: {encoding}")
+    if not isinstance(payload, dict):
+        raise ValueError("benchmark data must be a JSON object")
+    return payload
+
+
+def _upgrade_web_report_loader(text: str) -> str:
+    """Teach a legacy report's inline script to load the compressed data block."""
+    legacy = re.compile(
+        r"(<script>\s*)\(\(\) => \{\s*'use strict';\s*"
+        r"const data = JSON\.parse\(document\.getElementById\('benchmark-data'\)\.textContent\);"
+    )
+    replacement = (
+        "(async () => {\n  'use strict';\n"
+        "  const encodedData = document.getElementById('benchmark-data').textContent.trim();\n"
+        "  const dataEncoding = document.querySelector('meta[name=\"benchmark-data-encoding\"]')?.content;\n"
+        "  const binary = Uint8Array.from(atob(encodedData), character => character.charCodeAt(0));\n"
+        "  const stream = new Blob([binary]).stream().pipeThrough(new DecompressionStream('gzip'));\n"
+        "  const data = await new Response(stream).json();"
+    )
+    return legacy.sub(lambda match: match.group(1) + replacement, text, count=1)
+
+
 def _load_web_payload(
     path: Path | None, script_hash: str
 ) -> tuple[dict[str, object], str] | None:
-    """Load mergeable data only when the existing file has the same script hash."""
+    """Load existing benchmark data in either legacy JSON or compressed form."""
     if path is None or not path.is_file():
         return None
     try:
@@ -2490,13 +2529,18 @@ def _load_web_payload(
         if meta is None or meta.group(1) != script_hash:
             return None
         match = re.search(
-            r'<script type="application/json" id="benchmark-data">(.*?)</script>',
+            r'<script\b[^>]*\bid="benchmark-data"[^>]*>(.*?)</script>',
             text,
             re.DOTALL,
         )
         if match is None:
             return None
-        payload = json.loads(match.group(1))
+        encoding = re.search(
+            r'<meta name="benchmark-data-encoding" content="([^"]+)">', text
+        )
+        payload = _decode_web_payload(
+            match.group(1), encoding.group(1) if encoding is not None else None
+        )
         if payload.get("schema") != WEB_REPORT_SCHEMA or not isinstance(
             payload.get("machines"), list
         ):
@@ -2598,27 +2642,40 @@ def interactive_web_report(
     payload["currentMachineId"] = machine_id
     payload["currentTestdataId"] = testdata_id
     payload["updatedAt"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
-    encoded = (
-        json.dumps(payload, separators=(",", ":"))
-        .replace("&", "\\u0026")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-    )
+    encoded, encoding = _encode_web_payload(payload)
     if existing_text is not None:
-        updated, replacements = re.subn(
-            r'(<script type="application/json" id="benchmark-data">).*?(</script>)',
-            lambda match: match.group(1) + encoded + match.group(2),
+        updated, data_replacements = re.subn(
+            r'(<script\b[^>]*\bid="benchmark-data"[^>]*>).*?(</script>)',
+            lambda match: (
+                '<script type="application/octet-stream" id="benchmark-data">'
+                + encoded
+                + match.group(2)
+            ),
             existing_text,
             count=1,
             flags=re.DOTALL,
         )
-        if replacements:
-            return updated
+        updated, encoding_replacements = re.subn(
+            r'<meta name="benchmark-data-encoding" content="[^"]+">',
+            f'<meta name="benchmark-data-encoding" content="{encoding}">',
+            updated,
+            count=1,
+        )
+        if not encoding_replacements:
+            updated = updated.replace(
+                '<meta name="benchmark-script-sha256"',
+                f'<meta name="benchmark-data-encoding" content="{encoding}">\n'
+                '<meta name="benchmark-script-sha256"',
+                1,
+            )
+        if data_replacements:
+            return _upgrade_web_report_loader(updated)
     template = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="benchmark-data-encoding" content="__DATA_ENCODING__">
 <meta name="benchmark-script-sha256" content="__SCRIPT_HASH__">
 <title>Archivers benchmarks</title>
 <style>
@@ -2846,11 +2903,34 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 </main>
 <div id="failure-popover" role="tooltip" hidden></div>
 <div id="timeline-popover" role="tooltip" hidden></div>
-<script type="application/json" id="benchmark-data">__BENCHMARK_DATA__</script>
+<script type="application/octet-stream" id="benchmark-data">__BENCHMARK_DATA__</script>
 <script>
 (() => {
   'use strict';
-  const data = JSON.parse(document.getElementById('benchmark-data').textContent);
+  const encodedData = document.getElementById('benchmark-data').textContent.trim();
+  const dataEncoding = document.querySelector('meta[name="benchmark-data-encoding"]')?.content;
+  const dataReady = (async () => {
+    if (!dataEncoding || dataEncoding === 'json') return JSON.parse(encodedData);
+    if (dataEncoding !== 'gzip+base64' || !('DecompressionStream' in window)) {
+      throw new Error(`Unsupported benchmark data encoding: ${dataEncoding || 'unknown'}`);
+    }
+    const binary = Uint8Array.from(atob(encodedData), character => character.charCodeAt(0));
+    const stream = new Blob([binary]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(stream).text());
+  })();
+  let data;
+  const renderState = document.documentElement.dataset;
+  renderState.renderState = 'loading';
+  dataReady.then(value => {
+    data = value;
+    startReport();
+  }).catch(error => {
+    document.getElementById('selection-summary').textContent =
+      `Could not load benchmark results: ${error.message}`;
+    renderState.renderState = 'error';
+  });
+
+  function startReport() {
   const machines = Array.isArray(data.machines) ? data.machines : [];
   const select = document.getElementById('archive-format');
   const machineSelect = document.getElementById('machine-type');
@@ -3584,13 +3664,16 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   } else {
     window.addEventListener('resize', () => scheduleRender(false));
   }
+  }
 })();
 </script>
 </body>
 </html>
 """
-    return template.replace("__BENCHMARK_DATA__", encoded).replace(
-        "__SCRIPT_HASH__", script_hash
+    return (
+        template.replace("__BENCHMARK_DATA__", encoded)
+        .replace("__DATA_ENCODING__", encoding)
+        .replace("__SCRIPT_HASH__", script_hash)
     )
 
 

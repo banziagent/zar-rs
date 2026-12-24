@@ -219,15 +219,32 @@ class MergeBenchmarkResultsTests(unittest.TestCase):
         payload = make_payload()
         payload["machines"][0]["testdata"][0]["results"][0]["detail"] = "</script>&\u2028"
         text = (
-            '<html>\r\n<script type="application/json" id="benchmark-data">old</script>'
-            '\r\n<footer>custom template</footer>\r\n</html>\r\n'
+            '<html>\r\n<meta name="viewport" content="width=device-width">'
+            '<script type="application/json" id="benchmark-data">old</script>'
+            '\r\n<script>\n(() => {\n  \'use strict\';\n'
+            "  const data = JSON.parse(document.getElementById('benchmark-data').textContent);\n"
+            '  document.body.dataset.renderState = data.schema;\n'
+            '})();\n</script>\r\n<footer>custom template</footer>\r\n</html>\r\n'
         )
         updated = merge.replace_payload(text, payload)
-        self.assertTrue(updated.startswith('<html>\r\n<script type="application/json" id="benchmark-data">'))
+        self.assertTrue(updated.startswith('<html>\r\n<meta name="viewport"'))
+        self.assertIn('name="benchmark-data-encoding" content="gzip+base64"', updated)
+        self.assertIn('<script type="application/octet-stream" id="benchmark-data">', updated)
         self.assertTrue(updated.endswith('</script>\r\n<footer>custom template</footer>\r\n</html>\r\n'))
-        self.assertIn("\\u003c/script\\u003e", updated)
-        self.assertIn("\\u0026", updated)
-        self.assertIn("\\u2028", updated)
+        self.assertIn("await new Response(stream).json()", updated)
+        match = merge.DATA_PATTERN.search(updated)
+        self.assertIsNotNone(match)
+        self.assertEqual(
+            json.loads(
+                json.dumps(
+                    merge.benchmark._decode_web_payload(
+                        match.group(0)[len(match.group(1)) : -len(match.group(2))],
+                        "gzip+base64",
+                    )
+                )
+            ),
+            json.loads(json.dumps(payload)),
+        )
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "benchmarks.html"
             backup = Path(temporary) / "backup.html"
@@ -237,7 +254,27 @@ class MergeBenchmarkResultsTests(unittest.TestCase):
             self.assertEqual(output.stat().st_mode & 0o777, 0o664)
             self.assertEqual(backup.read_bytes(), text.encode())
             self.assertIn("custom template", output.read_text())
+            self.assertEqual(
+                merge.read_payload(output)[0], json.loads(json.dumps(payload))
+            )
             self.assertEqual(list(Path(temporary).glob("*.tmp")), [])
+
+    def test_legacy_html_loader_is_upgraded_to_decode_compressed_data(self) -> None:
+        old_page = """<html><head><meta name="viewport" content="width=device-width"></head>
+<script type="application/json" id="benchmark-data">{}</script>
+<script>
+(() => {
+  'use strict';
+  const data = JSON.parse(document.getElementById('benchmark-data').textContent);
+  document.body.dataset.machineCount = data.machines.length;
+})();
+</script></html>"""
+        updated = merge.replace_payload(old_page, make_payload())
+        self.assertIn("await new Response(stream).json()", updated)
+        self.assertNotIn(
+            "JSON.parse(document.getElementById('benchmark-data').textContent)",
+            updated,
+        )
 
     def test_real_zarc_archive_round_trip(self) -> None:
         try:
