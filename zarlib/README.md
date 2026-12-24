@@ -49,7 +49,7 @@ Add the crate to your Rust project:
 
 ```toml
 [dependencies]
-zarlib = "0.17"
+zarlib = "0.22"
 ```
 
 For a local checkout, use `zarlib = { path = "../zarlib" }` instead, adjusting

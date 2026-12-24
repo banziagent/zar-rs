@@ -53,6 +53,18 @@ until a version is released.
 - Added interactive, keyboard-accessible legends to RAM charts in both benchmark
   generators. Hovering or focusing a line or its legend entry highlights the pair
   and dims unrelated series.
+- Added the full-featured ZAR Archive Manager for Android, with SAF document
+  access, archive creation and extraction, history and encryption workflows,
+  metadata editing, foreign-format export, benchmarks, and retained background
+  operations.
+- Added a unified detailed Android archive-information view with size and ratio
+  summaries, custom metadata, cross-commit references, expandable commit cards,
+  and lazily loaded block details. Tools, History, and Alt+I share this view.
+- Replaced the extraction/creation benchmark with `benchmark_archivers2.py`,
+  adding plain and encrypted cases, filesystem case-sensitivity detection,
+  resumable result caches, interactive cross-platform reports, and packaged
+  result archives. Added `merge_benchmark_results.py` to merge those archives
+  into `docs/benchmarks.html`, and refreshed the Linux, Windows, and macOS results.
 
 ### Changed
 
@@ -65,6 +77,15 @@ until a version is released.
 - Table winner highlighting in both benchmark scripts is now calculated per
   archive format. Extraction also groups by input producer, while archiver
   comparisons group cache and encryption variants within each method.
+- Made `zarlib` features opt-in with `default = []`. Library consumers must now
+  select `foreign-archives` and/or `encryption` explicitly; workspace apps and
+  bindings enable their required features. Disabled functionality reports
+  explicit errors, and `archive-export` remains a compatibility alias.
+- Added an Android build-and-run script using a full JDK 25 and updated the
+  app’s build documentation for the current Gradle, SDK, and NDK setup.
+- Moved the previous benchmark reports and methodology into the historical
+  `doc/benchmarks/0.21.0/` directory and added current benchmark and result
+  merging documentation.
 
 ### Optimized
 
@@ -100,6 +121,12 @@ until a version is released.
 - Fixed Flatpak builds using a different commit from the requested tag. The
   workflow now fetches the provided tag, peels annotated tags, and writes and
   verifies the manifest tag and commit before building.
+- Fixed macOS `zarlib` compilation by correcting platform-specific mode and
+  device-number types, and fixed BSD tar extraction by removing the GNU-only
+  `--overwrite` argument.
+- Fixed Windows ZIP benchmark invocation and performance issues. Failed cached
+  benchmark cases are now rerun, and empty macOS version tuples are omitted from
+  packaged result archive filenames.
 
 ## 0.21.0 - 2026-12-12
 

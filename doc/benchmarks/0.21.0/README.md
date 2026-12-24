@@ -1,5 +1,12 @@
 # Archive benchmark overview
 
+> **Historical 0.21.0 documentation:** These reports and instructions are retained
+> to explain the archived results. They reference the retired
+> `benchmark_extract_create.py` script and its former cache and report names; do
+> not use those commands with the current checkout. See the
+> [current benchmark guide](../README.md) and
+> [interactive current reports](../../../docs/benchmarks.html).
+
 These reports compare `zarlib` with ZIP, 7z, tar, and tar.gz across five
 datasets: a small Linux source tree, icons, duplicate icons, the Linux 4.0.1
 source tree (about 525 MiB), and a compiled Linux 6.18.67 kernel tree.

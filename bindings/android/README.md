@@ -6,7 +6,8 @@ For Kotlin entry points and the Java API relationship, see the
 The `zarlib-android` Kotlin library packages the JNI API and Rust archive
 engine as an Android AAR. It reuses the Java API documented in
 [`jzarlib-jni`](../jzarlib-jni/README.md), with `org.zar.jarlib.android.Zar`
-as a Kotlin entry point.
+as a Kotlin entry point. For a complete application built on this AAR, see
+[ZAR Archive Manager for Android](../../apps/zar-archive-manager/README.md).
 
 The AAR supports Android API 33 and newer, with native libraries for
 `arm64-v8a` and `x86_64`. It does not include 32-bit ARM (`armeabi-v7a`).

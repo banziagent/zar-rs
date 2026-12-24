@@ -82,18 +82,23 @@ reference is in the [`zarc` guide](./zarlib-cli/README.md).
 
 - [`zarc`](./zarlib-cli/README.md) — command-line archive operations.
 - [`zarg`](./zarlib-gui/README.md) — desktop archive manager.
-- [`zarmount`](./zarmount/README.md) — read-only FUSE (Linux) and ProjFS
-  (Windows) mounts.
+- [`zarmount`](./zarmount/README.md) — read-only FUSE (Linux and macOS) and
+  ProjFS (Windows) mounts.
+- [`ZAR Archive Manager for Android`](./apps/zar-archive-manager/README.md) —
+  full-featured mobile archive management. A
+  [minimal Android example](./apps/zarlib-android-example/README.md) is also
+  available.
 - [`zarmcp`](./zarmcp/README.md) — local archive tools for MCP clients.
 - [`zcopy`](./apps/zcopy/README.md) — network file transfer and synchronization.
 - [`zarserver`](./apps/zarserver/README.md) and
   [`zarclient`](./apps/zarclient/README.md) — authenticated remote archive access.
 
 The core Rust library is [`zarlib`](./zarlib/README.md). See the
-[bindings overview](./doc/bindings.md) for Python, C, C++, Go, Java, C#, Lua,
-Swift, and WASI/Node.js packages and their individual API guides.
-The Swift package has a dedicated [CoreZAR API reference](./bindings/swift/API.md)
-with types, methods, and examples.
+[bindings overview](./doc/bindings.md) for Python, C, C++, Go, Java,
+Kotlin/Android, C#, Lua, Swift, and WASI/Node.js packages and their individual
+API guides. The Android AAR has a dedicated
+[build and usage guide](./bindings/android/README.md), and the Swift package has
+a [CoreZAR API reference](./bindings/swift/API.md) with types, methods, and examples.
 
 ## Documentation and project information
 
@@ -102,7 +107,7 @@ with types, methods, and examples.
 - [User guide](./doc/user-guide.md)
 - [Development guide](./doc/development.md)
 - [Interactive archive creation and extraction benchmarks](./docs/benchmarks.html)
-- [Benchmark reports and methodology](./doc/benchmarks/0.21.0/README.md)
+- [Current benchmark guide and result merging](./doc/benchmarks/README.md)
 - [Changelog](./CHANGELOG.md)
 - [Contributing](./CONTRIBUTING.md)
 
@@ -126,5 +131,5 @@ The project was started at 1.11.2026 and after five weeks it contains approximat
 222,000 lines of code, including comments and excluding blank lines. Only small
 portions of the code have been manually reviewed/coded; the entire codebase has not
 been reviewed. Functionality is supported by extensive
-[test coverage](./test-coverage.md) and manual testing. These tests provide
+[test coverage](./doc/test-coverage.md) and manual testing. These tests provide
 evidence about the tested behavior, but do not replace a full code review.

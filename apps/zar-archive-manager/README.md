@@ -11,7 +11,9 @@ A full archive-manager application built with the same AppCompat, Material Compo
 - Extract a complete archive or selected entries, optionally as a dry run. Choose the commit, collision and existing-file policies, metadata restoration, validation behavior, top-level stripping, and filters.
 - Inspect and edit commit history: join, remove, undo, encrypt, re-encrypt, decrypt, compare commits, edit names/descriptions, and inspect cross-commit references.
 - Unlock archives with a default password or individual commit passwords. Credentials are session-only and are never written to preferences or recent-file records.
-- Test archives with optional recovery, search file contents with context lines, read/edit typed custom metadata, and export to supported foreign compression methods.
+- Test archives with optional recovery, read/edit typed custom metadata, and export to supported foreign compression methods.
+- Inspect one detailed archive-information view from Tools, History, or Alt+I, including sizes, references, metadata, commits, encryption states, and lazily loaded block details.
+- Search file contents with context lines in a dedicated results window with grouped matches, progress, cancellation, empty states, and inline errors.
 - Run a cancellable creation/extraction benchmark with file counts, sizes, ratio, timings, and throughput.
 - Material 3 interface with System, Light, Dark, and Catppuccin Latte/Frappe/Macchiato/Mocha themes; Crystal and Flat icon variants; and 1.0–2.0 text-scale settings.
 - Background progress, cooperative cancellation, overwrite confirmation (Yes/No/Yes to all/No to all/Cancel), inline validation, accessible labels, and rotation-safe retained operations.
@@ -27,19 +29,21 @@ Archive operations run synchronously through `org.zar.jarlib.jni.ZarLibrary`, al
 
 ## Build
 
-Install JDK 17, Gradle 9.9.4, Android SDK Platform 35, Build Tools 36.0.0, NDK 30.0.16248370 (r30), and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`.
+Install a full JDK 25 (not an embedded JRE), Gradle 9.9.4, Android SDK Platform 35, Build Tools 36.0.0, NDK 30.0.16248370 (r30), and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. The Gradle daemon is configured for JDK 25; application source and bytecode still target Java 17.
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
+export JAVA_HOME=/path/to/jdk-25
+export PATH="$JAVA_HOME/bin:$PATH"
 export ANDROID_HOME=/path/to/Android/Sdk
 export ANDROID_NDK_HOME=/path/to/android-ndk-r30
-gradle --no-daemon -p apps/zar-archive-manager :app:assembleDebug :app:assembleDebugAndroidTest
+gradle --no-daemon -p apps/zar-archive-manager -Dorg.gradle.java.home="$JAVA_HOME" :app:assembleDebug :app:assembleDebugAndroidTest
 ```
 
 The app and tests are written to:
 
-- `app/build/outputs/apk/debug/app-debug.apk`
-- `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`
+- `apps/zar-archive-manager/app/build/outputs/apk/debug/app-debug.apk`
+- `apps/zar-archive-manager/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`
 
 The Android binding builds `libczarlib.so` and `libzarlib_jni.so` for `arm64-v8a` and `x86_64` as part of the build.
 
@@ -51,7 +55,7 @@ adb install -r apps/zar-archive-manager/app/build/outputs/apk/androidTest/debug/
 adb shell am instrument -w -r org.zar.manager.test/org.zar.manager.test.ZarTestRunner
 ```
 
-The 12 tests cover directory browsing and summaries, validation, JSON parsing, commit ranges, create/add/extract requests, encryption behavior, filter merging, password lifecycle, staged names, settings, recents, and a real encrypted JNI create/list/extract round-trip with wrong-password rejection.
+The 17 tests cover directory browsing and summaries, validation, JSON parsing, commit ranges, archive-information parsing and shortcuts, Find result parsing, create/add/extract requests, encryption behavior, filter merging, password lifecycle, staged names, settings, recents, event delivery, and a real encrypted JNI create/list/extract round-trip with wrong-password rejection.
 
 ## Platform notes and limitations
 

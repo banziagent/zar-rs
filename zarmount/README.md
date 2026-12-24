@@ -12,9 +12,9 @@ On **Linux** and **macOS** it uses **FUSE**; on **Windows** it uses
 
 ## macOS (macFUSE)
 
-Install macFUSE 5.5 or later on macOS 27 or later, and enable its File System
-Extension in System Settings > General > Login Items & Extensions > File System
-Extensions. Then mount an archive at an existing directory:
+Install macFUSE 5.5 or later and enable its File System Extension in System
+Settings > General > Login Items & Extensions > File System Extensions. Then
+mount an archive at an existing directory:
 
 ```sh
 brew install --cask macfuse

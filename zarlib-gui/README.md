@@ -483,7 +483,7 @@ archive; the original is unchanged.
   and archive sizes, ratio, creation and extraction times, and throughput.
 
 Allow space for temporary files and repeat runs for comparisons. See the
-[benchmark guide](../doc/benchmarks/0.21.0/README.md#benchmark-an-archive-in-zarg).
+[benchmark guide](../doc/benchmarks/README.md#benchmark-an-archive-in-zarg).
 
 ### Settings
 
@@ -838,4 +838,4 @@ compaction retain the same encrypted-header limitations as `zarc`.
 
 To measure compression and extraction of a saved archive with different
 settings, see
-[Benchmark an archive in zarg](../doc/benchmarks/0.21.0/README.md#benchmark-an-archive-in-zarg).
+[Benchmark an archive in zarg](../doc/benchmarks/README.md#benchmark-an-archive-in-zarg).

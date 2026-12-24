@@ -142,7 +142,7 @@ zarc extract /data/backup/projects.zar --output /data/restored
 ```
 
 Use the password option supported by `zarc` when extracting an encrypted
-archive; see the [zarc documentation](../zarlib-cli/README.md). Packed archive
+archive; see the [zarc documentation](../../zarlib-cli/README.md). Packed archive
 names can collide when different source folders have the same name.
 `--unpack` explicitly selects the default extracted-file mode and cannot be
 combined with `--pack`.
@@ -159,7 +159,7 @@ zarc meta /data/backup/projects.zar --remove project
 
 Each update appends a commit without file changes. This is distinct from
 zcopy's `--metadata` option, which transfers filesystem permissions and
-ownership; see the [zarc guide](../zarlib-cli/README.md#append-remove-and-compact-commits).
+ownership; see the [zarc guide](../../zarlib-cli/README.md#append-remove-and-compact-commits).
 
 ## Permissions, timestamps and temporary storage
 

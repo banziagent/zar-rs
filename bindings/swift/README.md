@@ -64,8 +64,15 @@ Useful options:
 swift/Scripts/build-czarlib.sh --universal                    # macOS arm64 + x86_64
 swift/Scripts/build-czarlib.sh --debug                        # faster Rust build
 swift/Scripts/build-czarlib.sh --target aarch64-unknown-linux-gnu --output target/swift/linux-arm64
-swift/Scripts/build-czarlib.sh -- --no-default-features       # without mimalloc
+swift/Scripts/build-czarlib.sh -- --no-default-features       # minimal build
 ```
+
+`--no-default-features` disables mimalloc as well as the default foreign-archive
+and encryption support. To retain those capabilities without mimalloc, pass
+`-- --no-default-features --features foreign-archives,encryption`. The build
+scripts also select `--no-default-features` automatically for WASI and musl
+targets, so those targets need explicit features when the additional
+functionality is required.
 
 On Windows, use PowerShell (or run the shell script from Git Bash):
 

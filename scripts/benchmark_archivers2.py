@@ -21,7 +21,8 @@ details, and resource timelines. Use `--archives` with one or more source ZARs,
 selected archive formats. `--zarc-only` further limits export/create and
 import/extraction to zarc and removes native tool requirements. After all selected
 runs, their staged result JSON is packed into `doc/benchmarks/<machine>.zar`, where
-`<machine>` is the sanitized value of `platform.machine()`.
+`<machine>` is a descriptive label derived from the CPU, operating system, and
+filesystem types.
 """
 
 from __future__ import annotations
@@ -4695,7 +4696,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         metavar="PATH",
         help=(
-            "base directory for .benchmark_extract_create "
+            "base directory for .benchmark_archivers2 "
             "(default: current working directory)"
         ),
     )

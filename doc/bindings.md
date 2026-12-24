@@ -30,7 +30,10 @@ Python uses a PyO3 extension module.
 The Android AAR packages the JNI shim and `czarlib` for `arm64-v8a` and
 `x86_64`; it reuses the Java JNI API from `jzarlib-jni`.
 The [Android example app](../apps/zarlib-android-example/README.md) demonstrates
-opening, browsing, creating, and extracting archives through the AAR.
+opening, browsing, creating, and extracting archives through the AAR. The
+full-featured [ZAR Archive Manager for Android](../apps/zar-archive-manager/README.md)
+builds on the same binding with history, encryption, metadata, export, and
+benchmark workflows.
 
 For regular-file streaming, archive input or output must still be seekable.
 A failed operation can leave a partial archive or extracted output. Streaming

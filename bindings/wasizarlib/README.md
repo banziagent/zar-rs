@@ -213,10 +213,16 @@ password applies to all commits unless overridden by a commit-specific password.
 All streams start at archive offset zero as needed; the archive must not change
 during an operation.
 
-External-format export is available when built with the optional
-`archive-export` Cargo feature. It uses the same `export_archive` JSON request
-schema as [`czarlib`](../czarlib/README.md); the feature is not enabled by
-default for WASI.
+The default component enables `foreign-archives` and `encryption`, including
+external-format import/export and the supported encryption operations. The
+`archive-export` feature remains a compatibility alias for `foreign-archives`.
+Builds using `--no-default-features`, including the legacy JSON-only and minimal
+streaming examples above, omit these capabilities unless they are selected
+explicitly. For example, add `--features foreign-archives,encryption` to retain
+them; add `streaming` or `controls` as needed. External-format export uses the
+same `export_archive` JSON request schema as
+[`czarlib`](../czarlib/README.md). Disabled operations report explicit feature
+errors rather than silently treating foreign inputs as plain files.
 
 Only the streamed file data is bounded; archive metadata, indexes, the
 configured compression block (64 KiB–32 MiB), and compression/encryption
