@@ -427,6 +427,7 @@ def merge_payload(
             results = testdata.get("results") or []
             assert isinstance(results, list)
             results.sort(key=result_sort_key)
+            benchmark._add_native_comparison_factors(results)
             for index, result in enumerate(results):
                 result["color"] = PALETTE[index % len(PALETTE)]
             present = {result.get("format") for result in results}
@@ -490,6 +491,14 @@ def read_payload(path: Path) -> tuple[dict[str, object], str]:
 
 def replace_payload(text: str, payload: dict[str, object]) -> str:
     encoded, encoding = benchmark._encode_web_payload(payload)
+    script_hash = benchmark.file_sha256(Path(benchmark.__file__).resolve())
+    current_hash = re.search(
+        r'<meta name="benchmark-script-sha256" content="([0-9a-f]{64})">', text
+    )
+    if current_hash is not None and current_hash.group(1) != script_hash:
+        # UI markup changes with the generator. Rebuild it from the current
+        # template, then restore the fully merged data payload below.
+        text = benchmark.interactive_web_report([], [], 0, machine={}, testdata={})
     updated, replacements = DATA_PATTERN.subn(
         lambda match: (
             '<script type="application/octet-stream" id="benchmark-data">'

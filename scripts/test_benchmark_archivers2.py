@@ -83,6 +83,71 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
                     )
                 )
 
+    def test_native_comparison_factors_pair_by_operation_and_format(self) -> None:
+        results = [
+            {
+                "operation": "create",
+                "format": "zip",
+                "tool": "native: zip",
+                "status": "ok",
+                "seconds": [2.0, 3.0],
+                "peakRssBytes": 100,
+            },
+            {
+                "operation": "create",
+                "format": "zip",
+                "tool": "zarc create",
+                "status": "ok",
+                "seconds": [1.0, 2.0],
+                "peakRssBytes": 80,
+            },
+            {
+                "operation": "create",
+                "format": "zip",
+                "tool": "zarc export",
+                "status": "ok",
+                "seconds": [6.0],
+                "peakRssBytes": 120,
+            },
+            {
+                "operation": "extract",
+                "format": "zip",
+                "tool": "unzip",
+                "status": "ok",
+                "seconds": [2.0],
+                "peakRssBytes": 50,
+            },
+            {
+                "operation": "extract",
+                "format": "zip",
+                "tool": "zarc",
+                "status": "ok",
+                "seconds": [3.0],
+                "peakRssBytes": 75,
+            },
+            {
+                "operation": "extract",
+                "format": "tar",
+                "tool": "zarc",
+                "status": "ok",
+                "seconds": [1.0],
+                "peakRssBytes": 20,
+            },
+        ]
+
+        benchmark._add_native_comparison_factors(results)
+
+        self.assertEqual(results[0]["timeFactor"], None)
+        self.assertEqual(results[1]["timeFactor"], 0.6)
+        self.assertEqual(results[1]["ramFactor"], 0.8)
+        self.assertEqual(results[2]["timeFactor"], 1.2)
+        self.assertEqual(results[2]["ramFactor"], 1.2)
+        self.assertEqual(results[3]["timeFactor"], None)
+        self.assertEqual(results[4]["timeFactor"], 1.5)
+        self.assertEqual(results[4]["ramFactor"], 1.5)
+        self.assertIsNone(results[5]["timeFactor"])
+        self.assertIsNone(results[5]["ramFactor"])
+
     def test_progress_is_flushed_to_stderr(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
@@ -2182,6 +2247,14 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             )
         )
         self.assertEqual(parser.external, [])
+        self.assertIn('<th>Time</th><th>RAM</th>', page)
+        self.assertIn("result.timeFactor", page)
+        self.assertIn("result.ramFactor", page)
+        self.assertIn("comparison-better", page)
+        self.assertIn("comparison-worse", page)
+        self.assertIn("<th>Time</th><th>RAM</th>", page)
+        self.assertIn("cell.colSpan = 9", page)
+        self.assertIn("value <= 1 ? 'comparison-better' : 'comparison-worse'", page)
         match = re.search(
             r'<script\b[^>]*\bid="benchmark-data"[^>]*>(.*?)</script>',
             page,

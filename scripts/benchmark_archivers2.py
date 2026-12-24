@@ -2478,6 +2478,58 @@ def _web_result_data(result: Result) -> dict[str, object]:
     }
 
 
+def _add_native_comparison_factors(results: list[dict[str, object]]) -> None:
+    """Add ZAR-to-native time and peak-RSS ratios to matching result rows."""
+    groups: dict[tuple[object, object], list[dict[str, object]]] = {}
+    for result in results:
+        result["timeFactor"] = None
+        result["ramFactor"] = None
+        groups.setdefault((result.get("operation"), result.get("format")), []).append(
+            result
+        )
+
+    for group in groups.values():
+        native = next(
+            (
+                result
+                for result in group
+                if result.get("status") == "ok"
+                and (
+                    str(result.get("tool", "")).startswith("native:")
+                    or (
+                        result.get("operation") == "extract"
+                        and result.get("tool") != "zarc"
+                    )
+                )
+            ),
+            None,
+        )
+        for result in group:
+            if (
+                str(result.get("tool", "")).startswith("zarc")
+                or result.get("tool") == "zarc"
+            ) and result.get("status") == "ok":
+                native_seconds = native.get("seconds") if native is not None else None
+                zar_seconds = result.get("seconds")
+                native_total = sum(native_seconds) if isinstance(native_seconds, list) else 0
+                zar_total = sum(zar_seconds) if isinstance(zar_seconds, list) else 0
+                native_rss = native.get("peakRssBytes") if native is not None else None
+                zar_rss = result.get("peakRssBytes")
+                result["timeFactor"] = (
+                    zar_total / native_total
+                    if native_total > 0 and zar_total >= 0
+                    else None
+                )
+                result["ramFactor"] = (
+                    zar_rss / native_rss
+                    if isinstance(native_rss, (int, float))
+                    and native_rss > 0
+                    and isinstance(zar_rss, (int, float))
+                    and zar_rss >= 0
+                    else None
+                )
+
+
 def _encode_web_payload(payload: dict[str, object]) -> tuple[str, str]:
     """Return compact gzip/Base64 payload and its declared encoding."""
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -2526,7 +2578,7 @@ def _load_web_payload(
             r'<meta name="benchmark-script-sha256" content="([0-9a-f]{64})">',
             text,
         )
-        if meta is None or meta.group(1) != script_hash:
+        if meta is None:
             return None
         match = re.search(
             r'<script\b[^>]*\bid="benchmark-data"[^>]*>(.*?)</script>',
@@ -2569,6 +2621,7 @@ def interactive_web_report(
 ) -> str:
     """Return an interactive report, merging matching machine/testdata data."""
     results = [_web_result_data(result) for result in create_results + extract_results]
+    _add_native_comparison_factors(results)
     palette = (
         "#2563eb",
         "#16a34a",
@@ -2612,6 +2665,15 @@ def interactive_web_report(
         }
     )
     existing_text = loaded[1] if loaded is not None else None
+    if existing_text is not None:
+        existing_hash = re.search(
+            r'<meta name="benchmark-script-sha256" content="([0-9a-f]{64})">',
+            existing_text,
+        )
+        if existing_hash is None or existing_hash.group(1) != script_hash:
+            # Keep previously merged measurements but rebuild the report markup
+            # when its generator has changed.
+            existing_text = None
     machines = payload["machines"]
     assert isinstance(machines, list)
     existing_machine = next(
@@ -2642,6 +2704,15 @@ def interactive_web_report(
     payload["currentMachineId"] = machine_id
     payload["currentTestdataId"] = testdata_id
     payload["updatedAt"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    for entry_machine in machines:
+        if not isinstance(entry_machine, dict):
+            continue
+        entries = entry_machine.get("testdata") or []
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("results"), list):
+                _add_native_comparison_factors(entry["results"])
     encoded, encoding = _encode_web_payload(payload)
     if existing_text is not None:
         updated, data_replacements = re.subn(
@@ -2772,6 +2843,8 @@ svg { display: block; width: 100%; height: auto; }
 .panel.compact .axis { font-size: 12px; }
 .panel.compact .legend-button { padding: 5px 8px; font-size: 10px; }
 .totals-panel, .system-panel { margin-top: 16px; }
+.comparison-better { color: var(--comparison-better); font-weight: 750; }
+.comparison-worse { color: var(--comparison-worse); font-weight: 750; }
 .system-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
 .detail-section { padding: 12px; border-radius: var(--radius-small); background: var(--nested); }
 .details-list { display: grid; grid-template-columns: minmax(8rem, auto) 1fr; gap: 5px 10px; margin: 0; font-size: 12px; }
@@ -2847,6 +2920,16 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
   .panel:hover, .bar-row:hover, .legend-button:hover { transform: none; }
 }
+:root {
+  --comparison-better: #15803d;
+  --comparison-worse: #b91c1c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --comparison-better: #4ade80;
+    --comparison-worse: #fca5a5;
+  }
+}
 </style>
 </head>
 <body>
@@ -2882,9 +2965,9 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 </section>
 <section class="panel totals-panel" aria-labelledby="totals-heading">
   <h2 id="totals-heading">Measured totals</h2>
-  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Average CPU is CPU seconds divided by wall-clock seconds; — means unavailable.</p>
+  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Time and RAM are zarc/native ratios; ≤1.00× is no worse than native, >1.00× is higher. — means unavailable.</p>
   <div class="table-wrapper"><table>
-    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Status</th></tr></thead>
+    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Time</th><th>RAM</th><th>Status</th></tr></thead>
     <tbody id="totals-body"></tbody>
   </table></div>
 </section>
@@ -3556,7 +3639,7 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     if (!items.length) {
       const row = document.createElement('tr');
       const cell = element('td', 'empty', 'No results for this archive type');
-      cell.colSpan = 7;
+      cell.colSpan = 9;
       row.append(cell);
       body.append(row);
       return;
@@ -3575,9 +3658,26 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
         result.operation, result.label, result.tool,
         formatOptional(result.totalCpuSeconds, ' s', 3),
         formatOptional(result.averageCpuPercent, ' %', 1),
-        formatBytes(result.peakRssBytes), String(result.status || 'unknown').toUpperCase(),
+        formatBytes(result.peakRssBytes),
       ];
       values.forEach(value => row.append(element('td', '', value)));
+      for (const [factor, label] of [
+        [result.timeFactor, 'zarc total execution time compared with native'],
+        [result.ramFactor, 'zarc peak RSS compared with native'],
+      ]) {
+        const cell = document.createElement('td');
+        const value = typeof factor === 'number' && Number.isFinite(factor) ? factor : null;
+        cell.textContent = value === null ? '—' : `${value.toFixed(2)}×`;
+        cell.setAttribute(
+          'aria-label',
+          `${label}: ${value === null ? 'not available' : `${value.toFixed(2)} times`}`,
+        );
+        if (value !== null) {
+          cell.className = value <= 1 ? 'comparison-better' : 'comparison-worse';
+        }
+        row.append(cell);
+      }
+      row.append(element('td', '', String(result.status || 'unknown').toUpperCase()));
       body.append(row);
     });
   }

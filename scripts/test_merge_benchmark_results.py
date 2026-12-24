@@ -148,6 +148,28 @@ class MergeBenchmarkResultsTests(unittest.TestCase):
             ],
         )
 
+    def test_merge_adds_native_comparison_factors(self) -> None:
+        payload = make_payload()
+        testdata = payload["machines"][0]["testdata"][0]
+        native = benchmark._web_result_data(
+            make_result("create", "zip", "native: zip", seconds=[2.0])
+        )
+        native["peakRssBytes"] = 100
+        zarc = benchmark._web_result_data(
+            make_result("create", "zip", "zarc create", seconds=[1.0])
+        )
+        zarc["peakRssBytes"] = 50
+        testdata["results"] = [native, zarc]
+        bundle = make_bundle(payload, [], dt.datetime(2026, 1, 3, tzinfo=UTC))
+        bundle.testdata["results"] = [native, zarc]
+        merged = merge.merge_payload(
+            payload, [bundle], dt.datetime(2026, 1, 4, tzinfo=UTC)
+        )
+        rows = merged["machines"][0]["testdata"][0]["results"]
+        zarc_row = next(result for result in rows if result["tool"] == "zarc create")
+        self.assertEqual(zarc_row["timeFactor"], 0.5)
+        self.assertEqual(zarc_row["ramFactor"], 0.5)
+
     def test_newest_run_wins_and_existing_metadata_is_preserved(self) -> None:
         payload = make_payload()
         older = make_bundle(
