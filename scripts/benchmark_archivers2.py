@@ -433,9 +433,7 @@ class PeakRSSMonitor:
             except psutil.Error:
                 roots = []
             pending = [
-                process
-                for process in roots
-                if process not in self._existing_children
+                process for process in roots if process not in self._existing_children
             ]
             processes = []
             seen_pids: set[int] = set()
@@ -463,9 +461,7 @@ class PeakRSSMonitor:
                     current = times.user + times.system
                     previous = self._cpu_times.get(process)
                     delta = (
-                        current
-                        if previous is None
-                        else max(0.0, current - previous)
+                        current if previous is None else max(0.0, current - previous)
                     )
                     self._cpu_times[process] = current
                     self._total_cpu_seconds += delta
@@ -2541,7 +2537,9 @@ def _add_native_comparison_factors(results: list[dict[str, object]]) -> None:
             ) and result.get("status") == "ok":
                 native_seconds = native.get("seconds") if native is not None else None
                 zar_seconds = result.get("seconds")
-                native_total = sum(native_seconds) if isinstance(native_seconds, list) else 0
+                native_total = (
+                    sum(native_seconds) if isinstance(native_seconds, list) else 0
+                )
                 zar_total = sum(zar_seconds) if isinstance(zar_seconds, list) else 0
                 native_rss = native.get("peakRssBytes") if native is not None else None
                 zar_rss = result.get("peakRssBytes")
@@ -2563,7 +2561,10 @@ def _add_native_comparison_factors(results: list[dict[str, object]]) -> None:
 def _encode_web_payload(payload: dict[str, object]) -> tuple[str, str]:
     """Return compact gzip/Base64 payload and its declared encoding."""
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return base64.b64encode(gzip.compress(raw, compresslevel=9, mtime=0)).decode("ascii"), WEB_DATA_ENCODING
+    return (
+        base64.b64encode(gzip.compress(raw, compresslevel=9, mtime=0)).decode("ascii"),
+        WEB_DATA_ENCODING,
+    )
 
 
 def _decode_web_payload(encoded: str, encoding: str | None = None) -> dict[str, object]:
@@ -2995,9 +2996,9 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 </section>
 <section class="panel totals-panel" aria-labelledby="totals-heading">
   <h2 id="totals-heading">Measured totals</h2>
-  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Time and RAM are zarc/native ratios; ≤1.00× is no worse than native, >1.00× is higher. — means unavailable.</p>
+  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions; Time totals sum wall-clock seconds across repetitions. Time ratio and RAM are zarc/native ratios; ≤1.00× is no worse than native, >1.00× is higher. — means unavailable.</p>
   <div class="table-wrapper"><table>
-    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Time</th><th>RAM</th><th>Status</th></tr></thead>
+    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Time (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Time ratio</th><th>RAM ratio</th><th>Status</th></tr></thead>
     <tbody id="totals-body"></tbody>
   </table></div>
 </section>
@@ -3187,6 +3188,12 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
   };
   const formatOptional = (value, suffix = '', digits = 2) =>
     value === null || value === undefined ? '—' : `${value.toFixed(digits)}${suffix}`;
+  const totalWallSeconds = result => {
+    const seconds = Array.isArray(result.seconds) ? result.seconds : [];
+    if (!seconds.length || seconds.some(value => typeof value !== 'number' || !Number.isFinite(value))) return null;
+    const total = seconds.reduce((sum, value) => sum + value, 0);
+    return Number.isFinite(total) ? total : null;
+  };
   const formatBytes = value => {
     if (value === null || value === undefined) return '—';
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -3669,7 +3676,7 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
     if (!items.length) {
       const row = document.createElement('tr');
       const cell = element('td', 'empty', 'No results for this archive type');
-      cell.colSpan = 9;
+      cell.colSpan = 10;
       row.append(cell);
       body.append(row);
       return;
@@ -3687,6 +3694,7 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
       const values = [
         result.operation, result.label, result.tool,
         formatOptional(result.totalCpuSeconds, ' s', 3),
+        formatOptional(totalWallSeconds(result), ' s', 3),
         formatOptional(result.averageCpuPercent, ' %', 1),
         formatBytes(result.peakRssBytes),
       ];

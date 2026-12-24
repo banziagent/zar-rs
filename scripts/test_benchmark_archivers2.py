@@ -2310,13 +2310,17 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             )
         )
         self.assertEqual(parser.external, [])
-        self.assertIn('<th>Time</th><th>RAM</th>', page)
+        self.assertIn(
+            "<th>CPU total (s)</th><th>Time (s)</th><th>Avg CPU (%)</th>", page
+        )
+        self.assertIn("<th>Time ratio</th>", page)
         self.assertIn("result.timeFactor", page)
         self.assertIn("result.ramFactor", page)
         self.assertIn("comparison-better", page)
         self.assertIn("comparison-worse", page)
-        self.assertIn("<th>Time</th><th>RAM</th>", page)
-        self.assertIn("cell.colSpan = 9", page)
+        self.assertIn("cell.colSpan = 10", page)
+        self.assertIn("const totalWallSeconds = result =>", page)
+        self.assertIn("formatOptional(totalWallSeconds(result), ' s', 3)", page)
         self.assertIn("value <= 1 ? 'comparison-better' : 'comparison-worse'", page)
         match = re.search(
             r'<script\b[^>]*\bid="benchmark-data"[^>]*>(.*?)</script>',

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="benchmark-data-encoding" content="gzip+base64">
-<meta name="benchmark-script-sha256" content="0055c1bc57c5dfd95e846f9adcd6b3d843dc521804110863b581471b74ce166d">
+<meta name="benchmark-script-sha256" content="be440c26303a936a76239d08374c539f21d6ec897ea1322b85d60179f62b2221">
 <title>Archivers benchmarks</title>
 <style>
 :root {
@@ -222,9 +222,9 @@ tbody tr.failure-row td:last-child { color: var(--error); font-weight: 750; }
 </section>
 <section class="panel totals-panel" aria-labelledby="totals-heading">
   <h2 id="totals-heading">Measured totals</h2>
-  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions. Time and RAM are zarc/native ratios; ≤1.00× is no worse than native, >1.00× is higher. — means unavailable.</p>
+  <p class="subtitle">CPU totals sum user and system time across process trees and repetitions; Time totals sum wall-clock seconds across repetitions. Time ratio and RAM are zarc/native ratios; ≤1.00× is no worse than native, >1.00× is higher. — means unavailable.</p>
   <div class="table-wrapper"><table>
-    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Time</th><th>RAM</th><th>Status</th></tr></thead>
+    <thead><tr><th>Operation</th><th>Archive</th><th>Tool</th><th>CPU total (s)</th><th>Time (s)</th><th>Avg CPU (%)</th><th>Max RSS</th><th>Time ratio</th><th>RAM ratio</th><th>Status</th></tr></thead>
     <tbody id="totals-body"></tbody>
   </table></div>
 </section>
@@ -415,6 +415,12 @@ Working directory: ${row.dataset.cwd}` : '';
   };
   const formatOptional = (value, suffix = '', digits = 2) =>
     value === null || value === undefined ? '—' : `${value.toFixed(digits)}${suffix}`;
+  const totalWallSeconds = result => {
+    const seconds = Array.isArray(result.seconds) ? result.seconds : [];
+    if (!seconds.length || seconds.some(value => typeof value !== 'number' || !Number.isFinite(value))) return null;
+    const total = seconds.reduce((sum, value) => sum + value, 0);
+    return Number.isFinite(total) ? total : null;
+  };
   const formatBytes = value => {
     if (value === null || value === undefined) return '—';
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -897,7 +903,7 @@ Working directory: ${row.dataset.cwd}` : '';
     if (!items.length) {
       const row = document.createElement('tr');
       const cell = element('td', 'empty', 'No results for this archive type');
-      cell.colSpan = 9;
+      cell.colSpan = 10;
       row.append(cell);
       body.append(row);
       return;
@@ -915,6 +921,7 @@ Working directory: ${row.dataset.cwd}` : '';
       const values = [
         result.operation, result.label, result.tool,
         formatOptional(result.totalCpuSeconds, ' s', 3),
+        formatOptional(totalWallSeconds(result), ' s', 3),
         formatOptional(result.averageCpuPercent, ' %', 1),
         formatBytes(result.peakRssBytes),
       ];
