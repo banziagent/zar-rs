@@ -1058,7 +1058,7 @@ def _record_benchmark_failure(cache: ResultCache) -> Iterator[None]:
 def manifest_and_folders(
     root: Path, *, progress_task: str | None = None
 ) -> tuple[dict[str, int], int]:
-    """Return regular files and real subfolder count in one tree walk."""
+    """Return regular files and folders, excluding macOS archive metadata."""
     if not root.is_dir():
         raise ValueError(f"source tree is not a directory: {root}")
     files: dict[str, int] = {}
@@ -1067,10 +1067,14 @@ def manifest_and_folders(
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(directory)
         dirnames[:] = sorted(
-            name for name in dirnames if not (current / name).is_symlink()
+            name
+            for name in dirnames
+            if not (current / name).is_symlink() and not is_macos_metadata(name)
         )
         folders += len(dirnames)
         for name in filenames:
+            if is_macos_metadata(name):
+                continue
             path = current / name
             if path.is_symlink():
                 continue
@@ -1096,6 +1100,13 @@ def count_folders(root: Path) -> int:
     return manifest_and_folders(root)[1]
 
 
+def is_macos_metadata(name: str) -> bool:
+    """Identify AppleDouble sidecars and Finder metadata in extracted trees."""
+    return sys.platform == "darwin" and (
+        name == ".DS_Store" or name.startswith("._") or name == "__MACOSX"
+    )
+
+
 def verify_tree(
     root: Path, expected: dict[str, int], *, progress_task: str | None = None
 ) -> None:
@@ -1116,7 +1127,9 @@ def verify_tree(
 
 
 def source_root(extracted: Path) -> Path:
-    children = list(extracted.iterdir())
+    children = [
+        path for path in extracted.iterdir() if not is_macos_metadata(path.name)
+    ]
     files_at_root = [
         path for path in children if path.is_file() and not path.is_symlink()
     ]

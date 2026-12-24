@@ -346,6 +346,30 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             (extracted / "loose.txt").write_bytes(b"loose")
             self.assertEqual(benchmark.source_root(extracted), extracted)
 
+    def test_manifest_and_source_root_ignore_macos_archive_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            extracted = Path(temporary) / "extract"
+            source = extracted / "small_archive"
+            source.mkdir(parents=True)
+            (source / "COPYING").write_bytes(b"payload")
+            (extracted / "._small_archive").write_bytes(b"AppleDouble resource fork")
+            (source / "._COPYING").write_bytes(b"AppleDouble resource fork")
+            (source / ".DS_Store").write_bytes(b"Finder metadata")
+            macosx = source / "__MACOSX" / "small_archive"
+            macosx.mkdir(parents=True)
+            (macosx / "._COPYING").write_bytes(b"AppleDouble resource fork")
+
+            with patch.object(benchmark.sys, "platform", "darwin"):
+                self.assertEqual(benchmark.source_root(extracted), source)
+                self.assertEqual(
+                    benchmark.manifest(extracted), {"small_archive/COPYING": 7}
+                )
+                benchmark.verify_tree(extracted, {"small_archive/COPYING": 7})
+
+            with patch.object(benchmark.sys, "platform", "linux"):
+                self.assertEqual(benchmark.source_root(extracted), extracted)
+                self.assertIn("._small_archive", benchmark.manifest(extracted))
+
     def test_benchmark_temporary_directory_uses_working_directory_tmp(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             cwd = Path(temporary) / "working"
