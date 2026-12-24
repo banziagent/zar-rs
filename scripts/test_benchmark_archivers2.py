@@ -63,6 +63,21 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_should_skip_cached_result_only_when_not_failed(self) -> None:
+        self.assertFalse(benchmark.should_skip_cached_result(None))
+        self.assertFalse(
+            benchmark.should_skip_cached_result(
+                benchmark.Result("extract", "zip", "unzip", status="failed")
+            )
+        )
+        for status in ("ok", "skipped"):
+            with self.subTest(status=status):
+                self.assertTrue(
+                    benchmark.should_skip_cached_result(
+                        benchmark.Result("extract", "zip", "unzip", status=status)
+                    )
+                )
+
     def test_progress_is_flushed_to_stderr(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
@@ -1230,15 +1245,20 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
 
         for fmt, overwrite_flag in (
             ("7z", "-aoa"),
-            ("tar", "--overwrite"),
-            ("tar.gz", "--overwrite"),
-            ("tar.xz", "--overwrite"),
         ):
             with self.subTest(fmt=fmt):
                 command, _ = benchmark.extraction_command(
                     fmt, archive, destination, tools, force_overwrite=True
                 )
                 self.assertIn(overwrite_flag, command)
+
+        for fmt in ("tar", "tar.gz", "tar.xz"):
+            with self.subTest(fmt=fmt):
+                command, _ = benchmark.extraction_command(
+                    fmt, archive, destination, tools, force_overwrite=True
+                )
+                self.assertNotIn("--overwrite", command)
+                self.assertEqual(command[2:4], [str(archive), "-C"])
 
         zip_command, _ = benchmark.extraction_command(
             "zip", archive, destination, tools, force_overwrite=True

@@ -219,6 +219,11 @@ class Result:
         return f"{self.operation}:{self.format_id}"
 
 
+def should_skip_cached_result(cached: Result | None) -> bool:
+    """Return whether a cached benchmark result is reusable without rerunning."""
+    return cached is not None and cached.status != "failed"
+
+
 def redact_text(value: str, redactions: Sequence[str] = ()) -> str:
     """Remove temporary passwords from logs, errors, and cached commands."""
     for secret in redactions:
@@ -1429,10 +1434,10 @@ def extraction_command(
         return [*command, str(archive)], None
     if fmt in TAR_FORMATS:
         flag = "-xf" if fmt == "tar" else "-xzf" if fmt == "tar.gz" else "-xJf"
-        command = [tools["tar"], flag]
-        if force_overwrite:
-            command.append("--overwrite")
-        return [*command, str(archive), "-C", str(destination)], None
+        # GNU tar accepts --overwrite, but BSD tar (the macOS system tar) can
+        # parse it as an archive operand here. TAR overwrites existing files by
+        # default, so omit the redundant non-portable option.
+        return [tools["tar"], flag, str(archive), "-C", str(destination)], None
     if fmt == "rar":
         # RAR extraction already uses -o+ to overwrite without prompting.
         rar = tools.get("unrar") or tools["rar"]
@@ -3995,6 +4000,13 @@ def benchmark(
 
     def load_cached(result: Result) -> Result | None:
         cached = cache.load(result)
+        if cached is not None and not should_skip_cached_result(cached):
+            print(
+                f"  cached case failed: {cache.identity(result)}; rerunning",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
         if cached is not None:
             print(
                 f"  cache hit: {cache.identity(result)} ({cached.status}); skipping test",
