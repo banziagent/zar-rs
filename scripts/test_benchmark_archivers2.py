@@ -941,6 +941,57 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
             self.assertEqual(kwargs["cwd"], collection.parent)
             self.assertEqual(kwargs["timeout"], 12)
 
+    def test_pack_benchmark_results_omits_empty_macos_version_tuple(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            collection = root / "staging" / "benchmark-results"
+            result = collection / "plain-run" / "results" / "case.json"
+            result.parent.mkdir(parents=True)
+            result.write_text("{}", encoding="utf-8")
+            destination = root / "doc" / "benchmarks"
+
+            def fake_run(command: list[str], **kwargs: object) -> None:
+                Path(command[-2]).write_bytes(b"ZAR0")
+
+            with (
+                patch.object(benchmark.platform, "system", return_value="Darwin"),
+                patch.object(
+                    benchmark.platform,
+                    "mac_ver",
+                    return_value=("15.8.4", ("", "", ""), "i386"),
+                ),
+                patch.object(benchmark.platform, "release", return_value="24.6.0"),
+                patch.object(
+                    benchmark.platform,
+                    "version",
+                    return_value="Darwin Kernel Version 24.6.0",
+                ),
+                patch.object(benchmark.platform, "machine", return_value="i386"),
+                patch.object(
+                    benchmark.platform,
+                    "platform",
+                    return_value="macOS-15.8.4-i386-i386",
+                ),
+                patch.object(
+                    benchmark, "cpu_information", return_value={"model": "i386"}
+                ),
+                patch.object(
+                    benchmark,
+                    "filesystem_information",
+                    return_value=[{"type": "apfs"}],
+                ),
+                patch.object(benchmark, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                archive = benchmark.pack_benchmark_results(
+                    collection,
+                    "/bin/zarc",
+                    destination_dir=destination,
+                )
+
+            self.assertEqual(archive, destination / "i386_macOS_15.8.4_apfs.zar")
+            self.assertNotIn("('',_'',_'')", archive.name)
+
     def test_pack_benchmark_results_without_json_skips_zarc(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             collection = Path(temporary) / "benchmark-results"

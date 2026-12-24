@@ -1857,11 +1857,14 @@ def operating_system_information() -> dict[str, object]:
         )
     elif system == "Darwin":
         release, version_info, _machine = platform.mac_ver()
+        version_details = " ".join(part for part in version_info if part)
         information.update(
             {
                 "name": "macOS",
                 "version": release,
-                "pretty_name": f"macOS {release} {version_info}".strip(),
+                "pretty_name": " ".join(
+                    part for part in ("macOS", release, version_details) if part
+                ),
                 "kernel_name": "Darwin",
             }
         )
