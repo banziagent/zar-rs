@@ -5,15 +5,6 @@ until a version is released.
 
 ## Unreleased
 
-### Optimized
-
-- Accelerated 7z and TAR.XZ extraction with bounded parallel decoding and reusable
-  copy buffers. Unrestricted 7z extraction can now write directly to the destination,
-  avoiding the temporary-tree rescan and rename phase; memory-constrained decodes
-  retain a streaming serial fallback.
-- Replaced `lzma-rust2` with `lzma-turbo` throughout, including streaming TAR.LZMA
-  export and ZIP LZMA/XZ codecs through documented local dependency patches.
-
 ## 0.22.0 - 2026-12-20
 
 ### Added
@@ -103,6 +94,12 @@ until a version is released.
 - Accelerated 7z export using 16 MiB LZMA2 dictionaries/chunks and a 16-thread
   cap. On `testdata/linux-6.18.67-built.zar`, wall time fell from 4m45s to
   4m02s and peak memory from 6.67 GB to 2.26 GB, with 1.15% larger output.
+- Accelerated 7z and TAR.XZ extraction with bounded parallel decoding and reusable
+  copy buffers. Unrestricted 7z extraction can now write directly to the destination,
+  avoiding the temporary-tree rescan and rename phase; memory-constrained decodes
+  retain a streaming serial fallback.
+- Replaced `lzma-rust2` with `lzma-turbo` throughout, including streaming TAR.LZMA
+  export and ZIP LZMA/XZ codecs through documented local dependency patches.
 
 ### Fixed
 
