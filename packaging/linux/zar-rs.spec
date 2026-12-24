@@ -45,11 +45,13 @@ cp -a %{stage_dir}/. %{buildroot}/
 /usr/share/kio/servicemenus/zarg-convert.desktop
 /usr/share/mime/packages/zar-rs.xml
 /usr/libexec/zar-rs/nautilus-script
+/usr/libexec/zar-rs/zar-rs-limit-nofile
 /usr/share/nautilus-python/extensions/zar_rs_convert.py
 /usr/share/nautilus/scripts/*
 /usr/share/zar-rs/thunar-uca.xml
 
 %post
+/usr/libexec/zar-rs/zar-rs-limit-nofile
 if [ -x /usr/bin/update-mime-database ]; then
     /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || :
 fi

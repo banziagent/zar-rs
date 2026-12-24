@@ -1,0 +1,40 @@
+#!/bin/sh
+# Raise nofile limits to at least 65536 without lowering existing limits.
+# An optional first argument selects the limits directory for packaging tests.
+set -eu
+
+soft=$(ulimit -S -n)
+hard=$(ulimit -H -n)
+change=0
+
+case $soft in
+    ''|*[!0-9]*) soft=unlimited ;;
+    *)
+        if [ "$soft" -lt 65536 ]; then
+            soft=65536
+            change=1
+        fi
+        ;;
+esac
+case $hard in
+    ''|*[!0-9]*) hard=unlimited ;;
+    *)
+        if [ "$hard" -lt 65536 ]; then
+            hard=65536
+            change=1
+        fi
+        ;;
+esac
+
+[ "$change" -eq 1 ] || exit 0
+
+limits_dir=${1:-/etc/security/limits.d}
+config="$limits_dir/zar-rs.conf"
+temporary="$config.tmp.$$"
+mkdir -p "$limits_dir"
+trap 'rm -f "$temporary"' 0 1 2 15
+printf '* soft nofile %s\n* hard nofile %s\n' "$soft" "$hard" > "$temporary"
+chmod 644 "$temporary"
+mv "$temporary" "$config"
+trap - 0 1 2 15
+printf '%s\n' 'zar-rs: nofile limits configured; sign out and back in to apply them.'

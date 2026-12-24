@@ -1,0 +1,36 @@
+#!/bin/sh
+# Raise the per-process file limit when it is below 65536. The destination
+# environment override is used only by isolated packaging tests.
+set -eu
+
+current=$(ulimit -S -n)
+case $current in
+    ''|*[!0-9]*) exit 0 ;;
+    *) [ "$current" -lt 65536 ] || exit 0 ;;
+esac
+
+plist=${ZAR_RS_MAXFILES_PLIST:-/Library/LaunchDaemons/limit.maxfiles.plist}
+mkdir -p "$(dirname "$plist")"
+cat > "$plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>limit.maxfiles</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>launchctl</string>
+    <string>limit</string>
+    <string>maxfiles</string>
+    <string>65536</string>
+    <string>200000</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+sudo chown root:wheel "$plist"
+sudo chmod 644 "$plist"
+sudo launchctl bootstrap system "$plist"

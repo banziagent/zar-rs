@@ -1,4 +1,5 @@
 post_install() {
+  /usr/lib/zar-rs/zar-rs-limit-nofile
   echo "For Nautilus and Thunar integration, see https://github.com/brmmm3/zar-rs/blob/master/packaging/README.md#arch-linux"
 }
 

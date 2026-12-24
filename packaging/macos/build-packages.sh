@@ -388,14 +388,15 @@ build_dmg() {
 }
 
 build_pkg() {
-    local root="$WORK/pkgroot" sign=() b
-    rm -rf "$root"
-    mkdir -p "$root/Applications" "$root/usr/local/bin" "$root/Library/Services"
+    local root="$WORK/pkgroot" scripts="$WORK/pkgscripts" sign=() b
+    rm -rf "$root" "$scripts"
+    mkdir -p "$root/Applications" "$root/usr/local/bin" "$root/Library/Services" "$scripts"
     cp -R "$APP" "$root/Applications/"
     for b in zarc zarmcp zarmount; do
         install -m755 "$BIN_DIR/$b" "$root/usr/local/bin/$b"
     done
     cp -R "$WORK/Services/." "$root/Library/Services/"
+    install -m755 "$ROOT/packaging/macos/postinstall" "$scripts/postinstall"
     if [ -n "${CODESIGN_IDENTITY:-}" ]; then
         for b in zarc zarmcp zarmount; do
             codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
@@ -405,7 +406,8 @@ build_pkg() {
     if [ -n "${INSTALLER_IDENTITY:-}" ]; then
         sign=(--sign "$INSTALLER_IDENTITY")
     fi
-    pkgbuild --root "$root" --identifier "$BUNDLE_ID.pkg" --version "$VERSION" \
+    pkgbuild --root "$root" --scripts "$scripts" \
+        --identifier "$BUNDLE_ID.pkg" --version "$VERSION" \
         --install-location / ${sign[@]+"${sign[@]}"} \
         "$DIST/zar-rs-$VERSION-macos-$ARCH.pkg" >/dev/null
     echo "built $DIST/zar-rs-$VERSION-macos-$ARCH.pkg"

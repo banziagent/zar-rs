@@ -145,6 +145,12 @@ repositories. Update versions, URLs, and checksums for each release.
 
 ## Linux
 
+The deb, RPM, and Arch post-install hooks raise soft and hard `nofile` limits to
+65536 when either value is lower, while preserving higher or `unlimited` values.
+They write `/etc/security/limits.d/zar-rs.conf`; sign out and back in to apply the
+new limits to your session. AppImage, Flatpak, Nix, and portable archives do not
+change host limits.
+
 ### Snap
 
 Use the wrapper to stage only tracked files and untracked files not excluded by
@@ -273,8 +279,12 @@ packaging/macos/build-packages.sh [dmg|pkg|all]
 Must run on macOS. Builds `Zarg.app` (with `zarc`, `zarmcp`, and `zarmount`
 bundled in `Contents/Resources`) and produces `zar-rs-<version>-macos-<arch>.dmg`
 and `.pkg`; the pkg also installs `zarc`, `zarmcp`, and `zarmount` to
-`/usr/local/bin` and Finder Quick Actions under `/Library/Services`. The DMG
-includes the same workflows in a `Finder Quick Actions` folder; copy them to
+`/usr/local/bin` and Finder Quick Actions under `/Library/Services`. When the
+soft file limit is below 65536, the pkg postinstall script writes
+`/Library/LaunchDaemons/limit.maxfiles.plist` as `root:wheel` with mode 0644 and
+bootstraps it. The daemon sets `maxfiles` to 65536/200000 and runs at load;
+restart applications to use the new limit. The DMG does not change host limits.
+The DMG includes the same workflows in a `Finder Quick Actions` folder; copy them to
 `~/Library/Services` to install them for only the current user. The workflows
 invoke the app in `/Applications`. Mount Archive is offered only for `.zar`
 files, prompts for an empty mountpoint folder, and opens that folder in Finder

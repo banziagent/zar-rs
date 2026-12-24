@@ -83,6 +83,8 @@ stage_files() {
         install -Dm755 "$ROOT/packaging/context-action.sh" "$stage/usr/bin/zarg-context"
         install -Dm755 "$HERE/nautilus-script.sh" \
             "$stage/usr/libexec/zar-rs/nautilus-script"
+        install -Dm755 "$HERE/zar-rs-limit-nofile" \
+            "$stage/usr/libexec/zar-rs/zar-rs-limit-nofile"
         mkdir -p "$stage/usr/share/nautilus/scripts"
         local script_name
         for script_name in \
@@ -144,6 +146,9 @@ if [ "$1" = configure ] && command -v update-mime-database >/dev/null 2>&1; then
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -t /usr/share/icons/hicolor
+fi
+if [ "$1" = configure ] && [ -x /usr/libexec/zar-rs/zar-rs-limit-nofile ]; then
+    /usr/libexec/zar-rs/zar-rs-limit-nofile
 fi
 EOF
     chmod 755 "$stage/DEBIAN/postinst"

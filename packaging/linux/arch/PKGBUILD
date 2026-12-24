@@ -83,6 +83,7 @@ package() {
     "$pkgdir/usr/share/kio/servicemenus/zarg-convert.desktop"
   install -Dm755 packaging/context-action.sh "$pkgdir/usr/bin/zarg-context"
   install -Dm755 packaging/linux/nautilus-script.sh "$pkgdir/usr/lib/$pkgname/nautilus-script"
+  install -Dm755 packaging/linux/zar-rs-limit-nofile "$pkgdir/usr/lib/$pkgname/zar-rs-limit-nofile"
   install -Dm644 packaging/linux/thunar-uca.xml "$pkgdir/usr/share/zar-rs/thunar-uca.xml"
   install -Dm755 packaging/linux/install-thunar-actions.py \
     "$pkgdir/usr/bin/zarg-install-thunar-actions"

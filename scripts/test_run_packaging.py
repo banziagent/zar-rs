@@ -220,6 +220,12 @@ class FileManagerContextTests(unittest.TestCase):
             extracted = root / "extracted"
             subprocess.run(["dpkg-deb", "-x", str(package), str(extracted)], check=True)
             self.assertTrue(os.access(extracted / "usr/bin/zarg-context", os.X_OK))
+            limit_helper = extracted / "usr/libexec/zar-rs/zar-rs-limit-nofile"
+            self.assertTrue(os.access(limit_helper, os.X_OK))
+            control = root / "control"
+            subprocess.run(["dpkg-deb", "-e", str(package), str(control)], check=True)
+            postinst = (control / "postinst").read_text(encoding="utf-8")
+            self.assertIn("/usr/libexec/zar-rs/zar-rs-limit-nofile", postinst)
             for name in ("files", "archives", "zar", "convert"):
                 self.assertTrue(
                     (extracted / f"usr/share/kio/servicemenus/zarg-{name}.desktop").is_file()
@@ -575,6 +581,14 @@ class FileManagerContextTests(unittest.TestCase):
                 path.name for path in expanded.rglob("*") if path.parent.name == "bin"
             }
             self.assertTrue({"zarc", "zarmcp", "zarmount"} <= installed_tools)
+            postinstall = next(expanded.rglob("postinstall"))
+            self.assertEqual(
+                postinstall.read_text(encoding="utf-8"),
+                (run_packaging.ROOT / "packaging/macos/postinstall").read_text(
+                    encoding="utf-8"
+                ),
+            )
+            self.assertTrue(os.access(postinstall, os.X_OK))
             mount_info = next(
                 expanded.rglob("ZAR - Mount Archive.workflow/Contents/Info.plist")
             )
@@ -584,6 +598,154 @@ class FileManagerContextTests(unittest.TestCase):
                 service["NSServices"][0]["NSSendFileTypes"],
                 ["io.github.brmmm3.zar-archive"],
             )
+
+
+class FileLimitInstallerTests(unittest.TestCase):
+    def run_with_limits(self, script, soft, hard, *args, env=None):
+        driver = r"""
+ulimit() {
+  case "$*" in
+    "-S -n") printf '%s\n' "$TEST_SOFT" ;;
+    "-H -n") printf '%s\n' "$TEST_HARD" ;;
+    *) return 1 ;;
+  esac
+}
+script=$1
+shift
+source "$script" "$@"
+"""
+        environment = (
+            os.environ | (env or {}) | {"TEST_SOFT": str(soft), "TEST_HARD": str(hard)}
+        )
+        return subprocess.run(
+            ["bash", "-c", driver, "bash", str(script), *map(str, args)],
+            env=environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_linux_limit_helper_raises_only_lower_values(self):
+        script = run_packaging.ROOT / "packaging/linux/zar-rs-limit-nofile"
+        cases = (
+            ("1024", "4096", "* soft nofile 65536\n* hard nofile 65536\n"),
+            ("1024", "70000", "* soft nofile 65536\n* hard nofile 70000\n"),
+            ("unlimited", "4096", "* soft nofile unlimited\n* hard nofile 65536\n"),
+        )
+        for soft, hard, expected in cases:
+            with (
+                self.subTest(soft=soft, hard=hard),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                root = Path(temp)
+                self.run_with_limits(script, soft, hard, root)
+                config = root / "zar-rs.conf"
+                self.assertEqual(config.read_text(encoding="utf-8"), expected)
+                self.assertEqual(config.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(list(root.glob("zar-rs.conf.tmp.*")), [])
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_linux_limit_helper_leaves_sufficient_limits_unchanged(self):
+        script = run_packaging.ROOT / "packaging/linux/zar-rs-limit-nofile"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result = self.run_with_limits(script, "70000", "70000", root)
+            self.assertFalse((root / "zar-rs.conf").exists())
+            self.assertEqual(result.stdout, "")
+
+    def test_installer_hooks_include_limit_configuration(self):
+        root = run_packaging.ROOT
+        deb = (root / "packaging/linux/build-packages.sh").read_text(encoding="utf-8")
+        self.assertIn('install -Dm755 "$HERE/zar-rs-limit-nofile"', deb)
+        self.assertIn("/usr/libexec/zar-rs/zar-rs-limit-nofile\nfi", deb)
+        rpm = (root / "packaging/linux/zar-rs.spec").read_text(encoding="utf-8")
+        self.assertIn("%post\n/usr/libexec/zar-rs/zar-rs-limit-nofile\n", rpm)
+        self.assertEqual(rpm.count("/usr/libexec/zar-rs/zar-rs-limit-nofile"), 2)
+        arch = (root / "packaging/linux/arch/zar-rs.install").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("post_install() {\n  /usr/lib/zar-rs/zar-rs-limit-nofile\n", arch)
+        pkgbuild = (root / "packaging/linux/arch/PKGBUILD").read_text(encoding="utf-8")
+        self.assertIn("packaging/linux/zar-rs-limit-nofile", pkgbuild)
+        macos = (root / "packaging/macos/build-packages.sh").read_text(encoding="utf-8")
+        self.assertIn('install -m755 "$ROOT/packaging/macos/postinstall"', macos)
+        self.assertIn('pkgbuild --root "$root" --scripts "$scripts"', macos)
+
+    def fake_sudo(self, root):
+        tools = root / "tools"
+        tools.mkdir()
+        log = root / "sudo.log"
+        sudo = tools / "sudo"
+        sudo.write_text(
+            '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$TEST_SUDO_LOG"\n',
+            encoding="utf-8",
+        )
+        sudo.chmod(0o755)
+        return log, {
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "TEST_SUDO_LOG": str(log),
+        }
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_macos_postinstall_writes_exact_plist_and_bootstraps(self):
+        script = run_packaging.ROOT / "packaging/macos/postinstall"
+        expected = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>limit.maxfiles</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>launchctl</string>
+    <string>limit</string>
+    <string>maxfiles</string>
+    <string>65536</string>
+    <string>200000</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log, env = self.fake_sudo(root)
+            plist = root / "Launch Daemons" / "limit.maxfiles.plist"
+            env["ZAR_RS_MAXFILES_PLIST"] = str(plist)
+            self.run_with_limits(script, "1024", "4096", env=env)
+            self.assertEqual(plist.read_text(encoding="utf-8"), expected)
+            with plist.open("rb") as file:
+                parsed = plistlib.load(file)
+            self.assertEqual(parsed["Label"], "limit.maxfiles")
+            self.assertEqual(
+                parsed["ProgramArguments"],
+                ["launchctl", "limit", "maxfiles", "65536", "200000"],
+            )
+            self.assertIs(parsed["RunAtLoad"], True)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    f"chown root:wheel {plist}",
+                    f"chmod 644 {plist}",
+                    f"launchctl bootstrap system {plist}",
+                ],
+            )
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_macos_postinstall_leaves_sufficient_limits_unchanged(self):
+        script = run_packaging.ROOT / "packaging/macos/postinstall"
+        for current in ("65536", "70000", "unlimited"):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                log, env = self.fake_sudo(root)
+                plist = root / "limit.maxfiles.plist"
+                env["ZAR_RS_MAXFILES_PLIST"] = str(plist)
+                result = self.run_with_limits(script, current, current, env=env)
+                self.assertFalse(plist.exists())
+                self.assertFalse(log.exists())
+                self.assertEqual(result.stdout, "")
 
 
 class PackagingDispatchTests(unittest.TestCase):
