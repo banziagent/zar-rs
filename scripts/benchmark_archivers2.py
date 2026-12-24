@@ -428,36 +428,53 @@ class PeakRSSMonitor:
             sampled = False
             cpu_sampled = False
             interval_cpu_seconds = 0.0
-            for child in self._parent.children():
-                if child in self._existing_children:
+            try:
+                roots = self._parent.children()
+            except psutil.Error:
+                roots = []
+            pending = [
+                process
+                for process in roots
+                if process not in self._existing_children
+            ]
+            processes = []
+            seen_pids: set[int] = set()
+            while pending:
+                process = pending.pop()
+                pid = getattr(process, "pid", id(process))
+                if pid in seen_pids:
                     continue
+                seen_pids.add(pid)
+                processes.append(process)
                 try:
-                    processes = [child, *child.children(recursive=True)]
+                    pending.extend(process.children())
                 except psutil.Error:
-                    continue
-                for process in processes:
-                    try:
-                        rss += process.memory_info().rss
-                        sampled = True
-                    except (psutil.Error, AttributeError, NotImplementedError):
-                        pass
-                    try:
-                        times = process.cpu_times()
-                        current = times.user + times.system
-                        previous = self._cpu_times.get(process)
-                        delta = (
-                            current
-                            if previous is None
-                            else max(0.0, current - previous)
-                        )
-                        self._cpu_times[process] = current
-                        self._total_cpu_seconds += delta
-                        interval_cpu_seconds += delta
-                        self._cpu_sampled = True
-                        cpu_sampled = True
-                        sampled = True
-                    except (psutil.Error, AttributeError, NotImplementedError):
-                        pass
+                    # A process can disappear or deny child enumeration while
+                    # still being readable itself. Keep its own RSS/CPU sample.
+                    pass
+            for process in processes:
+                try:
+                    rss += process.memory_info().rss
+                    sampled = True
+                except (psutil.Error, AttributeError, NotImplementedError):
+                    pass
+                try:
+                    times = process.cpu_times()
+                    current = times.user + times.system
+                    previous = self._cpu_times.get(process)
+                    delta = (
+                        current
+                        if previous is None
+                        else max(0.0, current - previous)
+                    )
+                    self._cpu_times[process] = current
+                    self._total_cpu_seconds += delta
+                    interval_cpu_seconds += delta
+                    self._cpu_sampled = True
+                    cpu_sampled = True
+                    sampled = True
+                except (psutil.Error, AttributeError, NotImplementedError):
+                    pass
             if sampled:
                 cpu_percent = (
                     interval_cpu_seconds / interval * 100.0

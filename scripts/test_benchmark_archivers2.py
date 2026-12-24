@@ -307,6 +307,45 @@ class BenchmarkExtractCreateTests(unittest.TestCase):
         self.assertEqual(first, benchmark.MonitorSample(1.0, 1000, 100.0))
         self.assertEqual(second, benchmark.MonitorSample(2.0, 1500, 150.0))
 
+    def test_monitor_includes_compressor_descendants_and_survives_child_enumeration_error(
+        self,
+    ) -> None:
+        class FakeProcess:
+            def __init__(
+                self,
+                pid: int,
+                rss: int,
+                children: list[object] | None = None,
+                fail_children: bool = False,
+            ) -> None:
+                self.pid = pid
+                self.rss = rss
+                self._children = children or []
+                self.fail_children = fail_children
+
+            def children(self, recursive: bool = False) -> list[object]:
+                if self.fail_children:
+                    raise benchmark.psutil.AccessDenied(self.pid)
+                return self._children
+
+            def memory_info(self) -> SimpleNamespace:
+                return SimpleNamespace(rss=self.rss)
+
+            def cpu_times(self) -> SimpleNamespace:
+                return SimpleNamespace(user=0.5, system=0.25)
+
+        compressor = FakeProcess(102, 5000, fail_children=True)
+        tar = FakeProcess(101, 3000, [compressor])
+        monitor = benchmark.PeakRSSMonitor()
+        monitor._parent = SimpleNamespace(children=lambda: [tar])
+        monitor._start_time = 0.0
+        monitor._last_sample_time = 0.0
+        with patch.object(benchmark.time, "monotonic", return_value=1.0):
+            monitor._sample()
+
+        self.assertEqual(monitor._peak_rss_bytes, 8000)
+        self.assertEqual(monitor.samples, [benchmark.MonitorSample(1.0, 8000, 150.0)])
+
     def test_monitor_handles_unsupported_cpu_and_ignores_io_counters(self) -> None:
         class UnsupportedProcess:
             def children(self, recursive: bool = True) -> list[object]:
