@@ -1159,18 +1159,19 @@ fn exported_formats_preserve_links_reparse_points_and_special_entries() {
 
 #[cfg(not(target_os = "wasi"))]
 #[test]
-fn parallel_zip_writer_preserves_entry_order_and_contents() {
+fn parallel_zip_writers_preserve_order_contents_and_encryption() {
     let directory = tempfile::tempdir().unwrap();
     let entries = ["first", "second"].map(|name| {
         let source = directory.path().join(format!("{name}.txt"));
-        fs::write(&source, format!("contents for {name}")).unwrap();
+        let contents = format!("contents for {name}");
+        fs::write(&source, &contents).unwrap();
         ExportEntry {
             source,
             archive_path: format!("{name}.txt"),
             kind: ExportEntryKind::File,
             payload: None,
             is_directory: false,
-            size: 0,
+            size: u64::try_from(contents.len()).unwrap(),
             #[cfg(unix)]
             mode: 0o644,
             permissions: Some(0o644),
@@ -1179,30 +1180,80 @@ fn parallel_zip_writer_preserves_entry_order_and_contents() {
             accessed: None,
         }
     });
-    let output = directory.path().join("parallel.zip");
 
-    write_zip_parallel(
-        &output,
-        &entries,
-        6,
-        ExportCompressionMethod::Deflate,
-        None,
-        None,
-        2,
-    )
-    .unwrap();
+    for (tree, password) in [
+        (false, None),
+        (false, Some("parallel-secret")),
+        (true, None),
+        (true, Some("parallel-secret")),
+    ] {
+        let kind = if tree { "tree" } else { "entries" };
+        let protection = if password.is_some() {
+            "encrypted"
+        } else {
+            "plain"
+        };
+        let output = directory
+            .path()
+            .join(format!("parallel-{kind}-{protection}.zip"));
+        if tree {
+            write_zip_parallel_tree(
+                &output,
+                &entries,
+                6,
+                ExportCompressionMethod::Deflate,
+                password,
+                None,
+                2,
+            )
+            .unwrap();
+        } else {
+            write_zip_parallel(
+                &output,
+                &entries,
+                6,
+                ExportCompressionMethod::Deflate,
+                password,
+                None,
+                2,
+            )
+            .unwrap();
+        }
 
-    let mut archive = ::zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
-    let names = archive
-        .file_names()
-        .map(|name| name.unwrap().into_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["first.txt".to_owned(), "second.txt".to_owned()]);
-    for (index, name) in ["first", "second"].iter().enumerate() {
-        let mut entry = archive.by_index(index).unwrap();
-        let mut contents = String::new();
-        entry.read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, format!("contents for {name}"));
+        let mut archive = ::zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
+        let names = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["first.txt".to_owned(), "second.txt".to_owned()]);
+        let mut salts = std::collections::HashSet::new();
+        for (index, name) in ["first", "second"].iter().enumerate() {
+            let mut entry = match password {
+                Some(password) => archive.by_index_decrypt(index, password.as_bytes()),
+                None => archive.by_index(index),
+            }
+            .unwrap();
+            assert_eq!(entry.encrypted(), password.is_some());
+            if password.is_some() {
+                let mut raw = File::open(&output).unwrap();
+                raw.seek(SeekFrom::Start(entry.header_start())).unwrap();
+                let mut header = [0; 30];
+                raw.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4], b"PK\x03\x04");
+                assert_eq!(u16::from_le_bytes([header[8], header[9]]), 99);
+                raw.seek(SeekFrom::Start(entry.data_start().unwrap()))
+                    .unwrap();
+                let mut salt = [0; 16];
+                raw.read_exact(&mut salt).unwrap();
+                assert!(salts.insert(salt), "duplicate AES salt in {output:?}");
+            }
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, format!("contents for {name}"));
+        }
+        if password.is_some() {
+            assert_eq!(salts.len(), entries.len());
+        }
     }
 }
 

@@ -71,8 +71,7 @@ pub(super) fn write_zip(
     {
         let workers = export_worker_count(entries);
         let file_count = entries.iter().filter(|entry| entry.is_file()).count();
-        if password.is_none()
-            && method == ExportCompressionMethod::Deflate
+        if method == ExportCompressionMethod::Deflate
             && workers > 1
             && file_count > 1
             && entries.iter().all(|entry| {
@@ -128,8 +127,7 @@ pub(super) fn write_zip_tree(
     if method == ExportCompressionMethod::Deflate64 {
         return write_zip_deflate64_tree(output, entries, compression_level, progress, workers);
     }
-    if password.is_none()
-        && method == ExportCompressionMethod::Deflate
+    if method == ExportCompressionMethod::Deflate
         && entries.iter().all(|entry| {
             entry.payload.is_none()
                 && matches!(
@@ -576,7 +574,7 @@ pub(super) fn write_zip_parallel(
             } else {
                 let spool = spool.ok_or_else(|| io::Error::other("missing ZIP entry spool"))?;
                 let mut source = ::zip::ZipArchive::new(File::open(&spool)?)?;
-                let file = source.by_index(0)?;
+                let file = source.by_index_raw(0)?;
                 writer.raw_copy_file_rename(file, &entry.archive_path)?;
                 drop(source);
                 fs::remove_file(spool)?;
@@ -643,7 +641,7 @@ pub(super) fn write_zip_parallel_tree(
                 } else {
                     let spool = spool.ok_or_else(|| io::Error::other("missing ZIP entry spool"))?;
                     let mut source = ::zip::ZipArchive::new(File::open(&spool)?)?;
-                    let file = source.by_index(0)?;
+                    let file = source.by_index_raw(0)?;
                     writer.raw_copy_file_rename(file, &entry.archive_path)?;
                     drop(source);
                     fs::remove_file(spool)?;
